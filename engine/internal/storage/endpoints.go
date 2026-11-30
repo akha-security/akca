@@ -32,7 +32,9 @@ func (db *DB) SaveDiscoveredEndpoint(scanID string, ep interface{}) error {
 	if fields.NormalizedURL == "" {
 		fields.NormalizedURL = fields.URL
 	}
-	_ = db.EnsureScan(scanID)
+	if err := db.EnsureScan(scanID); err != nil {
+		return fmt.Errorf("ensure scan: %w", err)
+	}
 
 	var existingTrail string
 	_ = db.conn.QueryRow(`SELECT discovery_trail_json FROM endpoints WHERE scan_id = ? AND url = ? AND method = ?`,

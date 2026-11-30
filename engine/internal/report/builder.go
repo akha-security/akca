@@ -121,6 +121,14 @@ func (b *Builder) BuildMeta(opts Options) (Document, error) {
 	}
 
 	if opts.Template == TemplateInternal || opts.Template == TemplateAppendix {
+		if !opts.FastPartial {
+			assessments, err := b.db.ListModuleAssessments(opts.ScanID)
+			if err != nil {
+				doc.Warnings = append(doc.Warnings, "Module assessment counts could not be loaded.")
+			} else {
+				doc.ModuleAssessments = assessments
+			}
+		}
 		leads, err := b.buildManualLeads(opts)
 		if err != nil {
 			doc.Partial = true

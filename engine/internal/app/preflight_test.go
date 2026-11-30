@@ -12,6 +12,18 @@ import (
 	"github.com/akha-security/akca/engine/internal/storage"
 )
 
+func TestCoveragePreflightReportsUncheckedTargetsWithoutURLSecrets(t *testing.T) {
+	targets := []string{"https://user:secret@fixture.example.test/private?token=secret#secret", "https://other.example.test/"}
+	details := preflightBlockedDetails(targets, "preflight_http_error", 503, true)
+	if details["target"] != "https://fixture.example.test" || details["unchecked_target_count"] != 1 || details["status_code"] != 503 {
+		t.Fatalf("unexpected preflight diagnostics: %#v", details)
+	}
+	auth := preflightBlockedDetails(targets, "preflight_authentication_failed", 0, false)
+	if auth["target"] != nil || auth["unchecked_target_count"] != 2 {
+		t.Fatalf("unexpected preflight diagnostics: %#v", auth)
+	}
+}
+
 func TestPreflightFailsFastOnBadGateway(t *testing.T) {
 	if err := preflightStatusError(http.StatusBadGateway, false); err == nil {
 		t.Fatal("HTTP 502 must stop the scan")

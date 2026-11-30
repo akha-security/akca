@@ -9,6 +9,7 @@ import (
 
 	"github.com/akha-security/akca/engine/internal/browserpool"
 	"github.com/akha-security/akca/engine/internal/config"
+	"github.com/akha-security/akca/engine/internal/crawler"
 	"github.com/akha-security/akca/engine/internal/oast"
 )
 
@@ -48,14 +49,17 @@ func (e *Engine) runPreflightValidation(ctx context.Context, cfg config.ScanConf
 	e.emitCapabilityMatrix(cfg)
 	if loginSessionGuardEnabled(cfg) {
 		if err := e.ensureAuthenticatedSession(ctx); err != nil {
+			e.emitPreflightBlocked(cfg.Targets, "preflight_authentication_failed", 0, false)
 			return fmt.Errorf("authentication preflight failed: %w", err)
 		}
 	}
 	rr, err := e.client.Do(ctx, http.MethodGet, cfg.Targets[0], nil, map[string]string{"Cache-Control": "no-cache", "Pragma": "no-cache"})
 	if err != nil {
+		e.emitPreflightBlocked(cfg.Targets, "preflight_transport_error", 0, true)
 		return fmt.Errorf("target preflight failed: %w", err)
 	}
 	if err := preflightStatusError(rr.Response.StatusCode, scanHasConfiguredAuth(cfg)); err != nil {
+		e.emitPreflightBlocked(cfg.Targets, "preflight_http_error", rr.Response.StatusCode, true)
 		return err
 	}
 	if isNonstandardServerStatus(rr.Response.StatusCode) {
@@ -66,6 +70,22 @@ func (e *Engine) runPreflightValidation(ctx context.Context, cfg config.ScanConf
 	}
 	_ = e.Emit("preflight_ok", "target and authentication preflight passed", map[string]interface{}{"target": cfg.Targets[0], "status": rr.Response.StatusCode, "authenticated": scanHasConfiguredAuth(cfg)})
 	return nil
+}
+
+func preflightBlockedDetails(targets []string, reason string, status int, attempted bool) map[string]interface{} {
+	details := map[string]interface{}{
+		"phase": "preflight", "module": "crawling", "reason": reason,
+		"status_code": status, "unchecked_target_count": len(targets),
+	}
+	if attempted && len(targets) > 0 {
+		details["target"] = crawler.DiagnosticOrigin(targets[0])
+		details["unchecked_target_count"] = len(targets) - 1
+	}
+	return details
+}
+
+func (e *Engine) emitPreflightBlocked(targets []string, reason string, status int, attempted bool) {
+	_ = e.Emit("coverage_gap", "Preflight stopped before crawling started.", preflightBlockedDetails(targets, reason, status, attempted))
 }
 
 func (e *Engine) disableUnhealthyOAST(listener *oast.Listener) {

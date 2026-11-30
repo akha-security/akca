@@ -78,6 +78,8 @@ type Crawler struct {
 	stateGraph        *stategraph.Graph
 	seedRequestsOnly  bool
 	progressPhase     string
+	origins           map[string]*originCoverage
+	omissions         map[string]int
 }
 
 func New(scanID string, cfg config.ScanConfig, client HTTPDoer, scopeEngine *scope.Engine, db *storage.DB, emit EventSink) *Crawler {
@@ -208,7 +210,7 @@ func (c *Crawler) IngestSeeds(urls []string) int {
 	return added
 }
 
-func (c *Crawler) Crawl(ctx context.Context, seeds []string) error {
+func (c *Crawler) Crawl(ctx context.Context, seeds []string) (resultErr error) {
 	c.seedRequestsOnly = false
 	c.progressPhase = "crawling"
 	c.mu.Lock()
@@ -227,6 +229,13 @@ func (c *Crawler) Crawl(ctx context.Context, seeds []string) error {
 	c.eventBatch = nil
 	c.browserBlocked = make(map[string]struct{})
 	c.mu.Unlock()
+	c.initOriginCoverage(seeds)
+	defer func() {
+		incomplete := c.emitCoverageAccounting()
+		if resultErr == nil && incomplete > 0 {
+			resultErr = fmt.Errorf("%w: no usable content for %d configured target entries", ErrIncomplete, incomplete)
+		}
+	}()
 
 	_ = c.emit("crawler_started", "crawler started", map[string]interface{}{"scan_id": c.scanID})
 
@@ -336,7 +345,7 @@ func (c *Crawler) Crawl(ctx context.Context, seeds []string) error {
 	return nil
 }
 
-func (c *Crawler) recordNetworkError(err error) {
+func (c *Crawler) recordNetworkError(err error, origin string) {
 	kind := classifyNetworkError(err)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -345,6 +354,9 @@ func (c *Crawler) recordNetworkError(err error) {
 		c.networkErrorKinds = make(map[string]int)
 	}
 	c.networkErrorKinds[kind]++
+	if state := c.origins[origin]; state != nil {
+		state.networkErrors[kind]++
+	}
 }
 
 func classifyNetworkError(err error) string {
@@ -643,11 +655,15 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 		}
 	}
 	requestCtx, requestCancel := context.WithTimeout(ctx, requestTimeout)
+	origin := DiagnosticOrigin(visitURL)
+	c.mu.Lock()
+	c.originAttemptLocked(origin)
+	c.mu.Unlock()
 	rr, err := c.client.Do(requestCtx, method, visitURL, reqBody, reqHeaders)
 	requestCancel()
 	var recoveredSnapshot *BrowserSnapshot
 	if err != nil {
-		c.recordNetworkError(err)
+		c.recordNetworkError(err, origin)
 		// Entry pages can fail in the HTTP client before a status code exists
 		// (TLS, proxy, or a slow challenge). Give only an explicit GET seed one
 		// bounded browser navigation; speculative paths must not multiply the
@@ -695,10 +711,12 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 
 	c.mu.Lock()
 	c.pagesVisited++
-	if rr.Response.StatusCode >= 200 && rr.Response.StatusCode < 300 && strings.TrimSpace(rr.Response.Body) != "" &&
-		(usableApplicationSource(source) || isHTMLDocumentResponse(rr.Response.Headers, rr.Response.Body)) {
+	usable := rr.Response.StatusCode >= 200 && rr.Response.StatusCode < 300 && strings.TrimSpace(rr.Response.Body) != "" &&
+		(usableApplicationSource(source) || isHTMLDocumentResponse(rr.Response.Headers, rr.Response.Body))
+	if usable {
 		c.contentPages++
 	}
+	c.originResponseLocked(origin, rr.Response.StatusCode, usable)
 	if rr.Response.StatusCode >= 400 {
 		c.rejectedPages++
 	}
@@ -1216,6 +1234,9 @@ func (c *Crawler) enqueueCandidate(rawURL, method string, depth int, source Disc
 	// huge link set to allocate an effectively unbounded queue before any of the
 	// links had been fetched.
 	if limit := c.cfg.MaxEndpointsLimit(); limit > 0 && len(c.seen) >= limit {
+		if c.omissions != nil {
+			c.omissions["endpoint_limit"]++
+		}
 		c.mu.Unlock()
 		return
 	}
@@ -1223,6 +1244,9 @@ func (c *Crawler) enqueueCandidate(rawURL, method string, depth int, source Disc
 	// route cannot consume the entire user-selected budget. Exhaustive Full Scan
 	// has no implicit variant cap.
 	if c.discoveryIsBounded(budget) && !c.acceptQueryVariantLocked(norm, method) {
+		if c.omissions != nil {
+			c.omissions["variant_limit"]++
+		}
 		c.mu.Unlock()
 		return
 	}
@@ -1261,6 +1285,9 @@ func (c *Crawler) enqueueCandidate(rawURL, method string, depth int, source Disc
 	// reporting, but we do not crawl them further to respect MaxDepth.
 	if budget.MaxDepth > 0 && depth > budget.MaxDepth {
 		c.mu.Lock()
+		if c.omissions != nil {
+			c.omissions["depth_limit"]++
+		}
 		delete(c.seen, key)
 		c.mu.Unlock()
 		return

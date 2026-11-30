@@ -581,6 +581,78 @@ func pathDiscoveryHTML(entries []PathDiscoveryEntry) string {
 	return fmt.Sprintf(`<details class="technical-details"><summary>Discovered paths (%d)</summary>%s</details>`, len(entries), scrollTableHTML(b.String()))
 }
 
+const moduleAssessmentNote = "Counts describe recorded module inputs, not unique endpoints. Zero recorded findings does not establish absence of a vulnerability."
+
+func moduleAssessmentName(module string) string {
+	switch module {
+	case "ssrf":
+		return "SSRF"
+	case "graphql":
+		return "GraphQL"
+	default:
+		return "Module"
+	}
+}
+
+func moduleAssessmentState(row storage.ModuleAssessment) string {
+	switch row.State {
+	case "activity_only":
+		return "Activity recorded; no assessment summary"
+	case "not_tested":
+		return "No inputs tested"
+	case "tested":
+		if row.RecordedFindings == 0 {
+			return "Tested; no recorded finding"
+		}
+		return "Tested; findings recorded"
+	default:
+		return "No assessment record"
+	}
+}
+
+func moduleAssessmentCount(row storage.ModuleAssessment, value int64) string {
+	if row.SummaryRuns == 0 {
+		return "—"
+	}
+	return fmt.Sprint(value)
+}
+
+func moduleAssessmentFraction(row storage.ModuleAssessment) string {
+	if row.SummaryRuns == 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%d / %d", row.InputsTested, row.InputsTotal)
+}
+
+func moduleAssessmentReason(code string) string {
+	switch code {
+	case "no_parameter":
+		return "No parameter"
+	case "not_applicable":
+		return "Not applicable"
+	case "budget":
+		return "Budget"
+	default:
+		return "Other recorded reason"
+	}
+}
+
+func moduleAssessmentsHTML(rows []storage.ModuleAssessment) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `<p class="meta-line">%s</p><table><thead><tr><th>Module</th><th>Outcome</th><th>Tested / received</th><th>Eligible</th><th>Skipped</th><th>Recorded findings</th></tr></thead><tbody>`, moduleAssessmentNote)
+	for _, row := range rows {
+		fmt.Fprintf(&b, "<tr><th>%s</th><td>%s", moduleAssessmentName(row.Module), moduleAssessmentState(row))
+		for _, item := range row.SkipReasons {
+			fmt.Fprintf(&b, "<br><small>%s: %d</small>", moduleAssessmentReason(item.Reason), item.Count)
+		}
+		fmt.Fprintf(&b, "</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>",
+			moduleAssessmentFraction(row), moduleAssessmentCount(row, row.InputsEligible),
+			moduleAssessmentCount(row, row.InputsSkipped), row.RecordedFindings)
+	}
+	b.WriteString("</tbody></table>")
+	return b.String()
+}
+
 func coverageDiagnosticsHTML(entries []CoverageEntry) string {
 	if len(entries) == 0 {
 		return `<p class="meta-line">No coverage limitations or suppressed verification candidates were recorded.</p>`
