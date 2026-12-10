@@ -371,7 +371,7 @@ func TestBrowserRecoveryCoversAuthAndChallengeStatuses(t *testing.T) {
 	}
 }
 
-func TestBrowserCookiesAreAdoptedForLaterCrawlRequests(t *testing.T) {
+func TestBrowserCookiesStayInBrowser(t *testing.T) {
 	cfg := config.DefaultScanConfig()
 	cfg.IncludeDomains = []string{"example.test"}
 	db, err := storage.Open(t.TempDir() + "/browser-session.db")
@@ -391,11 +391,8 @@ func TestBrowserCookiesAreAdoptedForLaterCrawlRequests(t *testing.T) {
 	if err = c.Crawl(context.Background(), []string{"https://example.test/"}); err != nil {
 		t.Fatal(err)
 	}
-	if client.sessionCookies["clearance"] != "browser-value" {
-		t.Fatalf("browser cookies were not adopted: %v", client.sessionCookies)
-	}
-	if _, invalid := client.sessionCookies[".example.test|sid"]; invalid {
-		t.Fatalf("ambiguous CDP cookie name was adopted: %v", client.sessionCookies)
+	if len(client.sessionCookies) != 0 {
+		t.Fatal("browser credentials leaked into the shared HTTP session")
 	}
 }
 
@@ -581,5 +578,47 @@ func TestCrawlFollowsRedirectAndRenderedLinks(t *testing.T) {
 				t.Fatalf("unexpected crawl request: %s", tc.absent)
 			}
 		})
+	}
+}
+
+func TestCrawlerMetadataOmitsCredentialHeaders(t *testing.T) {
+	wire := map[string]string{"aUtHoRiZaTiOn": "fixture-only", "Set-Cookie": "fixture-only", "Content-Type": "text/html"}
+	out := crawlerMetadataHeaders(wire)
+	if len(out) != 1 || out["Content-Type"] != "text/html" || len(wire) != 3 {
+		t.Fatal("crawler metadata must remove credentials without changing the wire map")
+	}
+	if out := crawlerMetadataURL("https://name:fixture@example.test/page?key=fixture#extra"); out != "https://example.test/page" {
+		t.Fatalf("unexpected safe URL: %q", out)
+	}
+}
+
+func TestCrawlerWAF200DoesNotCountAsUsableDocument(t *testing.T) {
+	cfg := config.DefaultScanConfig()
+	cfg.IncludeDomains = []string{"example.test"}
+	cfg.EnableHeadlessCrawler = false
+	db, err := storage.Open(t.TempDir() + "/crawl.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	entry := "https://example.test/"
+	fake := &discoveryClient{
+		responses: map[string]httpclient.ResponseRecord{
+			entry: {StatusCode: 200, WAFBlocked: true, Body: `<html><a href="/page">Fixture</a></html>`},
+		},
+		visited: map[string]bool{},
+	}
+	c := New("policy-block-fixture", cfg, fake, scope.NewEngine(cfg), db, nil)
+	if err := c.Crawl(context.Background(), []string{entry}); err == nil {
+		t.Fatal("blocked-only history must not be successful")
+	}
+	if c.contentPages != 0 || fake.visited["https://example.test/page"] {
+		t.Fatal("a known block must not count as application content or enqueue links")
+	}
+	if reason := c.origins[entry[:len(entry)-1]].reason(); reason != "target_waf_blocked" {
+		t.Fatalf("block reason = %q", reason)
 	}
 }

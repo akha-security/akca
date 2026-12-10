@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"path"
 	"strings"
@@ -159,7 +160,11 @@ func isScriptURL(rawURL string) bool {
 // non-empty it is stored on the finding row so the UI can render HTTP proof even
 // if the separate evidence table lookup fails.
 func (db *DB) SaveFinding(scanID, title, severity, vulnClass, description, endpoint, parameter string, confidence float64, evidenceJSON string) (int64, error) {
-	res, err := db.conn.Exec(`
+	return saveFinding(db.conn, scanID, title, severity, vulnClass, description, endpoint, parameter, confidence, evidenceJSON)
+}
+
+func saveFinding(exec findingExecutor, scanID, title, severity, vulnClass, description, endpoint, parameter string, confidence float64, evidenceJSON string) (int64, error) {
+	res, err := exec.Exec(`
 INSERT INTO findings (scan_id, title, description, severity, confidence, confidence_score, vuln_class, endpoint_url, parameter, evidence_json)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		scanID, title, description, severity, confidenceLabel(confidence), confidence, vulnClass, endpoint, parameter, evidenceJSON,
@@ -198,4 +203,87 @@ FROM findings WHERE id = ?`, findingID).Scan(
 		return rec, sql.ErrNoRows
 	}
 	return rec, err
+}
+
+// EvidenceDisplayURL removes credentials, query data and fragments from URLs
+// displayed in finding evidence. This value is never used to replay a request.
+func EvidenceDisplayURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	return u.String()
+}
+
+type findingExecutor interface {
+	Exec(string, ...any) (sql.Result, error)
+}
+
+// SaveFindingWithProof commits the finding row and its typed observations
+// together. Callers decide whether to publish an event only after it succeeds.
+func (db *DB) SaveFindingWithProof(scanID, title, severity, vulnClass, description, endpoint, parameter string, confidence float64, evidenceType, evidenceJSON string, observations []VerificationObservationRecord) (int64, error) {
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	id, err := saveFinding(tx, scanID, title, severity, vulnClass, description, endpoint, parameter, confidence, evidenceJSON)
+	if err != nil {
+		return 0, err
+	}
+	if err := saveFindingProof(tx, scanID, id, evidenceType, evidenceJSON, observations); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// SaveFindingProofVariant keeps supplemental evidence consistent with its
+// observation rows without modifying the original finding.
+func (db *DB) SaveFindingProofVariant(scanID string, id int64, evidenceType, evidenceJSON string, observations []VerificationObservationRecord) error {
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := saveFindingProof(tx, scanID, id, evidenceType, evidenceJSON, observations); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func saveFindingProof(tx *sql.Tx, scanID string, id int64, evidenceType, evidenceJSON string, observations []VerificationObservationRecord) error {
+	if len(observations) == 0 {
+		return fmt.Errorf("finding proof has no observations")
+	}
+	if _, err := tx.Exec(`
+INSERT INTO evidence (scan_id, finding_id, evidence_type, evidence_json)
+VALUES (?, ?, ?, ?)`, scanID, id, evidenceType, evidenceJSON); err != nil {
+		return err
+	}
+	for _, item := range observations {
+		if item.ID == "" || item.ScanID != scanID {
+			return fmt.Errorf("finding proof observation has an invalid ID or scan binding")
+		}
+		if err := saveVerificationObservation(tx, id, item); err != nil {
+			return err
+		}
+		// The existing observation table uses a globally unique ID. A stale
+		// collision must not silently leave the new finding without proof.
+		var owner int64
+		if err := tx.QueryRow("SELECT COALESCE(finding_id,0) FROM verification_observations WHERE id = ?", item.ID).Scan(&owner); err != nil {
+			return err
+		}
+		if owner != id {
+			return fmt.Errorf("finding proof observation already belongs to another finding")
+		}
+	}
+	return nil
 }

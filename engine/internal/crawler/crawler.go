@@ -2,6 +2,7 @@ package crawler
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,6 +79,8 @@ type Crawler struct {
 	stateGraph        *stategraph.Graph
 	seedRequestsOnly  bool
 	progressPhase     string
+	origins           map[string]*originCoverage
+	omissions         map[string]int
 }
 
 func New(scanID string, cfg config.ScanConfig, client HTTPDoer, scopeEngine *scope.Engine, db *storage.DB, emit EventSink) *Crawler {
@@ -208,7 +211,7 @@ func (c *Crawler) IngestSeeds(urls []string) int {
 	return added
 }
 
-func (c *Crawler) Crawl(ctx context.Context, seeds []string) error {
+func (c *Crawler) Crawl(ctx context.Context, seeds []string) (resultErr error) {
 	c.seedRequestsOnly = false
 	c.progressPhase = "crawling"
 	c.mu.Lock()
@@ -227,6 +230,13 @@ func (c *Crawler) Crawl(ctx context.Context, seeds []string) error {
 	c.eventBatch = nil
 	c.browserBlocked = make(map[string]struct{})
 	c.mu.Unlock()
+	c.initOriginCoverage(seeds)
+	defer func() {
+		incomplete := c.emitCoverageAccounting()
+		if resultErr == nil && incomplete > 0 {
+			resultErr = fmt.Errorf("%w: no usable content for %d configured target entries", ErrIncomplete, incomplete)
+		}
+	}()
 
 	_ = c.emit("crawler_started", "crawler started", map[string]interface{}{"scan_id": c.scanID})
 
@@ -336,7 +346,7 @@ func (c *Crawler) Crawl(ctx context.Context, seeds []string) error {
 	return nil
 }
 
-func (c *Crawler) recordNetworkError(err error) {
+func (c *Crawler) recordNetworkError(err error, origin string) {
 	kind := classifyNetworkError(err)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -345,6 +355,9 @@ func (c *Crawler) recordNetworkError(err error) {
 		c.networkErrorKinds = make(map[string]int)
 	}
 	c.networkErrorKinds[kind]++
+	if state := c.origins[origin]; state != nil {
+		state.networkErrors[kind]++
+	}
 }
 
 func classifyNetworkError(err error) string {
@@ -643,11 +656,15 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 		}
 	}
 	requestCtx, requestCancel := context.WithTimeout(ctx, requestTimeout)
+	origin := DiagnosticOrigin(visitURL)
+	c.mu.Lock()
+	c.originAttemptLocked(origin)
+	c.mu.Unlock()
 	rr, err := c.client.Do(requestCtx, method, visitURL, reqBody, reqHeaders)
 	requestCancel()
 	var recoveredSnapshot *BrowserSnapshot
 	if err != nil {
-		c.recordNetworkError(err)
+		c.recordNetworkError(err, origin)
 		// Entry pages can fail in the HTTP client before a status code exists
 		// (TLS, proxy, or a slow challenge). Give only an explicit GET seed one
 		// bounded browser navigation; speculative paths must not multiply the
@@ -695,18 +712,31 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 
 	c.mu.Lock()
 	c.pagesVisited++
-	if rr.Response.StatusCode >= 200 && rr.Response.StatusCode < 300 && strings.TrimSpace(rr.Response.Body) != "" &&
-		(usableApplicationSource(source) || isHTMLDocumentResponse(rr.Response.Headers, rr.Response.Body)) {
+	blockedByPolicy := rr.Response.WAFBlocked || rr.Response.StatusCode == http.StatusTooManyRequests
+	usable := !blockedByPolicy && rr.Response.StatusCode >= 200 && rr.Response.StatusCode < 300 && strings.TrimSpace(rr.Response.Body) != "" &&
+		(usableApplicationSource(source) || isHTMLDocumentResponse(rr.Response.Headers, rr.Response.Body))
+	if usable {
 		c.contentPages++
 	}
-	if rr.Response.StatusCode >= 400 {
+	c.originResponseLocked(origin, rr.Response.StatusCode, usable)
+	if blockedByPolicy {
+		if state := c.origins[origin]; state != nil {
+			state.policyBlocked = true
+		}
+	}
+	if blockedByPolicy || rr.Response.StatusCode >= 400 {
 		c.rejectedPages++
 	}
 	c.mu.Unlock()
-	if (source == SourceSeed || item.Why == "redirect landing page") && rr.Response.StatusCode >= 400 {
-		_ = c.emit("coverage_gap", fmt.Sprintf("Crawler could not access %s: HTTP %d (%d response bytes). Discovery is incomplete.", rawURL, rr.Response.StatusCode, len(rr.Response.Body)), map[string]interface{}{
-			"phase": "crawling", "url": rawURL, "status_code": rr.Response.StatusCode,
-		})
+	recoveredDocument := false
+	if (source == SourceSeed || item.Why == "redirect landing page") && (blockedByPolicy || rr.Response.StatusCode >= 400) {
+		defer func() {
+			if !recoveredDocument {
+				_ = c.emit("coverage_gap", fmt.Sprintf("Crawler could not use the entry response: HTTP %d. Discovery is incomplete.", rr.Response.StatusCode), map[string]interface{}{
+					"phase": "crawling", "target": origin, "status_code": rr.Response.StatusCode,
+				})
+			}
+		}()
 	}
 	var endpointID *int64
 	if id, idErr := c.db.GetEndpointID(c.scanID, rawURL, method); idErr == nil {
@@ -738,6 +768,11 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 		ResponseStatus: rr.Response.StatusCode, ResponseHeaders: rr.Response.Headers,
 		ResponseBody: rr.Response.Body, FetchedViaGETFallback: false,
 	})
+	// A recognized block page is not application content, even with HTTP 200.
+	// Stop without browser fallback or extracting links from that response.
+	if blockedByPolicy {
+		return nil
+	}
 
 	// Auto-adopt redirect landing hosts into active scope with strict policy (apex <-> www by default)
 	if loc := rr.Response.Headers["Location"]; loc != "" {
@@ -845,7 +880,6 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 
 	var browserState *BrowserSnapshot
 	if recoveredSnapshot != nil {
-		c.adoptBrowserCookies(recoveredSnapshot.Cookies)
 		browserState = recoveredSnapshot
 		discovered = append(discovered, recoveredSnapshot.NetworkCalls...)
 	}
@@ -867,6 +901,9 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 		if instrumented, ok := c.browser.(InstrumentedBrowserFetcher); ok {
 			snapshot, browserErr := instrumented.FetchInstrumented(ctx, rawURL)
 			c.recordBrowserBlocked(snapshot.BlockedResources)
+			if browserErr == nil && snapshot.URL != "" && !c.scope.IsInScope(snapshot.URL) {
+				browserErr = errors.New("browser document is outside the configured scope")
+			}
 			if deniedDocument && browserErr == nil {
 				if snapshot.DocumentStatus < 200 || snapshot.DocumentStatus >= 300 ||
 					strings.TrimSpace(snapshot.DOM) == "" || !c.scope.IsInScope(snapshot.URL) {
@@ -875,7 +912,9 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 					c.mu.Lock()
 					c.contentPages++
 					c.browserRecovered++
+					c.originResponseLocked(origin, snapshot.DocumentStatus, true)
 					c.mu.Unlock()
+					recoveredDocument = true
 					c.recordEndpoint(rawURL, method, source, 1, depth, "browser document after HTTP rejection", &RequestTemplate{
 						Method: method, URL: snapshot.URL, ResponseStatus: snapshot.DocumentStatus,
 						ResponseBody: snapshot.DOM, ResponseHeaders: map[string]string{"Content-Type": "text/html"},
@@ -887,7 +926,6 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 				_ = c.emit("coverage_gap", "Browser discovery unavailable: "+browserErr.Error(), map[string]interface{}{"url": rawURL, "phase": "crawling"})
 			}
 			if browserErr == nil {
-				c.adoptBrowserCookies(snapshot.Cookies)
 				browserState = &snapshot
 				discovered = append(discovered, snapshot.NetworkCalls...)
 				base := pageURL
@@ -942,7 +980,7 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 		}
 		_, _ = c.stateGraph.AddTransition(c.scanID, fromID, node.ID,
 			strings.ToLower(method)+" "+string(source),
-			map[string]interface{}{"method": method, "url": visitURL, "headers": reqHeaders, "body": string(reqBody)},
+			map[string]interface{}{"method": method, "url": visitURL, "headers": crawlerMetadataHeaders(reqHeaders)},
 			nil, nil, method == http.MethodGet || method == http.MethodHead)
 	}
 
@@ -999,34 +1037,7 @@ func shouldRenderWithBrowser(body string, source DiscoverySource, method string,
 	return !hasNavigation
 }
 
-type crawlSessionUpdater interface {
-	SetSession(cookies map[string]string, headers map[string]string)
-}
-
-// adoptBrowserCookies carries cookies created during a browser navigation
-// (login redirects, anti-bot clearance, SPA bootstrap) into later HTTP crawl
-// requests. Ambiguous CDP keys use "domain|name" and are not valid Cookie
-// header names, so they are deliberately skipped.
-func (c *Crawler) adoptBrowserCookies(cookies map[string]string) {
-	if len(cookies) == 0 {
-		return
-	}
-	clean := make(map[string]string, len(cookies))
-	for name, value := range cookies {
-		name = strings.TrimSpace(name)
-		if name == "" || strings.ContainsAny(name, "|;=\r\n") {
-			continue
-		}
-		clean[name] = value
-	}
-	if len(clean) == 0 {
-		return
-	}
-	if updater, ok := c.client.(crawlSessionUpdater); ok {
-		updater.SetSession(clean, nil)
-	}
-}
-
+// Browser credentials remain inside Chromium's origin/path-scoped jar.
 func (c *Crawler) graphIdentity() string {
 	if len(c.cfg.AuthProfiles) > 0 {
 		if id := strings.TrimSpace(c.cfg.AuthProfiles[0].ID); id != "" {
@@ -1064,6 +1075,29 @@ func cloneHeaderMap(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// crawlerMetadataHeaders removes credentials from stored discovery metadata, not the wire request.
+func crawlerMetadataHeaders(headers map[string]string) map[string]string {
+	out := cloneHeaderMap(headers)
+	for name := range out {
+		switch strings.ToLower(strings.TrimSpace(name)) {
+		case "authorization", "proxy-authorization", "cookie", "set-cookie", "set-cookie2",
+			"x-api-key", "api-key", "x-auth-token", "x-csrf-token", "x-xsrf-token",
+			"authentication-info", "proxy-authentication-info":
+			delete(out, name)
+		}
+	}
+	return out
+}
+
+func crawlerMetadataURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	u.User, u.RawQuery, u.Fragment, u.RawFragment, u.ForceQuery = nil, "", "", "", false
+	return u.String()
 }
 
 func mergeHeaderMaps(a, b map[string]string) map[string]string {
@@ -1216,6 +1250,9 @@ func (c *Crawler) enqueueCandidate(rawURL, method string, depth int, source Disc
 	// huge link set to allocate an effectively unbounded queue before any of the
 	// links had been fetched.
 	if limit := c.cfg.MaxEndpointsLimit(); limit > 0 && len(c.seen) >= limit {
+		if c.omissions != nil {
+			c.omissions["endpoint_limit"]++
+		}
 		c.mu.Unlock()
 		return
 	}
@@ -1223,6 +1260,9 @@ func (c *Crawler) enqueueCandidate(rawURL, method string, depth int, source Disc
 	// route cannot consume the entire user-selected budget. Exhaustive Full Scan
 	// has no implicit variant cap.
 	if c.discoveryIsBounded(budget) && !c.acceptQueryVariantLocked(norm, method) {
+		if c.omissions != nil {
+			c.omissions["variant_limit"]++
+		}
 		c.mu.Unlock()
 		return
 	}
@@ -1261,6 +1301,9 @@ func (c *Crawler) enqueueCandidate(rawURL, method string, depth int, source Disc
 	// reporting, but we do not crawl them further to respect MaxDepth.
 	if budget.MaxDepth > 0 && depth > budget.MaxDepth {
 		c.mu.Lock()
+		if c.omissions != nil {
+			c.omissions["depth_limit"]++
+		}
 		delete(c.seen, key)
 		c.mu.Unlock()
 		return
@@ -1334,8 +1377,14 @@ func (c *Crawler) recordEndpoint(rawURL, method string, source DiscoverySource, 
 	if err != nil {
 		return
 	}
-	if tmpl != nil && len(tmpl.ResponseBody) > 4096 {
-		tmpl.ResponseBody = tmpl.ResponseBody[:4096] + "...[truncated]"
+	if tmpl != nil {
+		copy := *tmpl
+		copy.Headers = crawlerMetadataHeaders(copy.Headers)
+		copy.ResponseHeaders = crawlerMetadataHeaders(copy.ResponseHeaders)
+		if len(copy.ResponseBody) > 4096 {
+			copy.ResponseBody = copy.ResponseBody[:4096] + "...[truncated]"
+		}
+		tmpl = &copy
 	}
 
 	isSeed := source == SourceSeed || source == SourceSeedIngest
@@ -1446,7 +1495,7 @@ func (c *Crawler) scanSecrets(sourceURL, body string) {
 		if !secretscan.IsReportable(m) {
 			continue
 		}
-		key := m.Kind + "|" + m.Value
+		key := fmt.Sprintf("%s:%x", m.Kind, sha256.Sum256([]byte(m.Value)))
 		c.mu.Lock()
 		if _, ok := c.secretsSeen[key]; ok {
 			c.mu.Unlock()
@@ -1457,32 +1506,35 @@ func (c *Crawler) scanSecrets(sourceURL, body string) {
 
 		sev := secretscan.Severity(m.Confidence)
 		title := "Secret exposed in response (" + m.Kind + ")"
-		desc := m.Kind + " detected in response body: " + m.Value
-		evidence := secretscan.EvidenceJSONWithResponse(m.Kind, m.Value, sourceURL, m.Line, content)
+		reportURL := crawlerMetadataURL(sourceURL)
+		desc := m.Kind + " detected in response body: " + m.Redacted
+		evidence := secretscan.EvidenceJSON(m.Kind, m.Redacted, reportURL, m.Line)
 		findingID, err := c.db.SaveFinding(c.scanID,
 			title,
 			sev,
 			"secret_exposure",
 			desc,
-			sourceURL, "", m.Confidence, evidence)
+			reportURL, "", m.Confidence, evidence)
 		if err != nil {
+			c.mu.Lock()
+			delete(c.secretsSeen, key)
+			c.mu.Unlock()
 			_ = c.emit("log", "passive secret finding could not be persisted", map[string]interface{}{
-				"scan_id": c.scanID, "url": sourceURL, "kind": m.Kind, "error": err.Error(),
+				"scan_id": c.scanID, "url": reportURL, "kind": m.Kind, "error": err.Error(),
 			})
 			continue
 		}
 		_ = c.emit("finding_detected", title, findingevent.Payload(findingevent.Data{
 			FindingID: findingID, ScanID: c.scanID, Title: title, Severity: sev,
-			VulnClass: "secret_exposure", Endpoint: sourceURL, Location: "response_body",
-			Method: "GET", Payload: m.Value, Signal: "passive_secret", Score: m.Confidence,
+			VulnClass: "secret_exposure", Endpoint: reportURL, Location: "response_body",
+			Method: "GET", Payload: m.Redacted, Signal: "passive_secret", Score: m.Confidence,
 			Passive: true,
 		}))
 		_ = c.emit("secret_detected", m.Kind, map[string]interface{}{
 			"scan_id": c.scanID, "kind": m.Kind, "redacted": m.Redacted,
-			"value": m.Value,
-			"url":   sourceURL, "confidence": m.Confidence, "line": m.Line,
+			"url": reportURL, "confidence": m.Confidence, "line": m.Line,
 			"severity": sev, "title": title,
-			"vuln_class": "secret_exposure", "endpoint": sourceURL,
+			"vuln_class": "secret_exposure", "endpoint": reportURL,
 		})
 	}
 }

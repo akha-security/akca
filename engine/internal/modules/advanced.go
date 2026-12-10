@@ -141,6 +141,10 @@ func hasStandaloneWord(body, word string) bool {
 }
 
 func (r *Runner) runSmuggling(ctx context.Context, target ScanTarget) []ModuleFinding {
+	if strings.TrimSpace(r.cfg.ProxyURL) != "" {
+		r.emitSkip("smuggling", target, rawSmugglingProxyUnsupported)
+		return nil
+	}
 	if ok, reason := r.shouldRunModule("smuggling", target); !ok {
 		r.emitSkip("smuggling", target, reason)
 		return nil

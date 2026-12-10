@@ -408,7 +408,8 @@ func evaluateProofPolicy(candidate Candidate, result Result) (ProofType, bool) {
 	case ProofOAST:
 		return proofType, roles[RoleOASTCallback] > 0
 	case ProofDOMExecution:
-		return proofType, roles[RoleDOMExecution] > 0 && roles[RolePositiveProbe] > 0
+		controlsOK := !policy.RequiresNegativeControl || negativeControlSatisfied(candidate, result, roles, false)
+		return proofType, candidate.DOMExecuted && controlsOK && roles[RoleDOMExecution] > 0 && roles[RolePositiveProbe] > 0
 	case ProofRuntimeTrace:
 		return proofType, roles[RoleRuntimeTrace] > 0
 	case ProofBooleanPair:

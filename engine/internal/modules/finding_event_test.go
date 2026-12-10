@@ -2,6 +2,7 @@ package modules
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -298,5 +299,86 @@ func testParameterizedFinding(module, payloadValue, signal string) ModuleFinding
 				},
 			},
 		},
+	}
+}
+
+func TestEvidencePrivacyKeepsTypedMetadataWithoutReplay(t *testing.T) {
+	f := ModuleFinding{VulnClass: "sqli", Title: "title-secret", Description: "description-secret", Endpoint: "https://site:login-secret@fixture.invalid/path?token=query-secret", Parameter: "input"}
+	f.Evidence = Evidence{
+		Module: "sqli", Signal: "typed_signal", RawRequest: "raw-secret",
+		Payload:    payloadgen.Payload{Value: "input-secret", Variant: "safe_variant"},
+		Request:    httpclient.RequestRecord{Method: "GET", URL: "https://fixture.invalid/path?token=url-secret", Headers: map[string]string{"Authorization": "header-secret"}, Body: "request-secret"},
+		Response:   httpclient.ResponseRecord{StatusCode: 200, Headers: map[string]string{"Set-Cookie": "cookie-secret"}, Body: "response-secret"},
+		ReplayPlan: []ReplayStep{{Request: httpclient.RequestRecord{URL: "https://fixture.invalid/?token=replay-secret"}}},
+		Verification: verification.Result{ProofType: verification.ProofDifferentialReplay, Observations: []verification.Observation{{
+			ID: "fixture-id", Role: verification.RolePositiveProbe, Endpoint: f.Endpoint, RequestURL: f.Endpoint,
+			RequestHash: "fixture-hash", BrowserData: "browser-secret",
+		}}},
+	}
+	stored := findingForStorage(f)
+	encoded, err := json.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "-secret") {
+		t.Fatal("durable finding retained fixture secrets")
+	}
+	if stored.Endpoint != "https://fixture.invalid/path" || stored.Evidence.Response.StatusCode != 200 ||
+		stored.Evidence.Verification.Observations[0].RequestHash != "fixture-hash" || stored.Evidence.Payload.Variant != "safe_variant" {
+		t.Fatal("typed metadata was not preserved")
+	}
+	if stored.Evidence.Request.URL != "" || len(stored.Evidence.ReplayPlan) != 0 {
+		t.Fatal("sanitized evidence must not be replayable")
+	}
+	r := &Runner{scanID: "fixture"}
+	if r.findingKey(f) != r.findingKey(stored) || f.Evidence.Request.Headers["Authorization"] != "header-secret" || f.Evidence.Verification.Observations[0].BrowserData != "browser-secret" {
+		t.Fatal("storage projection changed original inputs or deduplication")
+	}
+}
+
+func TestEvidencePrivacyDoesNotPublishWhenProofInsertFails(t *testing.T) {
+	db, err := storage.Open(t.TempDir() + "/proof.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnsureScan("privacy-fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Conn().Exec("CREATE TRIGGER privacy_fail BEFORE INSERT ON verification_observations BEGIN SELECT RAISE(ABORT, 'fixture failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+	events := 0
+	r := &Runner{scanID: "privacy-fixture", db: db, emit: func(kind, _ string, _ map[string]interface{}) error {
+		if kind == "finding_detected" {
+			events++
+		}
+		return nil
+	}}
+	const endpoint = "https://fixture.invalid/"
+	f := ModuleFinding{Title: "fixture", VulnClass: "sqli", Endpoint: endpoint, Confidence: verification.Confirmed,
+		Evidence: Evidence{Module: "sqli", Request: httpclient.RequestRecord{Method: "GET"}, Verification: verification.Result{
+			ProofType: verification.ProofDifferentialReplay, ProofPolicy: verification.CurrentProofPolicyVersion, ProofSatisfied: true,
+			Observations: []verification.Observation{verification.NewHTTPObservation("privacy-fixture", "sqli", endpoint, "", "", verification.RolePositiveProbe, 1, "", "GET", endpoint, "", nil, verification.ResponseSnapshot{StatusCode: 200, Body: "fixture"})},
+		}},
+	}
+	if err := r.persistFinding(f); err == nil {
+		t.Fatal("expected insert error")
+	}
+	findings, err := db.ListFindings("privacy-fixture", 20, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 0 || events != 0 {
+		t.Fatalf("partial proof was committed: findings=%d events=%d", len(findings), events)
+	}
+	if _, err := db.Conn().Exec("DROP TRIGGER privacy_fail"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.persistFinding(f); err != nil || events != 1 {
+		t.Fatalf("dedup key not released after rollback: events=%d err=%v", events, err)
 	}
 }

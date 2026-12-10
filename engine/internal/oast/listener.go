@@ -116,7 +116,7 @@ func (l *Listener) startProvider() error {
 	return nil
 }
 
-func (l *Listener) RecordProbe(payload, location string, request httpclient.RequestRecord) {
+func (l *Listener) RecordProbe(payload, _ string, _ httpclient.RequestRecord) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now().UTC()
@@ -126,10 +126,8 @@ func (l *Listener) RecordProbe(payload, location string, request httpclient.Requ
 		if correlation.CallbackURL == "" || (!strings.Contains(payload, correlation.CallbackURL) && !strings.Contains(payload, host)) {
 			continue
 		}
-		correlation.Payload = payload
-		correlation.Location = location
-		correlation.Method = request.Method
-		correlation.Request = request
+		// This token may have been reused. Do not attach the most recent
+		// exchange as provenance for a later callback.
 		correlation.ProbeSentAt = now
 		l.correlations[token] = correlation
 		return
@@ -349,15 +347,14 @@ func (l *Listener) handleInteraction(interaction Interaction, domain string, cor
 	record := CallbackRecord{
 		ScanID: correlation.ScanID, PayloadID: correlation.PayloadID,
 		Protocol: interaction.Protocol, SourceIP: interaction.RemoteAddress,
-		Interaction: sanitizeInteraction(interaction), Correlation: correlation,
+		Interaction: interaction, Correlation: correlation,
 		Strength:   strength,
 		ReceivedAt: time.Now().UTC(),
 	}
 
-	upgraded := false
 	if l.db != nil {
-		upgraded, _ = l.db.UpgradeFindingConfidenceOAST(correlation)
-		record.ConfidenceUp = upgraded
+		// The drain phase validates persisted callback proof before publishing
+		// a result; an in-place confidence change here would precede durability.
 		if err := l.db.SaveOASTCallback(correlation.ScanID, correlation.PayloadID, record); err != nil {
 			l.mu.Lock()
 			if previousStrength > 0 {
@@ -369,26 +366,28 @@ func (l *Listener) handleInteraction(interaction Interaction, domain string, cor
 			return
 		}
 	}
-	record.ConfidenceUp = upgraded
 
 	_ = l.emit("oast_callback_received", correlation.PayloadID, map[string]interface{}{
 		"scan_id": correlation.ScanID, "payload_id": correlation.PayloadID,
 		"endpoint": correlation.EndpointURL, "parameter": correlation.Parameter,
 		"vuln_class": correlation.VulnClass, "protocol": interaction.Protocol,
 		"source_ip": record.SourceIP, "timestamp": record.ReceivedAt,
-		"confidence_upgraded": upgraded, "correlation": correlation,
+		"confidence_upgraded": false, "correlation": correlation,
 	})
 }
 
 func sanitizeInteraction(interaction Interaction) Interaction {
 	interaction.RemoteAddress = redactSourceAddress(interaction.RemoteAddress)
-	if len(interaction.RawRequest) > 8<<10 {
-		interaction.RawRequest = interaction.RawRequest[:8<<10]
-	}
+	interaction.RawRequest = ""
 	return interaction
 }
 
 func sanitizeCorrelation(correlation Correlation) Correlation {
+	correlation.EndpointURL = storage.EvidenceDisplayURL(correlation.EndpointURL)
+	correlation.CallbackURL = storage.EvidenceDisplayURL(correlation.CallbackURL)
+	correlation.Request = httpclient.RequestRecord{}
+	correlation.Payload = ""
+	correlation.Method = ""
 	return correlation
 }
 

@@ -37,7 +37,6 @@ func (r *Runner) runFileUpload(ctx context.Context, target ScanTarget) []ModuleF
 	var out []ModuleFinding
 	for _, probe := range []struct {
 		extension, contentType, prefix, signal string
-		customFilename                         string
 	}{
 		{extension: ".php", contentType: "image/png", prefix: "", signal: "extension_bypass"},
 		{extension: ".phtml", contentType: "image/jpeg", prefix: "<?php //", signal: "phtml_extension_bypass"},
@@ -56,15 +55,12 @@ func (r *Runner) runFileUpload(ctx context.Context, target ScanTarget) []ModuleF
 		{extension: ".jpg", contentType: "image/jpeg", prefix: "\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x01\x00", signal: "polyglot_jpeg_php"},
 		{extension: ".svg", contentType: "image/svg+xml", prefix: "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script>", signal: "svg_stored_xss"},
 		{extension: ".html", contentType: "text/html", prefix: "<iframe src=\"http://169.254.169.254/latest/meta-data/\"></iframe>", signal: "html_pdf_ssrf"},
-		{extension: "", contentType: "application/octet-stream", prefix: "AddType application/x-httpd-php .png\n", signal: "htaccess_override", customFilename: ".htaccess"},
-		{extension: "", contentType: "text/plain", prefix: "auto_prepend_file=none\n", signal: "user_ini_override", customFilename: ".user.ini"},
-		{extension: "", contentType: "text/xml", prefix: "<configuration><system.webServer><handlers><add name=\"akca\" path=\"*.png\" verb=\"*\" type=\"System.Web.UI.PageHandlerFactory\" /></handlers></system.webServer></configuration>", signal: "web_config_override", customFilename: "web.config"},
 	} {
+		if ctx.Err() != nil {
+			return out
+		}
 		token := randomToken(12)
 		filename := "akca-upload-" + token + probe.extension
-		if probe.customFilename != "" {
-			filename = probe.customFilename
-		}
 		marker := "AKCA_UPLOAD_" + token
 		expectedContent := []byte(probe.prefix + marker)
 		body, contentType, err := buildUploadBodyWithField(uploadFieldName(target.Parameter), filename, probe.contentType, expectedContent)
@@ -77,7 +73,8 @@ func (r *Runner) runFileUpload(ctx context.Context, target ScanTarget) []ModuleF
 			return out
 		}
 		before, err := r.client.Do(ctx, http.MethodGet, target.EndpointURL, nil, nil)
-		if err != nil || before.Response.StatusCode == 0 {
+		if err != nil || before.Response.StatusCode < 200 || before.Response.StatusCode >= 300 ||
+			before.Response.WAFBlocked || before.Response.BodyTruncated {
 			continue
 		}
 		guard := r.safeMutationGuard()
@@ -114,29 +111,35 @@ func (r *Runner) runFileUpload(ctx context.Context, target ScanTarget) []ModuleF
 			break
 		}
 
-		// Cleanup is attempted after every upload request, including transport
-		// errors and non-2xx responses: the server may have persisted the body
-		// before returning an error.
-		cleanupRequest, cleanupErr := r.client.Do(ctx, strings.ToUpper(cleanupPolicy.CleanupMethod), cleanupURL, nil, nil)
-		afterCleanup, stateErr := r.client.Do(ctx, http.MethodGet, target.EndpointURL, nil, nil)
-		cleanupOK := cleanupErr == nil && cleanupRequest.Response.StatusCode >= 200 &&
-			cleanupRequest.Response.StatusCode < 300
-		cleanupControl := afterCleanup
-		if verifiedLocation != "" {
-			locationControl, locationErr := r.client.Do(ctx, http.MethodGet, verifiedLocation, nil, nil)
-			cleanupControl = locationControl
-			cleanupOK = cleanupOK && locationErr == nil &&
-				(locationControl.Response.StatusCode == http.StatusNotFound || locationControl.Response.StatusCode == http.StatusGone ||
-					!strings.Contains(locationControl.Response.Body, marker))
-		} else {
-			cleanupOK = cleanupOK && stateErr == nil &&
-				sameResourceFingerprint(before.Response.Body, afterCleanup.Response.Body)
+		// Do not issue recovery traffic after cancellation. The guard
+		// reports cleanup pending rather than implying restoration succeeded.
+		cleanupOK := false
+		var cleanupControl httpclient.RequestResponse
+		if ctx.Err() == nil {
+			cleanupCtx := httpclient.WithoutRedirects(ctx)
+			cleanupRequest, cleanupErr := r.client.Do(cleanupCtx, strings.ToUpper(cleanupPolicy.CleanupMethod), cleanupURL, nil, nil)
+			if cleanupErr == nil && cleanupRequest.Response.StatusCode >= 200 &&
+				cleanupRequest.Response.StatusCode < 300 && !cleanupRequest.Response.WAFBlocked &&
+				verifiedLocation != "" && ctx.Err() == nil {
+				var locationErr error
+				cleanupControl, locationErr = r.client.Do(cleanupCtx, http.MethodGet, verifiedLocation, nil, nil)
+				cleanupOK = locationErr == nil && uploadCleanupAbsenceConfirmed(cleanupControl.Response)
+			}
 		}
 		afterHash := ""
 		if verifiedLocation != "" {
 			afterHash = contentDigest(expectedContent)
 		}
 		if _, finishErr := guard.Finish(tx.ID, afterHash, cleanupOK); finishErr != nil {
+			if target.coverage != nil {
+				target.coverage.inconclusive.Store(true)
+				target.coverage.skipped("upload cleanup could not be confirmed")
+			}
+			if r.emit != nil {
+				_ = r.emit("coverage_gap", "Upload cleanup could not be confirmed; manual review is required", map[string]interface{}{
+					"module": "file_upload", "reason": "cleanup_unconfirmed", "cleanup_pending": true,
+				})
+			}
 			return out
 		}
 		if !uploadAccepted || verifiedLocation == "" {
@@ -163,6 +166,11 @@ func (r *Runner) runFileUpload(ctx context.Context, target ScanTarget) []ModuleF
 		}
 	}
 	return out
+}
+
+func uploadCleanupAbsenceConfirmed(response httpclient.ResponseRecord) bool {
+	return !response.WAFBlocked && !response.BodyTruncated &&
+		(response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusGone)
 }
 
 func (r *Runner) fileUploadPolicy(target ScanTarget) (config.FileUploadProofPolicy, bool) {

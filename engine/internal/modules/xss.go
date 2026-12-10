@@ -3,15 +3,12 @@ package modules
 import (
 	"context"
 	"fmt"
-	"net/http"
+	"mime"
 	"strings"
 
-	"github.com/akha-security/akca/engine/internal/config"
 	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/oast"
 	"github.com/akha-security/akca/engine/internal/payloadgen"
-	"github.com/akha-security/akca/engine/internal/reflection"
-	"github.com/akha-security/akca/engine/internal/verification"
 	"golang.org/x/net/html"
 )
 
@@ -32,19 +29,19 @@ func (r *Runner) runXSS(ctx context.Context, target ScanTarget) []ModuleFinding 
 			return nil
 		}
 	}
+	if !xssRenderableResponse(baseline.Response) {
+		r.emitSkip("xss", target, "baseline does not establish renderable HTML")
+		return nil
+	}
 	probes := payloadsForClass(target.Payloads.Payloads, "xss")
 	if len(probes) == 0 {
 		probes = defaultXSSProbes()
 	}
-	// DOM XSS does not need to alter the server response. Test it as an
-	// independent browser proof before reflection-based filtering; otherwise a
-	// location.search -> innerHTML/eval flow is discarded while the HTTP body is
-	// still the same application shell. The browser control also prevents an
-	// unrelated marker already present on the page from becoming a finding.
-	if f := r.confirmDOMXSSInBrowser(ctx, target, baseline); f != nil {
-		if r.recordFinding(ctx, &out, f, "xss", f.Evidence.Signal) {
-			return out
-		}
+	// The browser adapter returns markup without a typed browser observation.
+	// Do not issue an additional navigation or upgrade a raw HTTP record to
+	// independent client-side execution evidence.
+	if r.browser != nil {
+		r.emitOnce("xss_dom_provenance_unavailable", "coverage_gap", "DOM execution provenance unavailable; browser-only XSS not assessed", map[string]interface{}{"module": "xss"})
 	}
 	for _, p := range probes {
 		if p.IsControl || p.IsNegativeControl {
@@ -56,6 +53,9 @@ func (r *Runner) runXSS(ctx context.Context, target ScanTarget) []ModuleFinding 
 			continue
 		}
 		rr := attempt.RR
+		if !xssRenderableResponse(rr.Response) {
+			continue
+		}
 		probeTarget := attempt.Target
 		if probeTarget.EndpointURL == "" {
 			probeTarget = target
@@ -67,30 +67,8 @@ func (r *Runner) runXSS(ctx context.Context, target ScanTarget) []ModuleFinding 
 		if !xssSignalConfirmed(p, rr.Response.Body, baseline.Response.Body, signal) {
 			continue
 		}
-		marker := ""
-		writeLike := !strings.EqualFold(target.Method, http.MethodGet) && !strings.EqualFold(target.Method, http.MethodHead)
-		if r.browser == nil {
-			domPayload := verification.DOMXSSPayload()
-			domRR, domErr := r.probeForModule(ctx, "xss", target, domPayload)
-			if domErr == nil && domRR.Response.StatusCode >= 200 && domRR.Response.StatusCode < 400 &&
-				(writeLike || target.Profile.Stable && target.Profile.ReflectionKind == reflection.ReflectionRaw) {
-				// Stored payloads commonly return only 2xx/3xx and do not reflect at the
-				// injection point. Track successful write surfaces as well as stable raw
-				// reflections so later pages can provide independent execution proof.
-				marker = domPayload
-				r.trackStoredMarker(target.EndpointURL, target.Parameter, marker)
-			}
-		}
-		if target.Profile.Stable && target.Profile.ReflectionKind == reflection.ReflectionRaw {
-			if signal == "reflected" {
-				signal = "stored_tracking"
-			}
-		}
-		// DOM presence/execution scoring is only for the DOM-XSS path. A raw,
-		// executable reflected payload is already validated by the HTML parser;
-		// treating that ordinary reflection as "DOM presence only" would apply
-		// an unrelated false-positive penalty.
-		f := r.verifyAndBuild(ctx, "xss", probeTarget, p, baseline, rr, signal, false, false, "", marker)
+		// A reflected observation does not authorize a separate stateful write.
+		f := r.verifyAndBuild(ctx, "xss", probeTarget, p, baseline, rr, signal, false, false, "", "")
 		if f != nil {
 			if r.recordFinding(ctx, &out, f, "xss", signal) {
 				return out
@@ -100,81 +78,18 @@ func (r *Runner) runXSS(ctx context.Context, target ScanTarget) []ModuleFinding 
 	return out
 }
 
-// confirmDOMXSSInBrowser proves client-side execution even when the HTTP
-// response is byte-for-byte identical to the baseline. It deliberately limits
-// navigation-based proof to GET URL surfaces: replaying a header/body mutation
-// by merely visiting its URL would test a different request and misattribute
-// the result.
-func (r *Runner) confirmDOMXSSInBrowser(ctx context.Context, target ScanTarget,
-	baseline httpclient.RequestResponse) *ModuleFinding {
-	if r.browser == nil || !domBrowserAddressable(target) || baseline.Request.URL == "" {
-		return nil
-	}
-	controlDOM, err := r.renderProbeInBrowser(ctx, baseline)
-	if err != nil || verification.CheckDOMExecution(controlDOM) {
-		return nil
-	}
-
-	payloads := verification.DOMXSSPayloads()
-	switch r.cfg.PayloadBudget {
-	case config.PayloadBudgetLow:
-		payloads = payloads[:min(1, len(payloads))]
-	case config.PayloadBudgetMedium:
-		payloads = payloads[:min(2, len(payloads))]
-	case config.PayloadBudgetHigh:
-		payloads = payloads[:min(3, len(payloads))]
-	}
-
-	for index, value := range payloads {
-		attempts := r.injectionProbeAttemptsForModule(ctx, "xss", target, value)
-		if len(attempts) == 0 {
-			continue
-		}
-		attempt := attempts[0]
-		rr := attempt.RR
-		if rr.Request.URL == "" || rr.Response.StatusCode < 200 || rr.Response.StatusCode >= 400 ||
-			sqliErrorRe.MatchString(rr.Response.Body) {
-			continue
-		}
-		rendered, renderErr := r.renderProbeInBrowser(ctx, rr)
-		if renderErr != nil || !verification.CheckDOMExecution(rendered) {
-			continue
-		}
-
-		reflected := injectionPayloadReflected(value, rr.Response.Body, baseline.Response.Body)
-		signal := "dom_execution"
-		variant := fmt.Sprintf("browser_dom_canary_%d", index+1)
-		if reflected {
-			signal = "reflected_browser_execution"
-			variant = fmt.Sprintf("browser_reflected_canary_%d", index+1)
-		}
-		payload := defaultPayload("xss", variant, value, signal)
-		probeTarget := attempt.Target
-		return r.verifyAndBuildWithCandidate(ctx, "xss", probeTarget, payload, baseline, rr,
-			signal, reflected, true, "", "", func(candidate *verification.Candidate) {
-				// A clean browser-rendered baseline is the negative execution control.
-				candidate.NegativeControlSet = true
-				candidate.NegativeControlOK = true
-				candidate.Observations = append(candidate.Observations,
-					r.observation("xss", probeTarget, verification.RoleNegativeControl, 1, baseline))
-			})
-	}
-	return nil
-}
-
-func domBrowserAddressable(target ScanTarget) bool {
-	method := strings.ToUpper(strings.TrimSpace(target.Method))
-	if method == "" {
-		method = http.MethodGet
-	}
-	if method != http.MethodGet {
+func xssRenderableResponse(rr httpclient.ResponseRecord) bool {
+	if rr.StatusCode < 200 || rr.StatusCode >= 300 || rr.WAFBlocked || rr.BodyTruncated || rr.Redirected {
 		return false
 	}
-	location := strings.ToLower(strings.TrimSpace(target.Location))
-	if location == "" {
-		location = strings.ToLower(strings.TrimSpace(target.Profile.ParameterLocation))
+	if raw := headerValue(rr.Headers, "Content-Disposition"); raw != "" {
+		disposition, _, err := mime.ParseMediaType(raw)
+		if err != nil || disposition != "inline" {
+			return false
+		}
 	}
-	return location == "" || location == "query" || location == "path"
+	mediaType, _, err := mime.ParseMediaType(headerValue(rr.Headers, "Content-Type"))
+	return err == nil && (mediaType == "text/html" || mediaType == "application/xhtml+xml")
 }
 
 func (r *Runner) renderProbeInBrowser(ctx context.Context, rr httpclient.RequestResponse) (string, error) {
@@ -200,9 +115,6 @@ func detectXSSSignal(p payloadgen.Payload, body, baseline string) string {
 	if enc != p.Value && strings.Contains(body, enc) && !strings.Contains(baseline, enc) {
 		return "reflected_encoded"
 	}
-	if verification.CheckDOMExecution(body) && !verification.CheckDOMExecution(baseline) {
-		return "dom_execution"
-	}
 	return ""
 }
 
@@ -212,13 +124,28 @@ func xssExecutableReflection(body, payload string) bool {
 	}
 	doc, err := html.Parse(strings.NewReader(body))
 	if err != nil {
-		return strings.Contains(body, payload)
+		return false
 	}
 	lowerPayload := strings.ToLower(payload)
 	var walk func(*html.Node) bool
 	walk = func(n *html.Node) bool {
 		if n.Type == html.ElementNode {
 			tag := strings.ToLower(n.Data)
+			switch tag {
+			case "template", "noscript":
+				return false
+			case "script":
+				for _, attr := range n.Attr {
+					if attr.Key != "type" {
+						continue
+					}
+					kind, _, _ := strings.Cut(strings.ToLower(attr.Val), ";")
+					switch strings.TrimSpace(kind) {
+					case "application/json", "application/ld+json", "importmap", "speculationrules":
+						return false
+					}
+				}
+			}
 			if tag == "textarea" || tag == "style" || tag == "title" || tag == "plaintext" || tag == "xmp" || tag == "noembed" || tag == "noframes" {
 				if strings.Contains(strings.ToLower(nodeText(n)), lowerPayload) && !strings.Contains(lowerPayload, "</"+tag) {
 					return false
@@ -237,19 +164,6 @@ func xssExecutableReflection(body, payload string) bool {
 					if strings.Contains(value, lowerPayload) || strings.Contains(lowerPayload, "javascript:") || strings.Contains(lowerPayload, "data:text/html") {
 						return true
 					}
-				}
-			}
-			if tag == "script" || tag == "svg" || tag == "img" || tag == "iframe" || tag == "details" ||
-				tag == "audio" || tag == "video" || tag == "math" || tag == "object" || tag == "embed" ||
-				tag == "marquee" {
-				if strings.Contains(lowerPayload, "<"+tag) {
-					return true
-				}
-				inner := strings.ToLower(nodeInnerHTML(n))
-				outer := strings.ToLower(nodeOuterHTML(n))
-				text := strings.ToLower(nodeText(n))
-				if strings.Contains(inner, lowerPayload) || strings.Contains(outer, lowerPayload) || strings.Contains(text, lowerPayload) {
-					return true
 				}
 			}
 		}
@@ -275,20 +189,6 @@ func nodeText(n *html.Node) string {
 		}
 	}
 	walk(n)
-	return b.String()
-}
-
-func nodeInnerHTML(n *html.Node) string {
-	var b strings.Builder
-	for child := n.FirstChild; child != nil; child = child.NextSibling {
-		html.Render(&b, child)
-	}
-	return b.String()
-}
-
-func nodeOuterHTML(n *html.Node) string {
-	var b strings.Builder
-	html.Render(&b, n)
 	return b.String()
 }
 

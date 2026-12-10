@@ -75,8 +75,12 @@ func moduleSignalConfirmed(
 		}
 		return sqliSignalConfirmed(p, body, baseBody, signal)
 	case "xss":
-		if (signal == "dom_execution" || signal == "reflected_browser_execution") && domExecuted {
-			return !sqliErrorRe.MatchString(body)
+		if !xssRenderableResponse(baseline) || !xssRenderableResponse(probe) {
+			return false
+		}
+		if domExecuted || signal == "dom_execution" || signal == "reflected_browser_execution" {
+			// The available HTTP snapshots cannot attest a browser execution.
+			return false
 		}
 		return xssSignalConfirmed(p, body, baseBody, signal)
 	case "ssti":

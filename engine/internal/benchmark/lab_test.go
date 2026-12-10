@@ -97,6 +97,34 @@ func TestOperationalGateRejectsRegressions(t *testing.T) {
 	}
 }
 
+func TestBenchmarkResultLedgerRejectsInvalidRecords(t *testing.T) {
+	fixtures := []Scenario{
+		{ID: "positive", VulnClass: "sample", Vulnerable: true},
+		{ID: "negative", VulnClass: "sample"},
+	}
+	for _, tc := range []struct {
+		name     string
+		rows     []Result
+		observed int
+	}{
+		{"missing", []Result{{Scenario: "positive", Detected: true}}, 0},
+		{"duplicate", []Result{{Scenario: "positive", Detected: true}, {Scenario: "positive", Detected: true}, {Scenario: "negative"}}, 0},
+		{"unexpected", []Result{{Scenario: "positive", Detected: true}, {Scenario: "negative"}, {Scenario: "other"}}, 1},
+		{"mismatch", []Result{{Scenario: "positive", VulnClass: "other", Detected: true}, {Scenario: "negative"}}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			corpus := AuditCorpusCoverage(fixtures, tc.rows, []string{"sample"})
+			if corpus.ModulesWithFixturePairs != 1 || corpus.BenchmarkedModules != tc.observed {
+				t.Fatalf("invalid records changed corpus coverage: %+v", corpus)
+			}
+			report := EvaluateQualityGate(fixtures, tc.rows, GateConfig{MaximumConfirmedFP: 3, AllowSkippedCapabilities: true})
+			if report.Passed || report.Checks["scenario_results"] {
+				t.Fatalf("invalid ledger passed: %+v", report)
+			}
+		})
+	}
+}
+
 func TestDefaultScenariosCoverage(t *testing.T) {
 	sc := DefaultScenarios()
 	if len(sc) < 80 {

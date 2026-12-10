@@ -30,6 +30,9 @@ func NewH2SmugglingProber(cfg config.ScanConfig) *H2SmugglingProber {
 // ProbeH2Desync tests true HTTP/2 framing desynchronization (H2.CL, H2.TE, H2.CRLF)
 // by sending low-level binary HTTP/2 frames directly to the target.
 func (p *H2SmugglingProber) ProbeH2Desync(ctx context.Context, rawURL, variant string) (SmugglingProbeResult, error) {
+	if strings.TrimSpace(p.cfg.ProxyURL) != "" {
+		return SmugglingProbeResult{}, errors.New(rawSmugglingProxyUnsupported)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
 		return SmugglingProbeResult{}, errors.New("invalid H2 target URL")
@@ -57,7 +60,9 @@ func (p *H2SmugglingProber) ProbeH2Desync(ctx context.Context, rawURL, variant s
 	defer rawConn.Close()
 
 	tlsConn := tls.Client(rawConn, tlsConfig)
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
+	handshakeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
 		return SmugglingProbeResult{}, err
 	}
 	defer tlsConn.Close()
@@ -254,6 +259,9 @@ func (p *H2SmugglingProber) executeH2FrameExchange(ctx context.Context, conn net
 
 // ProbeH2CUpgrade tests cleartext HTTP/2 upgrade confusion / smuggling over HTTP/1.1 reverse proxies.
 func (p *H2SmugglingProber) ProbeH2CUpgrade(ctx context.Context, rawURL string) (SmugglingProbeResult, error) {
+	if strings.TrimSpace(p.cfg.ProxyURL) != "" {
+		return SmugglingProbeResult{}, errors.New(rawSmugglingProxyUnsupported)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
 		return SmugglingProbeResult{}, errors.New("invalid target URL for h2c probe")

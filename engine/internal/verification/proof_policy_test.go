@@ -187,7 +187,7 @@ func TestPositiveProofFamilyMatrix(t *testing.T) {
 		{module: "nosql", proofType: ProofDifferentialReplay,
 			roles: []ObservationRole{RoleNativeBaseline, RolePositiveProbe, RolePositiveReplay, RolePositiveReplay, RoleNegativeControl}},
 		{module: "xss", proofType: ProofDOMExecution,
-			roles:  []ObservationRole{RoleNativeBaseline, RolePositiveProbe, RoleDOMExecution},
+			roles:  []ObservationRole{RoleNativeBaseline, RolePositiveProbe, RoleDOMExecution, RoleNegativeControl},
 			mutate: func(c *Candidate) { c.DOMExecuted = true }},
 		{module: "xss", proofType: ProofDifferentialReplay,
 			roles: []ObservationRole{RoleNativeBaseline, RolePositiveProbe, RolePositiveReplay, RolePositiveReplay, RoleNegativeControl}},

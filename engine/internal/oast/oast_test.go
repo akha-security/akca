@@ -4,7 +4,6 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -398,23 +397,25 @@ func TestRemainingDrainDurationUsesNewestProbeTime(t *testing.T) {
 	}
 }
 
-func TestCallbackSanitizationPreservesRequestMetadata(t *testing.T) {
+func TestCallbackSanitizationRemovesRequestSecrets(t *testing.T) {
 	correlation := sanitizeCorrelation(Correlation{
-		EndpointURL: "https://target.test/fetch?token=endpoint-secret&view=1",
+		PayloadID:   "fixture-binding",
+		EndpointURL: "https://demo:user-secret@fixture.invalid/path?token=endpoint-secret&view=1",
 		Request: httpclient.RequestRecord{
-			URL: "https://target.test/fetch?api_key=url-secret",
-			Headers: map[string]string{
-				"Cookie": "session=header-secret",
-			},
-			Body: `{"password":"body-secret"}`,
+			Method: "GET", URL: "https://fixture.invalid/path?api_key=url-secret",
+			Headers: map[string]string{"Cookie": "session=header-secret"},
+			Body:    `{"password":"body-secret"}`,
 		},
+		Payload: "payload-secret",
 	})
-	serialized := correlation.EndpointURL + correlation.Request.URL +
-		correlation.Request.Headers["Cookie"] + correlation.Request.Body
-	for _, secret := range []string{"endpoint-secret", "url-secret", "header-secret", "body-secret"} {
-		if !strings.Contains(serialized, secret) {
-			t.Fatalf("callback correlation did not preserve %q", secret)
-		}
+	if correlation.EndpointURL != "https://fixture.invalid/path" || correlation.PayloadID != "fixture-binding" {
+		t.Fatalf("callback endpoint/identity metadata lost: %+v", correlation)
+	}
+	if correlation.Request.URL != "" || correlation.Request.Body != "" || len(correlation.Request.Headers) != 0 || correlation.Payload != "" {
+		t.Fatal("callback retained raw request or payload")
+	}
+	if got := sanitizeInteraction(Interaction{Protocol: "http", RawRequest: "dummy header-secret"}); got.RawRequest != "" || got.Protocol != "http" {
+		t.Fatal("callback retained raw interaction or lost its protocol")
 	}
 }
 

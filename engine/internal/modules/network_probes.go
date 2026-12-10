@@ -448,6 +448,9 @@ type smugglingControlCacheEntry struct {
 }
 
 func (p *networkSmugglingProber) Probe(ctx context.Context, rawURL, variant string) (SmugglingProbeResult, error) {
+	if strings.TrimSpace(p.cfg.ProxyURL) != "" {
+		return SmugglingProbeResult{}, errors.New(rawSmugglingProxyUnsupported)
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
 		return SmugglingProbeResult{}, errors.New("invalid smuggling target")

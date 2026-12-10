@@ -377,6 +377,8 @@ func (r *Runner) stableSQLiBaselineAndTiming(ctx context.Context, target ScanTar
 	return entry.result.baseline, entry.result.timing, entry.result.ok, entry.result.reason
 }
 
+const sqliIncompleteBaseline = "baseline samples incomplete"
+
 func (r *Runner) collectSQLiBaselineAndTiming(ctx context.Context, target ScanTarget) sqliBaselineSnapshot {
 	const samplesWanted = 5
 	value := nativeTargetValue(target)
@@ -398,8 +400,11 @@ func (r *Runner) collectSQLiBaselineAndTiming(ctx context.Context, target ScanTa
 				}
 				rr = fallback
 			} else {
-				break
+				return sqliBaselineSnapshot{reason: sqliIncompleteBaseline}
 			}
+		}
+		if rr.Response.WAFBlocked || rr.Response.BodyTruncated {
+			return sqliBaselineSnapshot{reason: sqliIncompleteBaseline}
 		}
 		ms := rr.Response.Duration.Milliseconds()
 		if ms <= 0 {

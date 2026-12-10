@@ -2,12 +2,20 @@ package modules
 
 import (
 	"context"
+	"net/http"
 	"strings"
+
+	"github.com/akha-security/akca/engine/internal/httpclient"
 )
 
 func (r *Runner) runXXE(ctx context.Context, target ScanTarget) []ModuleFinding {
 	if ok, reason := r.shouldRunModule("xxe", target); !ok {
 		r.emitSkip("xxe", target, reason)
+		return nil
+	}
+	carriers := xxeCarriers(target)
+	if !xxeReadOnlyTarget(target, carriers) {
+		r.emitSkip("xxe", target, "XXE writes, uploads and unknown methods are not authorized by module selection")
 		return nil
 	}
 	var out []ModuleFinding
@@ -19,13 +27,14 @@ func (r *Runner) runXXE(ctx context.Context, target ScanTarget) []ModuleFinding 
 	if len(payloads) == 0 {
 		return nil
 	}
-	for _, carrier := range xxeCarriers(target) {
+	for _, carrier := range carriers {
 		baselineBody, baselineType, err := buildXXECarrierRequest(carrier, target, payloads[0], true, oast)
 		if err != nil || len(baselineBody) == 0 {
 			continue
 		}
 		baseline, err := r.probeWithRawBodyForModule(ctx, "xxe", target, baselineBody, baselineType, nil)
-		if err != nil {
+		if err != nil || !xxeUsableResponse(baseline.Response) {
+			r.emitSkip("xxe", target, "XXE control response unavailable or rejected")
 			continue
 		}
 		for _, original := range payloads {
@@ -43,9 +52,16 @@ func (r *Runner) runXXE(ctx context.Context, target ScanTarget) []ModuleFinding 
 				continue
 			}
 			if p.ExpectedSignal == "blind_oast" {
+				// Several attempts share this registration. Recording the last
+				// exchange as the actual callback source would give false provenance.
 				if oast != "" {
-					r.recordOASTProbeDelivery(target, original.Value, rr)
+					_ = r.emit("xxe_callback_http_response", "XXE HTTP response observed; callback delivery and request attribution are unverified", map[string]interface{}{
+						"endpoint": target.EndpointURL, "status_code": rr.Response.StatusCode, "response_usable": xxeUsableResponse(rr.Response),
+					})
 				}
+				continue
+			}
+			if !xxeUsableResponse(rr.Response) {
 				continue
 			}
 			if runtimeFinding, handled := r.runtimeSinkProof(ctx, "xxe", target, p, baseline, rr); handled {
@@ -68,4 +84,29 @@ func (r *Runner) runXXE(ctx context.Context, target ScanTarget) []ModuleFinding 
 		}
 	}
 	return out
+}
+
+func xxeReadOnlyTarget(target ScanTarget, carriers []xxeCarrier) bool {
+	method := strings.ToUpper(strings.TrimSpace(target.Method))
+	if method != http.MethodGet && method != http.MethodHead {
+		return false
+	}
+	if templateMethod := strings.ToUpper(strings.TrimSpace(target.RequestTemplate.Method)); templateMethod != "" && templateMethod != method {
+		return false
+	}
+	for _, raw := range []string{target.RequestTemplate.ContentType, headerValue(target.RequestTemplate.Headers, "Content-Type")} {
+		if strings.Contains(strings.ToLower(raw), "multipart/") {
+			return false
+		}
+	}
+	for _, carrier := range carriers {
+		if carrier.multipart || (carrier.name != "xml" && carrier.name != "text_xml") {
+			return false
+		}
+	}
+	return len(carriers) > 0
+}
+
+func xxeUsableResponse(rr httpclient.ResponseRecord) bool {
+	return rr.StatusCode >= 200 && rr.StatusCode < 300 && !rr.WAFBlocked && !rr.BodyTruncated && !rr.Redirected
 }

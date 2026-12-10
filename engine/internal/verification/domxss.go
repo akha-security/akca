@@ -1,19 +1,54 @@
 package verification
 
-import "strings"
+import (
+	"strings"
+
+	"golang.org/x/net/html"
+)
 
 func CheckDOMPresence(html, payload string) bool {
 	return strings.Contains(html, payload)
 }
 
-// CheckDOMExecution looks for any of the known AKCA XSS execution markers.
-// Multiple markers are checked so that detection succeeds even when a CSP
-// policy blocks one vector (e.g. inline script) but allows another (e.g.
-// event handlers that modify the DOM).
-func CheckDOMExecution(html string) bool {
-	lower := strings.ToLower(html)
+// CheckDOMExecution checks rendered markup for a DOM marker. Text, comments
+// and inert subtrees do not count. The marker alone does not establish that
+// the browser executed code; callers must compare it with their controls.
+func CheckDOMExecution(markup string) bool {
+	lower := strings.ToLower(markup)
 	for _, marker := range domXSSMarkers {
 		if strings.Contains(lower, marker) {
+			doc, err := html.Parse(strings.NewReader(markup))
+			return err == nil && hasDOMExecutionMarker(doc)
+		}
+	}
+	return false
+}
+
+func hasDOMExecutionMarker(node *html.Node) bool {
+	if node.Type == html.ElementNode {
+		switch node.Data {
+		case "template", "noscript", "script", "style", "textarea", "title":
+			return false
+		}
+		for _, attr := range node.Attr {
+			if attr.Namespace != "" {
+				continue
+			}
+			value := strings.ToLower(attr.Val)
+			switch attr.Key {
+			case "data-akca-xss":
+				if value == "executed" {
+					return true
+				}
+			case "id", "class":
+				if value == "akca-xss-confirmed" {
+					return true
+				}
+			}
+		}
+	}
+	for child := node.FirstChild; child != nil; child = child.NextSibling {
+		if hasDOMExecutionMarker(child) {
 			return true
 		}
 	}

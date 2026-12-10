@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"time"
@@ -145,21 +146,52 @@ func (e *Engine) vulnModuleRunner() *modules.Runner {
 	}
 	e.moduleRunner = modules.NewRunner(e.session.ID, e.client, e.scope, e.db, e.verifier, oastClient, e.Emit, cfg, opts...)
 	if e.db != nil {
-		if raw, err := e.db.LatestEvidenceJSON(e.session.ID, "completed_module_work_v1"); err == nil {
-			var completed map[string]map[string]bool
-			if json.Unmarshal([]byte(raw), &completed) == nil {
-				e.moduleRunner.RestoreCompletedWork(completed)
+		raw, err := e.db.LatestEvidenceJSON(e.session.ID, moduleCheckpointKind)
+		if err == nil {
+			var checkpoint moduleCheckpoint
+			if json.Unmarshal([]byte(raw), &checkpoint) == nil {
+				e.moduleRunner.RestoreCompletedWork(checkpoint.Completed)
+				e.moduleRunner.RestoreTargetAssessments(checkpoint.Assessments)
+			}
+		} else if errors.Is(err, sql.ErrNoRows) {
+			// Pre-checkpoint scans can supply the legacy work ledger, but the
+			// separately written assessments cannot safely be paired with it.
+			if raw, err := e.db.LatestEvidenceJSON(e.session.ID, "completed_module_work_v1"); err == nil {
+				var completed map[string]map[string]bool
+				if json.Unmarshal([]byte(raw), &completed) == nil {
+					e.moduleRunner.RestoreCompletedWork(completed)
+				}
 			}
 		}
 	}
 	return e.moduleRunner
 }
 
+const moduleCheckpointKind = "module_checkpoint_v2"
+
+type moduleCheckpoint struct {
+	Completed   map[string]map[string]bool                     `json:"completed"`
+	Assessments map[string]map[string]modules.TargetAssessment `json:"assessments"`
+}
+
+func (e *Engine) saveModuleCheckpoint(runner *modules.Runner) error {
+	if e.db == nil {
+		return nil
+	}
+	raw, err := json.Marshal(moduleCheckpoint{
+		Completed: runner.CompletedWork(), Assessments: runner.TargetAssessments(),
+	})
+	if err != nil {
+		return err
+	}
+	return e.db.SaveEvidence(e.session.ID, moduleCheckpointKind, string(raw))
+}
+
 func (e *Engine) runVulnModulesSequential(ctx context.Context) error {
 	return e.runVulnModulesStage(ctx, "all")
 }
 
-func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) error {
+func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) (resultErr error) {
 	if e.session.Config.OnlyPHP2Shell() && (stage == "followup" || stage == "session") {
 		return nil
 	}
@@ -186,6 +218,12 @@ func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) error {
 			return err
 		}
 	}
+	// Save before returning even if the next iteration observes cancellation.
+	defer func() {
+		if err := e.saveModuleCheckpoint(runner); err != nil {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
 	hasError := false
 	hasCoverageGap := false
 
@@ -236,6 +274,7 @@ func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) error {
 			hasCoverageGap = true
 			reason = err.Error()
 		case errors.Is(err, modules.ErrModuleAssessmentInconclusive):
+			hasCoverageGap = true
 			reason = err.Error()
 		case err != nil && ctx.Err() == nil:
 			hasError = true
@@ -256,14 +295,8 @@ func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) error {
 			e.runOASTModuleDrain(ctx, item.name)
 		}
 	}
-	if e.db != nil {
-		raw, err := json.Marshal(runner.CompletedWork())
-		if err == nil {
-			err = e.db.SaveEvidence(e.session.ID, "completed_module_work_v1", string(raw))
-		}
-		if err != nil {
-			return err
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if hasError {
 		return errors.New("one or more vulnerability modules failed")

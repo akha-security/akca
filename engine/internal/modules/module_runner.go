@@ -58,12 +58,12 @@ func classifyTargetRun(state *targetRun, panicked bool, findingCount int, ctxErr
 		return "incomplete", reason
 	case panicked:
 		return "error", reason
-	case findingCount > 0:
-		return "completed", reason
-	case state.failures.Load() > 0 && reason != "":
+	case state.failures.Load() > 0 && reason != "" && findingCount == 0:
 		return "error", reason
 	case state.inconclusive.Load():
 		return "inconclusive", reason
+	case findingCount > 0:
+		return "completed", reason
 	case state.blockedResponse.Load() && !state.usableResponse.Load():
 		if reason == "" {
 			reason = "only authentication, WAF, rate-limit or gateway rejection responses were observed"
@@ -248,12 +248,12 @@ feed:
 		if state.deferred.Load() {
 			deferred++
 		}
-		// A skipped or blocked target has already been assessed for this scan.
-		// Requeueing it in the follow-up stage repeats 404/403 baselines and
-		// makes XSS/SQLi appear to run twice without any new input.
+		// This ledger prevents repeated work in the same scan. It does not
+		// imply that the target was tested or that the result was conclusive.
 		if status == "completed" || status == "inconclusive" || status == "skipped" || status == "blocked" {
 			r.markCompletedWork(module, targets[i])
 		}
+		r.recordTargetAssessment(module, targets[i], status, reason)
 		switch status {
 		case "completed":
 			tested++
@@ -328,6 +328,10 @@ feed:
 		moduleStatus = "inconclusive"
 		reason = fmt.Sprintf("Module %s has %d inconclusive target(s)", module, inconclusive)
 		resultErr = fmt.Errorf("%w: %s", ErrModuleAssessmentInconclusive, reason)
+	case tested > 0 && blocked > 0:
+		moduleStatus = "partial"
+		reason = fmt.Sprintf("Module %s tested %d target(s); %d target(s) were blocked", module, tested, blocked)
+		resultErr = fmt.Errorf("%w: %s", ErrModuleCoverageIncomplete, reason)
 	case tested == 0 && blocked > 0 && len(findings) == 0:
 		moduleStatus = "blocked"
 		reason = fmt.Sprintf("Module %s received only rejection responses on %d target(s)", module, blocked)

@@ -2,9 +2,11 @@ package modules
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"net/url"
 	"regexp"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/akha-security/akca/engine/internal/config"
+	"github.com/akha-security/akca/engine/internal/findingtext"
 	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/learning"
 	"github.com/akha-security/akca/engine/internal/oast"
@@ -80,6 +83,8 @@ type ScanTarget struct {
 }
 
 type Evidence struct {
+	// EndpointIdentity deduplicates the original endpoint without retaining query values.
+	EndpointIdentity  string                     `json:"endpoint_identity,omitempty"`
 	Module            string                     `json:"module"`
 	Signal            string                     `json:"signal"`
 	Payload           payloadgen.Payload         `json:"payload"`
@@ -168,6 +173,7 @@ type Runner struct {
 	moduleSeen        map[string]struct{}
 	completedWorkMu   sync.Mutex
 	completedWork     map[string]map[string]bool
+	targetAssessments map[string]map[string]TargetAssessment
 	moduleStatusMu    sync.Mutex
 	moduleStatuses    map[string]string
 	testedEndpointMu  sync.Mutex
@@ -938,49 +944,122 @@ func feedModuleTargets(ctx context.Context, targetCh chan<- ScanTarget, targets 
 }
 
 func (r *Runner) persistFinding(f ModuleFinding, eventContext ...string) error {
-	if r.db == nil || f.Confidence == verification.Suppressed || !findingProofEligible(f) {
+	if r.db == nil || f.Confidence == verification.Suppressed || !findingProofEligibleForScan(f, r.scanID) {
 		return nil
 	}
-	if f.Confidence == verification.Confirmed {
-		r.recordLearning(f.Endpoint, f.VulnClass, learning.OutcomeWorked)
-	}
-	ev, _ := json.Marshal(f.Evidence)
-	evJSON := string(ev)
 	key, existingID, duplicate := r.claimFinding(f)
+	stored := findingForStorage(f)
+	ev, err := json.Marshal(stored.Evidence)
+	if err != nil {
+		if !duplicate {
+			r.releaseFindingKey(key)
+		}
+		return err
+	}
+	evJSON := string(ev)
+	observations := storedVerificationObservations(stored)
 	if duplicate {
 		if existingID > 0 {
-			_ = r.db.SaveEvidenceForFinding(r.scanID, existingID, f.VulnClass+"_variant_signal", evJSON)
-			_ = r.saveVerificationObservations(existingID, f)
+			if err := r.db.SaveFindingProofVariant(r.scanID, existingID, stored.VulnClass+"_variant_signal", evJSON, observations); err != nil {
+				return err
+			}
 		}
 		return errDuplicateFinding
 	}
-	desc := f.Description + "\n\nevidence: " + evJSON
-	conf := f.Evidence.Verification.Score
+	conf := stored.Evidence.Verification.Score
 	if conf <= 0 {
-		conf = confidenceScore(f.Confidence)
+		conf = confidenceScore(stored.Confidence)
 	}
-	findingID, err := r.db.SaveFinding(r.scanID, f.Title, f.Severity, f.VulnClass, desc, f.Endpoint, f.Parameter, conf, evJSON)
+	findingID, err := r.db.SaveFindingWithProof(r.scanID, stored.Title, stored.Severity, stored.VulnClass, stored.Description, stored.Endpoint, stored.Parameter, conf, stored.VulnClass+"_signal", evJSON, observations)
 	if err != nil {
 		r.releaseFindingKey(key)
 		return err
 	}
 	r.finishFindingKey(key, findingID)
-	module := f.Evidence.Module
-	signal := f.Evidence.Signal
+	if stored.Confidence == verification.Confirmed {
+		r.recordLearning(stored.Endpoint, stored.VulnClass, learning.OutcomeWorked)
+	}
+	module, signal := stored.Evidence.Module, stored.Evidence.Signal
 	if len(eventContext) > 0 && eventContext[0] != "" {
-		module = eventContext[0]
+		module = evidenceLabel(eventContext[0])
 	}
 	if len(eventContext) > 1 && eventContext[1] != "" {
-		signal = eventContext[1]
+		signal = evidenceLabel(eventContext[1])
 	}
-	r.emitFindingDetected(f, module, signal, findingID)
-	if err := r.db.SaveEvidenceForFinding(r.scanID, findingID, f.VulnClass+"_signal", evJSON); err != nil {
-		return err
-	}
-	if err := r.saveVerificationObservations(findingID, f); err != nil {
-		return err
-	}
+	r.emitFindingDetected(stored, module, signal, findingID)
 	return nil
+}
+
+var canonicalEvidenceLabel = regexp.MustCompile(`^[A-Za-z0-9_./:-]{1,80}$`)
+
+// evidenceLabel is for internal enum-like labels, never for request values.
+func evidenceLabel(value string) string {
+	if !canonicalEvidenceLabel.MatchString(value) {
+		return ""
+	}
+	return value
+}
+
+// findingForStorage is a one-way projection after proof validation. Raw
+// inputs stay in the current operation only; the durable view is not replayable.
+func findingForStorage(f ModuleFinding) ModuleFinding {
+	f.Evidence.EndpointIdentity = findingEndpointIdentity(f)
+	f.Endpoint = storage.EvidenceDisplayURL(f.Endpoint)
+	f.Title = findingtext.HumanTitle(f.VulnClass)
+	f.Description = "The scanner recorded typed proof metadata. Raw request and response data were not retained."
+	ev := &f.Evidence
+	ev.Module = evidenceLabel(ev.Module)
+	ev.Signal = evidenceLabel(ev.Signal)
+	ev.RawRequest = ""
+	ev.Request = httpclient.RequestRecord{Method: evidenceLabel(ev.Request.Method)}
+	ev.Response.Headers = nil
+	ev.Response.Body = ""
+	ev.Response.FinalURL = storage.EvidenceDisplayURL(ev.Response.FinalURL)
+	ev.Payload = payloadgen.Payload{VulnClass: f.VulnClass, Variant: evidenceLabel(ev.Payload.Variant)}
+	ev.ResponseMarkers = nil
+	ev.StoredMarker = ""
+	ev.ReplayPlan = nil
+	ev.MethodVariants = nil
+	ev.ResourceReference = nil
+	ev.OASTURL = storage.EvidenceDisplayURL(ev.OASTURL)
+	ev.Verification.SemanticDelta.AddedSensitiveData = nil
+	ev.Verification.SemanticDelta.AddedErrorSignals = nil
+	ev.Verification.ErrorFingerprint = ""
+	ev.Verification.UpgradeReasons = nil
+	ev.Verification.Observations = append([]verification.Observation(nil), ev.Verification.Observations...)
+	for i := range ev.Verification.Observations {
+		item := &ev.Verification.Observations[i]
+		item.Endpoint = storage.EvidenceDisplayURL(item.Endpoint)
+		item.RequestURL = storage.EvidenceDisplayURL(item.RequestURL)
+		item.BrowserData = ""
+		mediaType, _, _ := mime.ParseMediaType(item.ContentType)
+		item.ContentType = mediaType
+	}
+	return f
+}
+
+func findingEndpointIdentity(f ModuleFinding) string {
+	if f.Evidence.EndpointIdentity != "" {
+		return f.Evidence.EndpointIdentity
+	}
+	endpoint := canonicalFindingEndpoint(f.Endpoint)
+	if endpoint == "" {
+		endpoint = canonicalFindingEndpoint(f.Evidence.Request.URL)
+	}
+	if endpoint == "" {
+		return ""
+	}
+	module := strings.ToLower(strings.TrimSpace(f.Evidence.Module))
+	if module == "" {
+		module = strings.ToLower(strings.TrimSpace(f.VulnClass))
+	}
+	if module == "security_headers" || module == "tls_misconfig" || module == "cookie_security" {
+		if u, err := url.Parse(endpoint); err == nil && u.Scheme != "" && u.Host != "" {
+			endpoint = u.Scheme + "://" + u.Host
+		}
+	}
+	sum := sha256.Sum256([]byte(endpoint))
+	return fmt.Sprintf("%x", sum[:])
 }
 
 func (r *Runner) claimFinding(f ModuleFinding) (string, int64, bool) {
@@ -1021,10 +1100,11 @@ func (r *Runner) releaseFindingKey(key string) {
 	r.findingMu.Unlock()
 }
 
-func (r *Runner) saveVerificationObservations(findingID int64, f ModuleFinding) error {
+func storedVerificationObservations(f ModuleFinding) []storage.VerificationObservationRecord {
+	out := make([]storage.VerificationObservationRecord, 0, len(f.Evidence.Verification.Observations))
 	for _, observation := range f.Evidence.Verification.Observations {
-		record := storage.VerificationObservationRecord{
-			ID: observation.ID, FindingID: findingID, ScanID: observation.ScanID,
+		out = append(out, storage.VerificationObservationRecord{
+			ID: observation.ID, ScanID: observation.ScanID,
 			Module: observation.Module, Endpoint: observation.Endpoint, Parameter: observation.Parameter,
 			Location: observation.Location, Role: string(observation.Role), Attempt: observation.Attempt,
 			IdentityID: observation.IdentityID, RequestID: observation.RequestID,
@@ -1036,12 +1116,9 @@ func (r *Runner) saveVerificationObservations(findingID int64, f ModuleFinding) 
 			OASTPayloadID: observation.OASTPayloadID, RuntimeTraceID: observation.RuntimeTraceID,
 			RuntimeSink: observation.RuntimeSink, RuntimeSafe: observation.RuntimeSafe,
 			CreatedAt: observation.CreatedAt,
-		}
-		if err := r.db.SaveVerificationObservation(findingID, record); err != nil {
-			return err
-		}
+		})
 	}
-	return nil
+	return out
 }
 
 func (r *Runner) findingKey(f ModuleFinding) string {
@@ -1052,10 +1129,7 @@ func (r *Runner) findingKey(f ModuleFinding) string {
 	if module == "" {
 		module = strings.ToLower(strings.TrimSpace(f.Title))
 	}
-	endpoint := canonicalFindingEndpoint(f.Endpoint)
-	if endpoint == "" && f.Evidence.Request.URL != "" {
-		endpoint = canonicalFindingEndpoint(f.Evidence.Request.URL)
-	}
+	endpoint := findingEndpointIdentity(f)
 	if endpoint == "" {
 		return ""
 	}
@@ -1072,15 +1146,9 @@ func (r *Runner) findingKey(f ModuleFinding) string {
 		location = strings.ToLower(strings.TrimSpace(f.Evidence.Location))
 	}
 	if module == "security_headers" || module == "tls_misconfig" {
-		if u, err := url.Parse(endpoint); err == nil && u.Scheme != "" && u.Host != "" {
-			endpoint = u.Scheme + "://" + u.Host
-		}
 		parameter = ""
 	}
 	if module == "cookie_security" {
-		if u, err := url.Parse(endpoint); err == nil && u.Scheme != "" && u.Host != "" {
-			endpoint = u.Scheme + "://" + u.Host
-		}
 		if parameter == "" && f.Evidence.Payload.Value != "" {
 			parameter = strings.ToLower(f.Evidence.Payload.Value)
 		}

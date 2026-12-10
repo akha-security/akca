@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -61,6 +63,7 @@ type Result struct {
 	GoroutineDelta          int             `json:"goroutine_delta,omitempty"`
 	ReportSchemaCompatible  bool            `json:"report_schema_compatible,omitempty"`
 	Corpus                  *CorpusCoverage `json:"corpus_coverage,omitempty"`
+	MetricSamples           *MetricSamples  `json:"metric_samples,omitempty"`
 }
 
 // CorpusCoverage makes benchmark omissions visible. A module is benchmarked
@@ -70,8 +73,12 @@ type CorpusCoverage struct {
 	TotalModules            int      `json:"total_modules"`
 	BenchmarkedModules      int      `json:"benchmarked_modules"`
 	CoverageRatio           float64  `json:"coverage_ratio"`
+	ModulesWithFixturePairs int      `json:"modules_with_fixture_pairs"`
+	FixturePairRatio        float64  `json:"fixture_pair_ratio"`
 	MissingPositiveFixtures []string `json:"missing_positive_fixtures,omitempty"`
 	MissingNegativeFixtures []string `json:"missing_negative_fixtures,omitempty"`
+	MissingPositiveOutcomes []string `json:"missing_positive_outcomes,omitempty"`
+	MissingNegativeOutcomes []string `json:"missing_negative_outcomes,omitempty"`
 	SkippedCapabilities     []string `json:"skipped_capabilities,omitempty"`
 }
 
@@ -211,8 +218,8 @@ func (l *Lab) RunObserved(ctx context.Context) ([]Result, error) {
 	scenarios := DefaultScenarios()
 	determinismMismatches := compareObservedRuns(runs, replayRuns, scenarios)
 	results := make([]Result, 0, len(scenarios)+16)
-	tp, fp, tn, fn := 0, 0, 0, 0
-	moduleCounts := make(map[string][4]int)
+	var total benchmarkCounts
+	moduleCounts := make(map[string]benchmarkCounts)
 	for _, sc := range scenarios {
 		run, ok := runs[sc.TargetMode]
 		if !ok {
@@ -225,6 +232,7 @@ func (l *Lab) RunObserved(ctx context.Context) ([]Result, error) {
 				Synthetic: false, Skipped: true, SkipReason: "capability unavailable: " + sc.Capability,
 			}
 			results = append(results, r)
+			countBenchmarkOutcome(&total, moduleCounts, sc, r)
 			raw, _ := json.Marshal(r)
 			if err := l.db.SaveBenchmarkResult(sc.ID, string(raw)); err != nil {
 				return nil, err
@@ -240,36 +248,22 @@ func (l *Lab) RunObserved(ctx context.Context) ([]Result, error) {
 			Confidence: confidence, Detected: detected, Confirmed: confirmed, Synthetic: false,
 		}
 		results = append(results, r)
-		counts := moduleCounts[sc.VulnClass]
-		if sc.Vulnerable && detected {
-			tp++
-			counts[0]++
-		} else if sc.Vulnerable && !detected {
-			fn++
-			counts[3]++
-		} else if !sc.Vulnerable && detected {
-			fp++
-			counts[1]++
-		} else {
-			tn++
-			counts[2]++
-		}
-		moduleCounts[sc.VulnClass] = counts
+		countBenchmarkOutcome(&total, moduleCounts, sc, r)
 		raw, _ := json.Marshal(r)
 		if err := l.db.SaveBenchmarkResult(sc.ID, string(raw)); err != nil {
 			return nil, err
 		}
 	}
 	for module, counts := range moduleCounts {
-		m := metricsFromCounts(counts[0], counts[1], counts[2], counts[3])
+		m := counts.metrics()
 		result := Result{
 			Scenario: "module:" + module, VulnClass: module,
 			DetectionRate: m.Recall, FalsePositiveRate: m.FalsePositiveRate,
 			Precision: m.Precision, Recall: m.Recall, Specificity: m.Specificity,
 			F1: m.F1, FPRUpper95: m.FPRUpper95,
-			TruePositive: counts[0], FalsePositive: counts[1],
-			TrueNegative: counts[2], FalseNegative: counts[3],
-			Synthetic: false,
+			TruePositive: counts.tp, FalsePositive: counts.fp,
+			TrueNegative: counts.tn, FalseNegative: counts.fn,
+			Synthetic: false, MetricSamples: &m.Samples,
 		}
 		results = append(results, result)
 		raw, _ := json.Marshal(result)
@@ -277,7 +271,7 @@ func (l *Lab) RunObserved(ctx context.Context) ([]Result, error) {
 			return nil, err
 		}
 	}
-	metrics := metricsFromCounts(tp, fp, tn, fn)
+	metrics := total.metrics()
 	fullLab.Close()
 	patchedLab.Close()
 	replayFullLab.Close()
@@ -305,10 +299,11 @@ func (l *Lab) RunObserved(ctx context.Context) ([]Result, error) {
 		Specificity:             metrics.Specificity,
 		F1:                      metrics.F1,
 		FPRUpper95:              metrics.FPRUpper95,
-		TruePositive:            tp,
-		FalsePositive:           fp,
-		TrueNegative:            tn,
-		FalseNegative:           fn,
+		TruePositive:            total.tp,
+		FalsePositive:           total.fp,
+		TrueNegative:            total.tn,
+		FalseNegative:           total.fn,
+		MetricSamples:           &metrics.Samples,
 		Synthetic:               false,
 		Deterministic:           len(determinismMismatches) == 0,
 		DeterminismMismatches:   determinismMismatches,
@@ -406,6 +401,8 @@ type GateConfig struct {
 	MinimumModuleCorpusCoverage      float64 `json:"minimum_module_corpus_coverage"`
 	RequirePositiveAndNegativeCorpus bool    `json:"require_positive_and_negative_corpus"`
 	AllowSkippedCapabilities         bool    `json:"allow_skipped_capabilities"`
+	RequireAggregate                 bool    `json:"require_aggregate"`
+	RequireMetricSamples             bool    `json:"require_metric_samples"`
 }
 
 func StrictGateConfig() GateConfig {
@@ -416,7 +413,7 @@ func StrictGateConfig() GateConfig {
 		MaximumRequestRegressionRatio: 0.20, MaximumDurationRegressionRatio: 0.75,
 		MaximumGoroutineDelta: 16, RequireDeterminism: true,
 		RequireReportSchemaCompatibility: true, AllowSynthetic: false,
-		AllowSkippedCapabilities: true,
+		AllowSkippedCapabilities: true, RequireAggregate: true, RequireMetricSamples: true,
 	}
 }
 
@@ -438,59 +435,137 @@ type GateReport struct {
 	Checks     map[string]bool `json:"checks,omitempty"`
 }
 
-func EvaluateQualityGate(scenarios []Scenario, results []Result, cfg GateConfig) GateReport {
-	expected := make(map[string]bool, len(scenarios))
+type resultLedger struct {
+	outcomes   map[string]Result
+	aggregate  *Result
+	violations []string
+}
+
+func reconcileBenchmarkResults(scenarios []Scenario, results []Result) resultLedger {
+	ledger := resultLedger{outcomes: make(map[string]Result, len(scenarios))}
+	expected := make(map[string]Scenario, len(scenarios))
+	invalid := make(map[string]bool)
 	for _, scenario := range scenarios {
-		expected[scenario.ID] = scenario.Vulnerable
+		id := scenario.ID
+		_, repeated := expected[id]
+		if id == "" || id == "aggregate" || strings.HasPrefix(id, "module:") || repeated {
+			ledger.violations = append(ledger.violations, fmt.Sprintf("duplicate or invalid benchmark scenario ID: %q", id))
+			invalid[id] = true
+			continue
+		}
+		expected[id] = scenario
 	}
-	tp, fp, tn, fn := 0, 0, 0, 0
-	synthetic := false
-	var aggregate *Result
-	var moduleResults []Result
-	for _, result := range results {
-		if result.Scenario == "aggregate" {
-			copy := result
-			aggregate = &copy
+	aggregates := 0
+	for i := range results {
+		result := &results[i]
+		id := result.Scenario
+		switch {
+		case id == "aggregate":
+			aggregates++
+			ledger.aggregate = result
+			continue
+		case strings.HasPrefix(id, "module:"):
+			// Module rates are recomputed below from canonical records.
 			continue
 		}
-		if strings.HasPrefix(result.Scenario, "module:") {
-			moduleResults = append(moduleResults, result)
+		scenario, ok := expected[id]
+		if !ok {
+			ledger.violations = append(ledger.violations, fmt.Sprintf("unexpected benchmark result: %q", id))
+		} else if _, duplicate := ledger.outcomes[id]; duplicate {
+			ledger.violations = append(ledger.violations, fmt.Sprintf("duplicate benchmark result: %q", id))
+			invalid[id] = true
+		} else if result.VulnClass != "" && !strings.EqualFold(result.VulnClass, scenario.VulnClass) {
+			ledger.violations = append(ledger.violations, fmt.Sprintf("benchmark result class mismatch: %q", id))
+			invalid[id] = true
+		} else if !invalid[id] {
+			ledger.outcomes[id] = *result
+		}
+	}
+	if aggregates > 1 {
+		ledger.aggregate = nil
+		ledger.violations = append(ledger.violations, "duplicate benchmark aggregate result")
+	}
+	for _, id := range slices.Sorted(maps.Keys(expected)) {
+		if invalid[id] {
+			delete(ledger.outcomes, id)
 			continue
 		}
-		vulnerable, ok := expected[result.Scenario]
+		if _, present := ledger.outcomes[id]; !present {
+			ledger.violations = append(ledger.violations, fmt.Sprintf("missing benchmark result: %q", id))
+		}
+	}
+	return ledger
+}
+
+type benchmarkCounts struct{ tp, fp, tn, fn int }
+
+func (c *benchmarkCounts) add(s Scenario, result Result) {
+	switch {
+	case result.Skipped:
+		// Operational recall includes a skipped positive as a miss. A skipped
+		// negative never counts as a verified true negative.
+		if s.Vulnerable {
+			c.fn++
+		}
+	case s.Vulnerable && result.Detected:
+		c.tp++
+	case s.Vulnerable:
+		c.fn++
+	case result.Detected:
+		c.fp++
+	default:
+		c.tn++
+	}
+}
+
+func (c benchmarkCounts) metrics() Metrics {
+	return metricsFromCounts(c.tp, c.fp, c.tn, c.fn)
+}
+
+func countBenchmarkOutcome(total *benchmarkCounts, modules map[string]benchmarkCounts, scenario Scenario, result Result) {
+	total.add(scenario, result)
+	counts := modules[scenario.VulnClass]
+	counts.add(scenario, result)
+	modules[scenario.VulnClass] = counts
+}
+
+func EvaluateQualityGate(scenarios []Scenario, results []Result, cfg GateConfig) GateReport {
+	ledger := reconcileBenchmarkResults(scenarios, results)
+	synthetic, skipped := false, false
+	var total benchmarkCounts
+	moduleCounts := map[string]benchmarkCounts{}
+	for _, scenario := range scenarios {
+		result, ok := ledger.outcomes[scenario.ID]
 		if !ok {
 			continue
 		}
-		if result.Skipped {
-			// An unavailable capability is not evidence that a vulnerable fixture
-			// was detected. Count it as a miss so recall cannot be inflated by
-			// silently dropping the hardest scenarios from the denominator.
-			if vulnerable {
-				fn++
-			}
-			continue
-		}
 		synthetic = synthetic || result.Synthetic
-		switch {
-		case vulnerable && result.Detected:
-			tp++
-		case vulnerable:
-			fn++
-		case result.Detected:
-			fp++
-		default:
-			tn++
-		}
+		skipped = skipped || result.Skipped
+		countBenchmarkOutcome(&total, moduleCounts, scenario, result)
 	}
-	metrics := metricsFromCounts(tp, fp, tn, fn)
-	report := GateReport{Passed: true, Metrics: metrics, Synthetic: synthetic, Checks: map[string]bool{}}
+	metrics := total.metrics()
+	report := GateReport{Metrics: metrics, Synthetic: synthetic, Violations: ledger.violations, Checks: map[string]bool{}}
+	report.Checks["scenario_results"] = len(ledger.violations) == 0
+	report.Checks["aggregate_result"] = !cfg.RequireAggregate || ledger.aggregate != nil
+	if !report.Checks["aggregate_result"] {
+		report.Violations = append(report.Violations, "benchmark aggregate result missing")
+	}
+	report.Checks["metric_samples"] = !cfg.RequireMetricSamples ||
+		(metrics.Samples.Precision > 0 && metrics.Samples.Recall > 0 && metrics.Samples.FalsePositiveRate > 0)
+	if !report.Checks["metric_samples"] {
+		report.Violations = append(report.Violations, "required precision, recall or false-positive sample missing")
+	}
+	report.Checks["capability_execution"] = cfg.AllowSkippedCapabilities || !skipped
+	if !report.Checks["capability_execution"] && ledger.aggregate == nil {
+		report.Violations = append(report.Violations, "capability_execution quality gate failed")
+	}
 	if metrics.Precision < cfg.MinimumPrecision {
 		report.Violations = append(report.Violations, "precision below required threshold")
 	}
 	if metrics.Recall < cfg.MinimumRecall {
 		report.Violations = append(report.Violations, "recall below required threshold")
 	}
-	if fp > cfg.MaximumConfirmedFP {
+	if total.fp > cfg.MaximumConfirmedFP {
 		report.Violations = append(report.Violations, "confirmed false-positive budget exceeded")
 	}
 	if metrics.FPRUpper95 > cfg.MaximumFPRUpper95 {
@@ -499,15 +574,16 @@ func EvaluateQualityGate(scenarios []Scenario, results []Result, cfg GateConfig)
 	if synthetic && !cfg.AllowSynthetic {
 		report.Violations = append(report.Violations, "synthetic corpus cannot satisfy the release gate")
 	}
-	for _, module := range moduleResults {
-		if module.TruePositive+module.FalsePositive > 0 && module.Precision < cfg.MinimumModulePrecision {
-			report.Violations = append(report.Violations, module.Scenario+" precision below required threshold")
+	for _, name := range slices.Sorted(maps.Keys(moduleCounts)) {
+		m := moduleCounts[name].metrics()
+		if m.Samples.Precision > 0 && m.Precision < cfg.MinimumModulePrecision {
+			report.Violations = append(report.Violations, "module:"+name+" precision below required threshold")
 		}
-		if module.TruePositive+module.FalseNegative > 0 && module.Recall < cfg.MinimumModuleRecall {
-			report.Violations = append(report.Violations, module.Scenario+" recall below required threshold")
+		if m.Samples.Recall > 0 && m.Recall < cfg.MinimumModuleRecall {
+			report.Violations = append(report.Violations, "module:"+name+" recall below required threshold")
 		}
 	}
-	if aggregate != nil {
+	if aggregate := ledger.aggregate; aggregate != nil {
 		report.Checks["request_budget"] = cfg.MaximumRequests <= 0 || aggregate.Requests <= cfg.MaximumRequests
 		report.Checks["request_repeat_stability"] = cfg.MaximumRequestRepeatDriftRatio <= 0 ||
 			aggregate.RequestRepeatDriftRatio <= cfg.MaximumRequestRepeatDriftRatio
@@ -524,11 +600,9 @@ func EvaluateQualityGate(scenarios []Scenario, results []Result, cfg GateConfig)
 			report.Checks["module_corpus"] = aggregate.Corpus.CoverageRatio >= cfg.MinimumModuleCorpusCoverage
 			report.Checks["corpus_contracts"] = !cfg.RequirePositiveAndNegativeCorpus ||
 				(len(aggregate.Corpus.MissingPositiveFixtures) == 0 && len(aggregate.Corpus.MissingNegativeFixtures) == 0)
-			report.Checks["capability_execution"] = cfg.AllowSkippedCapabilities || len(aggregate.Corpus.SkippedCapabilities) == 0
 		} else {
 			report.Checks["module_corpus"] = cfg.MinimumModuleCorpusCoverage <= 0
 			report.Checks["corpus_contracts"] = !cfg.RequirePositiveAndNegativeCorpus
-			report.Checks["capability_execution"] = cfg.AllowSkippedCapabilities
 		}
 		for _, check := range []string{
 			"request_budget", "request_repeat_stability", "duration_budget", "request_regression", "duration_regression",
@@ -547,37 +621,58 @@ func EvaluateQualityGate(scenarios []Scenario, results []Result, cfg GateConfig)
 // catalog. Vulnerability classes deliberately must match module identifiers;
 // aliases would otherwise make the coverage percentage look better than it is.
 func AuditCorpusCoverage(scenarios []Scenario, results []Result, moduleCatalog []string) CorpusCoverage {
-	positive := make(map[string]bool)
-	negative := make(map[string]bool)
+	declared := map[string][2]bool{}
+	observed := map[string][2]bool{}
+	outcomes := reconcileBenchmarkResults(scenarios, results).outcomes
+	coverage := CorpusCoverage{TotalModules: len(moduleCatalog)}
 	for _, scenario := range scenarios {
 		name := strings.ToLower(strings.TrimSpace(scenario.VulnClass))
+		idx := 0
 		if scenario.Vulnerable {
-			positive[name] = true
-		} else {
-			negative[name] = true
+			idx = 1
 		}
+		sides := declared[name]
+		sides[idx] = true
+		declared[name] = sides
+		result, recorded := outcomes[scenario.ID]
+		if !recorded {
+			continue
+		}
+		if result.Skipped {
+			reason := strings.TrimSpace(result.SkipReason)
+			if reason == "" {
+				reason = "reason not recorded"
+			}
+			coverage.SkippedCapabilities = append(coverage.SkippedCapabilities, scenario.ID+": "+reason)
+			continue
+		}
+		sides = observed[name]
+		sides[idx] = true
+		observed[name] = sides
 	}
-	coverage := CorpusCoverage{TotalModules: len(moduleCatalog)}
 	for _, module := range moduleCatalog {
 		module = strings.ToLower(strings.TrimSpace(module))
-		if positive[module] && negative[module] {
+		if sides := declared[module]; sides[0] && sides[1] {
+			coverage.ModulesWithFixturePairs++
+		}
+		if sides := observed[module]; sides[0] && sides[1] {
 			coverage.BenchmarkedModules++
 		}
-		if !positive[module] {
+		if !declared[module][1] {
 			coverage.MissingPositiveFixtures = append(coverage.MissingPositiveFixtures, module)
 		}
-		if !negative[module] {
+		if !declared[module][0] {
 			coverage.MissingNegativeFixtures = append(coverage.MissingNegativeFixtures, module)
 		}
-	}
-	if coverage.TotalModules > 0 {
-		coverage.CoverageRatio = float64(coverage.BenchmarkedModules) / float64(coverage.TotalModules)
-	}
-	for _, result := range results {
-		if result.Skipped && strings.TrimSpace(result.SkipReason) != "" {
-			coverage.SkippedCapabilities = append(coverage.SkippedCapabilities, result.Scenario+": "+result.SkipReason)
+		if !observed[module][1] {
+			coverage.MissingPositiveOutcomes = append(coverage.MissingPositiveOutcomes, module)
+		}
+		if !observed[module][0] {
+			coverage.MissingNegativeOutcomes = append(coverage.MissingNegativeOutcomes, module)
 		}
 	}
+	coverage.CoverageRatio = rate(coverage.BenchmarkedModules, coverage.TotalModules)
+	coverage.FixturePairRatio = rate(coverage.ModulesWithFixturePairs, coverage.TotalModules)
 	return coverage
 }
 
@@ -623,7 +718,16 @@ func ScenarioResults(results []Result) []Result {
 	return out
 }
 
+// MetricSamples exposes the denominators for legacy numeric rates. A rate
+// whose denominator is zero is unmeasured, not evidence of a zero error rate.
+type MetricSamples struct {
+	Precision         int `json:"precision"`
+	Recall            int `json:"recall"`
+	FalsePositiveRate int `json:"false_positive_rate"`
+}
+
 type Metrics struct {
+	Samples           MetricSamples `json:"samples"`
 	Precision         float64
 	Recall            float64
 	Specificity       float64
@@ -643,6 +747,7 @@ func metricsFromCounts(tp, fp, tn, fn int) Metrics {
 	return Metrics{
 		Precision: precision, Recall: recall, Specificity: specificity, F1: f1,
 		FalsePositiveRate: rate(fp, fp+tn), FPRUpper95: wilsonUpper(fp, fp+tn),
+		Samples: MetricSamples{Precision: tp + fp, Recall: tp + fn, FalsePositiveRate: fp + tn},
 	}
 }
 

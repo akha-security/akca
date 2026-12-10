@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/akha-security/akca/engine/internal/httpclient"
@@ -139,7 +140,7 @@ func (r *Runner) probeWithHeadersForModule(ctx context.Context, module string, t
 }
 
 func (r *Runner) recordFinding(_ context.Context, out *[]ModuleFinding, f *ModuleFinding, module, signal string) bool {
-	if f == nil || !findingProofEligible(*f) {
+	if f == nil || !findingProofEligibleForScan(*f, r.scanID) {
 		return false
 	}
 	if err := r.persistFinding(*f, module, signal); err != nil {
@@ -160,14 +161,25 @@ func (r *Runner) recordFinding(_ context.Context, out *[]ModuleFinding, f *Modul
 }
 
 func findingProofEligible(f ModuleFinding) bool {
-	if _, governed := verification.ProofPolicy(f.VulnClass); !governed {
+	policy, governed := verification.ProofPolicy(f.VulnClass)
+	result := f.Evidence.Verification
+	if !governed || !result.ProofSatisfied || result.Suppressed ||
+		result.ProofPolicy != policy.Version || !slices.Contains(policy.AllowedProofTypes, result.ProofType) ||
+		len(result.Observations) == 0 || !verification.ValidateObservations(result.Observations) {
 		return false
 	}
-	result := f.Evidence.Verification
-	return result.ProofSatisfied &&
-		result.ProofPolicy == verification.CurrentProofPolicyVersion &&
-		len(result.Observations) > 0 &&
-		!result.Suppressed
+	scanID := result.Observations[0].ScanID
+	for _, item := range result.Observations {
+		if item.ScanID != scanID || item.Module != policy.Module || item.Endpoint != f.Endpoint ||
+			item.Parameter != f.Parameter || (f.Location != "" && !strings.EqualFold(item.Location, f.Location)) {
+			return false
+		}
+	}
+	return true
+}
+
+func findingProofEligibleForScan(f ModuleFinding, scanID string) bool {
+	return scanID != "" && findingProofEligible(f) && f.Evidence.Verification.Observations[0].ScanID == scanID
 }
 
 func defaultPayload(vulnClass, variant, value, signal string) payloadgen.Payload {

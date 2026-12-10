@@ -146,7 +146,13 @@ var smugglingVariants = []smugglingVariant{
 	},
 }
 
+const rawSmugglingProxyUnsupported = "raw protocol checks skipped because the configured proxy is required"
+
 func (r *Runner) runHTTPSmuggling(ctx context.Context, target ScanTarget) []ModuleFinding {
+	if strings.TrimSpace(r.cfg.ProxyURL) != "" {
+		r.emitSkip("http_smuggling", target, rawSmugglingProxyUnsupported)
+		return nil
+	}
 	if ok, reason := r.shouldRunModule("http_smuggling", target); !ok {
 		r.emitSkip("http_smuggling", target, reason)
 		return nil
@@ -293,6 +299,9 @@ func (r *Runner) noteSmugglingStatusOnly(target ScanTarget, variant string, prob
 }
 
 func (r *Runner) rawSmugglingExchange(ctx context.Context, target ScanTarget, first, second string) (httpclient.RequestResponse, error) {
+	if strings.TrimSpace(r.cfg.ProxyURL) != "" {
+		return httpclient.RequestResponse{}, fmt.Errorf("%s", rawSmugglingProxyUnsupported)
+	}
 	u, err := url.Parse(target.EndpointURL)
 	if err != nil {
 		return httpclient.RequestResponse{}, err
@@ -365,7 +374,9 @@ func dialTarget(ctx context.Context, addr string, useTLS bool, serverName string
 			MinVersion:         tls.VersionTLS10,
 			MaxVersion:         tls.VersionTLS13,
 		})
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
+		handshakeCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
 			conn.Close()
 			return nil, err
 		}

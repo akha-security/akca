@@ -22,6 +22,47 @@ func (r *Runner) markCompletedWork(module string, t ScanTarget) {
 	r.completedWork[module][completedWorkKey(t)] = true
 }
 
+// TargetAssessment is an outcome record, not an instruction to schedule work.
+type TargetAssessment struct {
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
+}
+
+func (r *Runner) recordTargetAssessment(module string, t ScanTarget, status, reason string) {
+	r.completedWorkMu.Lock()
+	defer r.completedWorkMu.Unlock()
+	if r.targetAssessments == nil {
+		r.targetAssessments = map[string]map[string]TargetAssessment{}
+	}
+	if r.targetAssessments[module] == nil {
+		r.targetAssessments[module] = map[string]TargetAssessment{}
+	}
+	r.targetAssessments[module][completedWorkKey(t)] = TargetAssessment{Status: status, Reason: reason}
+}
+
+func (r *Runner) TargetAssessments() map[string]map[string]TargetAssessment {
+	r.completedWorkMu.Lock()
+	defer r.completedWorkMu.Unlock()
+	return cloneTargetAssessments(r.targetAssessments)
+}
+
+func (r *Runner) RestoreTargetAssessments(in map[string]map[string]TargetAssessment) {
+	r.completedWorkMu.Lock()
+	defer r.completedWorkMu.Unlock()
+	r.targetAssessments = cloneTargetAssessments(in)
+}
+
+func cloneTargetAssessments(in map[string]map[string]TargetAssessment) map[string]map[string]TargetAssessment {
+	out := make(map[string]map[string]TargetAssessment, len(in))
+	for module, items := range in {
+		out[module] = make(map[string]TargetAssessment, len(items))
+		for key, value := range items {
+			out[module][key] = value
+		}
+	}
+	return out
+}
+
 func (r *Runner) PendingTargets(module string, targets []ScanTarget) []ScanTarget {
 	if module == "php2shell" && !r.cfg.OnlyPHP2Shell() {
 		targets = r.php2ShellFullScanTargets(targets)

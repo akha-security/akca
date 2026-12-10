@@ -36,6 +36,10 @@ func (r *Runner) runSQLi(ctx context.Context, target ScanTarget) []ModuleFinding
 	r.runSQLiOOB(ctx, target)
 	baseline, timingBase, ok, baselineReason := r.stableSQLiBaselineAndTiming(ctx, target)
 	if !ok {
+		if baselineReason == sqliIncompleteBaseline {
+			r.emitSkip("sqli", target, baselineReason)
+			return nil
+		}
 		r.runSQLiTimingCoverage(ctx, target, "baseline_unavailable")
 		r.runSQLiNonTimingCoverage(ctx, target, "baseline_unavailable")
 		r.emitSkip("sqli", target, baselineReason)

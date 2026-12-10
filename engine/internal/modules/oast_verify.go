@@ -164,31 +164,24 @@ func FinalizeOASTFindings(db *storage.DB, scanID string, emit EventSink) ([]Modu
 			continue
 		}
 		seen[key] = struct{}{}
-		if exists, _ := db.HasFindingForOAST(scanID, cor.EndpointURL, cor.VulnClass, rec.PayloadID); exists {
-			continue
-		}
 		f := buildOASTFinding(cor, rec, cb)
-		if !findingProofEligible(f) {
+		if !findingProofEligibleForScan(f, scanID) {
 			continue
 		}
-		ev, _ := json.Marshal(f.Evidence)
-		evJSON := string(ev)
-		desc := f.Description + "\n\nevidence: " + evJSON
-		conf := confidenceScore(f.Confidence)
-		findingID, err := db.SaveFinding(scanID, f.Title, f.Severity, f.VulnClass, desc, f.Endpoint, f.Parameter, conf, evJSON)
+		f = findingForStorage(f)
+		if exists, err := db.HasFindingForOAST(scanID, f.Endpoint, cor.VulnClass, rec.PayloadID); err != nil {
+			return out, err
+		} else if exists {
+			continue
+		}
+		ev, err := json.Marshal(f.Evidence)
 		if err != nil {
-			continue
+			return out, err
 		}
-		for _, observation := range f.Evidence.Verification.Observations {
-			_ = db.SaveVerificationObservation(findingID, storage.VerificationObservationRecord{
-				ID: observation.ID, FindingID: findingID, ScanID: observation.ScanID,
-				Module: observation.Module, Endpoint: observation.Endpoint, Parameter: observation.Parameter,
-				Location: observation.Location, Role: string(observation.Role), Attempt: observation.Attempt,
-				RequestURL: observation.RequestURL, OASTPayloadID: observation.OASTPayloadID,
-				RuntimeTraceID: observation.RuntimeTraceID, RuntimeSink: observation.RuntimeSink,
-				RuntimeSafe: observation.RuntimeSafe,
-				CreatedAt:   observation.CreatedAt,
-			})
+		conf := confidenceScore(f.Confidence)
+		findingID, err := db.SaveFindingWithProof(scanID, f.Title, f.Severity, f.VulnClass, f.Description, f.Endpoint, f.Parameter, conf, f.VulnClass+"_signal", string(ev), storedVerificationObservations(f))
+		if err != nil {
+			return out, err
 		}
 		if emit != nil {
 			_ = emit("finding_detected", f.Title, map[string]interface{}{
@@ -296,7 +289,6 @@ func buildOASTFinding(cor oast.Correlation, rec storage.OASTCallbackRecord, cb o
 			Module: module, Signal: signal, Payload: p,
 			Parameter: cor.Parameter, Location: cor.Location,
 			OASTURL: cor.CallbackURL,
-			Request: cor.Request,
 			Verification: verification.Result{
 				Confidence:     confidence,
 				Score:          score,
@@ -362,9 +354,19 @@ func (r *Runner) recordOASTProbeDelivery(target ScanTarget, payload string, rr h
 	}); ok {
 		recorder.RecordProbe(payload, target.Location, rr.Request)
 	}
-	_ = r.emit("oast_probe_sent", "blind probe delivered", map[string]interface{}{
-		"endpoint": target.EndpointURL, "parameter": target.Parameter, "method": rr.Request.Method,
-	})
+	if r.emit == nil {
+		return
+	}
+	fields := map[string]interface{}{
+		"endpoint":  storage.EvidenceDisplayURL(target.EndpointURL),
+		"parameter": target.Parameter, "method": rr.Request.Method,
+		"status_code": rr.Response.StatusCode, "waf_blocked": rr.Response.WAFBlocked,
+	}
+	if rr.Response.StatusCode < 200 || rr.Response.StatusCode >= 400 || rr.Response.WAFBlocked {
+		_ = r.emit("oast_probe_rejected", "target response did not establish delivery", fields)
+		return
+	}
+	_ = r.emit("oast_probe_sent", "target responded; callback not yet verified", fields)
 }
 
 func oastProbeFailureClass(err error) string {

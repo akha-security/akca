@@ -12,7 +12,6 @@ type PageFetcher func(ctx context.Context, url string) (string, error)
 
 // CrawlerBrowser bridges the worker pool with the crawler's BrowserFetcher hook.
 type CrawlerBrowser struct {
-	pool     *Pool
 	do       PageFetcher
 	renderer *HeadlessRenderer
 }
@@ -39,7 +38,7 @@ func NewCrawlerBrowserWithSessionAndPoolSize(pool *Pool, do PageFetcher, proxyUR
 	renderer.SetSession(headers, cookies)
 	renderer.persistent = true
 	renderer.interactive = true
-	return &CrawlerBrowser{pool: pool, do: do, renderer: renderer}
+	return &CrawlerBrowser{do: do, renderer: renderer}
 }
 
 // Close releases the scan-owned browser and its temporary profile.
@@ -74,9 +73,6 @@ func (b *CrawlerBrowser) Fetch(ctx context.Context, url string) (string, []crawl
 }
 
 func (b *CrawlerBrowser) FetchInstrumented(ctx context.Context, url string) (crawler.BrowserSnapshot, error) {
-	if b.pool != nil {
-		b.pool.Enqueue(Task{Type: TaskSPACrawl, URL: url})
-	}
 	var body string
 	var err error
 	if b.renderer != nil && b.renderer.Available() {

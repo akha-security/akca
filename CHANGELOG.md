@@ -7,6 +7,16 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [v0.3.3] - 2026-12-06
+
+### Fixed
+
+- Keep blocked and inconclusive work distinct from completed assessments, and save module progress atomically when a stage exits.
+- Reject incomplete or mismatched proof, including unsupported XSS confirmations and interrupted SQLi baselines.
+- Isolate browser cookies and omit raw credentials from new module findings and callback evidence.
+- Skip unsafe writes and proxy-incompatible raw transports instead of reporting unverified success.
+- Count declared benchmark fixtures separately from measured outcomes.
+
 ## [v0.3.2] - 2026-11-13
 
 ### Fixed
@@ -491,7 +501,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - HTML, JSON, Markdown, CSV and SARIF reporting.
 - CWE and OWASP Top 10:2025 report classification.
 
-[Unreleased]: https://github.com/akha-security/akca/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/akha-security/akca/compare/v0.3.3...HEAD
+[v0.3.3]: https://github.com/akha-security/akca/compare/v0.3.2...v0.3.3
 [v0.3.2]: https://github.com/akha-security/akca/compare/v0.3.1...v0.3.2
 [v0.3.1]: https://github.com/akha-security/akca/compare/v0.3.0...v0.3.1
 [v0.3.0]: https://github.com/akha-security/akca/compare/v0.2.9...v0.3.0

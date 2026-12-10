@@ -102,7 +102,6 @@ func (p *Pool) runWorker(ctx context.Context, id string) {
 		task, ok := p.dequeue(id)
 		if !ok {
 			time.Sleep(100 * time.Millisecond)
-			p.persistHealth(id)
 			continue
 		}
 		p.execute(ctx, id, task)

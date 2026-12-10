@@ -34,11 +34,15 @@ type VerificationObservationRecord struct {
 }
 
 func (db *DB) SaveVerificationObservation(findingID int64, item VerificationObservationRecord) error {
+	return saveVerificationObservation(db.conn, findingID, item)
+}
+
+func saveVerificationObservation(exec findingExecutor, findingID int64, item VerificationObservationRecord) error {
 	var finding interface{}
 	if findingID > 0 {
 		finding = findingID
 	}
-	_, err := db.conn.Exec(`
+	_, err := exec.Exec(`
 INSERT OR IGNORE INTO verification_observations (
   id, finding_id, scan_id, module, endpoint_url, parameter, location, role, attempt,
   identity_id, request_id, request_method, request_url, request_hash, response_hash,

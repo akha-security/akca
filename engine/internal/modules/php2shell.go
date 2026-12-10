@@ -262,24 +262,24 @@ func (r *Runner) runPHP2ShellActive(ctx context.Context, target ScanTarget, asse
 		memoryError := strings.Contains(lower, "allowed memory size of") &&
 			strings.Contains(lower, "bytes exhausted") && strings.Contains(lower, "unknown")
 		assessment.RecordActiveSignal(rr.Response.StatusCode, probe.sizeMiB, memoryError)
-		// Match the Nuclei flow: a generic probe 5xx is not itself a
-		// rejection. Continue with the next bounded body unless the response
-		// carries the memory-exhaustion signature or a listed reject status.
-		stop := memoryError || rr.Response.StatusCode == 400 || rr.Response.StatusCode == 403 ||
-			rr.Response.StatusCode == 411 || rr.Response.StatusCode == 413 ||
-			rr.Response.StatusCode == 414 || rr.Response.StatusCode == 417 ||
-			rr.Response.StatusCode == 422 || rr.Response.StatusCode == 429 ||
-			rr.Response.StatusCode == 431
+		// A server-side error leaves the target's health uncertain.
+		// Never increase the work imposed on it after that response.
+		stopReason := php2ShellProbeStopReason(rr.Response.StatusCode, memoryError)
+		stop := stopReason != ""
 		r.emitPHP2ShellExchange("probe", target, rr, nil, map[string]interface{}{
 			"size_mib": probe.sizeMiB, "parts": probe.parts,
 			"request_body_bytes": len(body), "memory_error": memoryError,
 			"continue":          !stop,
 			"request_attempted": true,
-			"stop_reason":       php2ShellProbeStopReason(rr.Response.StatusCode, memoryError),
+			"stop_reason":       stopReason,
 		})
 		if stop {
 			if memoryError {
 				return php2ShellCompactEvidence(probe, rr), true
+			}
+			if rr.Response.StatusCode >= 500 && rr.Response.StatusCode < 600 && target.coverage != nil {
+				target.coverage.inconclusive.Store(true)
+				target.coverage.skipped(stopReason)
 			}
 			return httpclient.RequestResponse{}, false
 		}
@@ -297,6 +297,9 @@ func php2ShellCompactEvidence(probe struct{ sizeMiB, parts int }, rr httpclient.
 func php2ShellProbeStopReason(status int, memoryError bool) string {
 	if memoryError {
 		return "memory exhaustion signature"
+	}
+	if status >= 500 && status < 600 {
+		return fmt.Sprintf("active assessment stopped after HTTP %d server error", status)
 	}
 	if status == 400 || status == 403 || status == 411 || status == 413 || status == 414 ||
 		status == 417 || status == 422 || status == 429 || status == 431 {

@@ -36,7 +36,7 @@ func (r *Runner) runRaceConditionProof(ctx context.Context, target ScanTarget) [
 		return nil
 	}
 	before, err := doRecordedAsProfile(ctx, client, profile, policy.State, nil)
-	if err != nil || !recordedStatusOK(before.Response.StatusCode, policy.State.ExpectedStatuses) {
+	if err != nil || !observableRaceState(before.Response, policy.State.ExpectedStatuses) {
 		return nil
 	}
 	guard := r.safeMutationGuard()
@@ -48,12 +48,25 @@ func (r *Runner) runRaceConditionProof(ctx context.Context, target ScanTarget) [
 		return nil
 	}
 	finished := false
+	uncertainEffects := false
 	knownTransactionIDs := make(map[string]struct{})
 	defer func() {
 		if !finished {
-			restored := len(knownTransactionIDs) > 0 &&
+			restored := !uncertainEffects && ctx.Err() == nil && len(knownTransactionIDs) > 0 &&
 				r.cleanupRaceTransactions(ctx, client, profile, policy, knownTransactionIDs, before)
 			_, _ = guard.Finish(tx.ID, "", restored)
+			if !restored {
+				if target.coverage != nil {
+					target.coverage.inconclusive.Store(true)
+					target.coverage.skipped("mutation cleanup could not be confirmed")
+				}
+				if r.emit != nil {
+					_ = r.emit("coverage_gap", "State changes could not be verified as reverted; manual cleanup review is required", map[string]interface{}{
+						"module": "race_condition", "reason": "cleanup_unconfirmed",
+						"cleanup_pending": true, "known_effect_count": len(knownTransactionIDs),
+					})
+				}
+			}
 		}
 	}()
 	canaryVariables := map[string]string{"akca_canary": tx.Canary}
@@ -66,7 +79,8 @@ func (r *Runner) runRaceConditionProof(ctx context.Context, target ScanTarget) [
 	sequentialIDs := make(map[string]struct{})
 	for index := 0; index < sequentialRuns; index++ {
 		rr, requestErr := doRecordedAsProfile(ctx, client, profile, policy.Action, canaryVariables)
-		if requestErr != nil {
+		if requestErr != nil || !observableRaceState(rr.Response, policy.Action.ExpectedStatuses) {
+			uncertainEffects = true
 			return nil
 		}
 		sequentialResponses = append(sequentialResponses, rr)
@@ -122,23 +136,32 @@ func (r *Runner) runRaceConditionProof(ctx context.Context, target ScanTarget) [
 	wg.Wait()
 	close(results)
 	close(errors)
-	if len(errors) > 0 {
-		return nil
-	}
 	concurrentIDs := make(map[string]struct{})
 	var concurrentResponses []httpclient.RequestResponse
 	for rr := range results {
+		if !observableRaceState(rr.Response, policy.Action.ExpectedStatuses) {
+			uncertainEffects = true
+			continue
+		}
 		concurrentResponses = append(concurrentResponses, rr)
 		if transactionID, extracted := workflow.ExtractValue(rr.Response.Body, policy.TransactionIDExpression); extracted {
 			concurrentIDs[transactionID] = struct{}{}
 			knownTransactionIDs[transactionID] = struct{}{}
 		}
 	}
+	// Preserve successful siblings before classifying the batch. A transport
+	// failure can hide additional effects; do not start recovery traffic
+	// for a partial batch and do not mark it as clean.
+	if uncertainEffects || len(errors) > 0 {
+		uncertainEffects = true
+		return nil
+	}
 	if len(concurrentIDs) < 2 {
 		return nil
 	}
 	after, err := doRecordedAsProfile(ctx, client, profile, policy.State, nil)
-	if err != nil || sameResourceFingerprint(before.Response.Body, after.Response.Body) {
+	if err != nil || !observableRaceState(after.Response, policy.State.ExpectedStatuses) ||
+		sameResourceFingerprint(before.Response.Body, after.Response.Body) {
 		return nil
 	}
 	if !r.cleanupRaceTransactions(ctx, client, profile, policy, concurrentIDs, before) {
@@ -194,19 +217,32 @@ func (r *Runner) racePolicy(target ScanTarget) (config.RaceProofPolicy, bool) {
 func (r *Runner) cleanupRaceTransactions(ctx context.Context, client profiledHTTPDoer,
 	profile config.AuthProfile, policy config.RaceProofPolicy, transactionIDs map[string]struct{},
 	before httpclient.RequestResponse) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	for transactionID := range transactionIDs {
 		cleanup, err := doRecordedAsProfile(ctx, client, profile, policy.Cleanup,
 			map[string]string{"transaction_id": transactionID})
-		if err != nil || !recordedStatusOK(cleanup.Response.StatusCode, policy.Cleanup.ExpectedStatuses) {
+		if err != nil || cleanup.Response.WAFBlocked ||
+			!recordedStatusOK(cleanup.Response.StatusCode, policy.Cleanup.ExpectedStatuses) {
 			return false
 		}
 	}
 	state, err := doRecordedAsProfile(ctx, client, profile, policy.State, nil)
-	return err == nil && sameResourceFingerprint(before.Response.Body, state.Response.Body)
+	return err == nil && observableRaceState(state.Response, policy.State.ExpectedStatuses) &&
+		sameResourceFingerprint(before.Response.Body, state.Response.Body)
+}
+
+func observableRaceState(response httpclient.ResponseRecord, expected []int) bool {
+	return response.StatusCode >= 200 && response.StatusCode < 300 && !response.WAFBlocked &&
+		!response.BodyTruncated && recordedStatusOK(response.StatusCode, expected)
 }
 
 func doRecordedAsProfile(ctx context.Context, client profiledHTTPDoer, profile config.AuthProfile,
 	request config.RecordedRequest, variables map[string]string) (httpclient.RequestResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return httpclient.RequestResponse{}, err
+	}
 	method := strings.ToUpper(strings.TrimSpace(request.Method))
 	if method == "" {
 		method = http.MethodGet

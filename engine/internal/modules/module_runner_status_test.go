@@ -7,6 +7,28 @@ import (
 	"github.com/akha-security/akca/engine/internal/httpclient"
 )
 
+func TestTargetAssessmentCheckpointDoesNotImplyCompletedWork(t *testing.T) {
+	r := &Runner{}
+	target := ScanTarget{EndpointURL: "https://fixture.invalid/", Method: "GET"}
+	r.recordTargetAssessment("xss", target, "blocked", "fixture access unavailable")
+	if len(r.CompletedWork()) != 0 {
+		t.Fatal("outcome metadata must not mark work completed")
+	}
+	checkpoint := r.TargetAssessments()
+	key := completedWorkKey(target)
+	resumed := &Runner{}
+	resumed.RestoreTargetAssessments(checkpoint)
+	checkpoint["xss"][key] = TargetAssessment{Status: "completed"}
+	got := resumed.TargetAssessments()["xss"][key]
+	if got.Status != "blocked" || got.Reason != "fixture access unavailable" {
+		t.Fatalf("checkpoint did not preserve outcome: %+v", got)
+	}
+	pending := resumed.PendingTargets("xss", []ScanTarget{target})
+	if len(pending) != 1 || len(resumed.CompletedWork()) != 0 {
+		t.Fatal("restoring outcome metadata changed scheduling")
+	}
+}
+
 func TestClassifyTargetRunKeepsUsableCoverageDespiteFailedVariant(t *testing.T) {
 	state := &targetRun{}
 	state.requests.Store(2)
