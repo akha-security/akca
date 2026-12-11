@@ -1,9 +1,22 @@
 package browserpool
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestFindBrowserBinaryHonorsExplicitChromePath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chromium")
+	if err := os.WriteFile(path, []byte("browser fixture"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CHROME_PATH", path)
+	if got := findBrowserBinary(); got != path {
+		t.Fatalf("findBrowserBinary() = %q, want explicit path %q", got, path)
+	}
+}
 
 func TestHeadlessRendererPropagatesProxyAndTLSOptions(t *testing.T) {
 	r := &HeadlessRenderer{

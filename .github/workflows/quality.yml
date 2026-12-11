@@ -22,10 +22,13 @@ jobs:
           go-version: "1.25.x"
           cache-dependency-path: engine/go.sum
       - name: Set up Chromium for browser-backed coverage
+        id: setup-chrome
         uses: browser-actions/setup-chrome@v2
       - name: Formatting
         run: test -z "$(gofmt -l .)"
       - name: Unit and integration tests
+        env:
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: go test ./...
       - name: Vet
         run: go vet ./...
@@ -39,6 +42,8 @@ jobs:
           go test -race -skip '^(TestBenchmarkCommandWritesObservedJSON|TestLabRunAll)$' ${packages}
           go test -race -short ./internal/resilience
       - name: Operational observed benchmark gate
+        env:
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: go run ./cmd/akca benchmark --db "${RUNNER_TEMP}/akca-benchmark.db" --output benchmark-quality.json --strict
       - name: Complete-corpus coverage audit
         if: startsWith(github.ref, 'refs/tags/')

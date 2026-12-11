@@ -71,6 +71,21 @@ func (r *HeadlessRenderer) SetPersistent(enabled bool) {
 }
 
 func findBrowserBinary() string {
+	// CI installers and managed environments often place Chromium outside the
+	// standard executable search path. Honor an explicit path before probing
+	// common system locations.
+	for _, name := range []string{"CHROME_PATH", "CHROME_BIN"} {
+		candidate := strings.TrimSpace(os.Getenv(name))
+		if candidate == "" {
+			continue
+		}
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+		if path, err := exec.LookPath(candidate); err == nil {
+			return path
+		}
+	}
 	for _, candidate := range windowsBrowserCandidates() {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return candidate

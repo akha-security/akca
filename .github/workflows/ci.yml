@@ -36,12 +36,15 @@ jobs:
           cache-dependency-path: engine/go.sum
 
       - name: Set up Chromium for browser-backed coverage
+        id: setup-chrome
         uses: browser-actions/setup-chrome@v2
 
       - name: Vet
         run: go vet ./...
 
       - name: Test
+        env:
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: go test ./... -count=1
 
       - name: Build CLI
