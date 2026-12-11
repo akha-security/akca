@@ -10,6 +10,8 @@ permissions:
 jobs:
   go-quality:
     runs-on: ubuntu-latest
+    env:
+      AKCA_RUN_REAL_BROWSER_TESTS: "1"
     defaults:
       run:
         working-directory: engine
@@ -19,6 +21,8 @@ jobs:
         with:
           go-version: "1.25.x"
           cache-dependency-path: engine/go.sum
+      - name: Set up Chromium for browser-backed coverage
+        uses: browser-actions/setup-chrome@v2
       - name: Formatting
         run: test -z "$(gofmt -l .)"
       - name: Unit and integration tests

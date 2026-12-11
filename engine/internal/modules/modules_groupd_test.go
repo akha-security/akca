@@ -146,6 +146,7 @@ func groupDRunner(t *testing.T, c HTTPDoer, opts ...RunnerOption) *Runner {
 	cfg := config.DefaultScanConfig()
 	cfg.EnableBusinessLogicChecks = true
 	cfg.EnableRaceConditionTesting = true
+	cfg.EnableInformationalChecks = true
 	return NewRunner("scan-d", c, scope.NewEngine(cfg), nil, verification.NewEngine(nil, nil), nil, func(string, string, map[string]interface{}) error { return nil }, cfg, opts...)
 }
 

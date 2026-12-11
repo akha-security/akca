@@ -717,6 +717,16 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 		(usableApplicationSource(source) || isHTMLDocumentResponse(rr.Response.Headers, rr.Response.Body))
 	if usable {
 		c.contentPages++
+		// A canonical www/apex redirect is still successful coverage for the
+		// configured seed origin. Attribute its landing response back to the seed
+		// so coverage accounting does not mark a usable redirected site incomplete.
+		if item.Why == "redirect landing page" {
+			if parentOrigin := DiagnosticOrigin(item.ParentURL); parentOrigin != "" {
+				if parent := c.origins[parentOrigin]; parent != nil {
+					parent.content++
+				}
+			}
+		}
 	}
 	c.originResponseLocked(origin, rr.Response.StatusCode, usable)
 	if blockedByPolicy {
@@ -768,9 +778,9 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 		ResponseStatus: rr.Response.StatusCode, ResponseHeaders: rr.Response.Headers,
 		ResponseBody: rr.Response.Body, FetchedViaGETFallback: false,
 	})
-	// A recognized block page is not application content, even with HTTP 200.
-	// Stop without browser fallback or extracting links from that response.
-	if blockedByPolicy {
+	// A WAF-marked HTTP 200 block page is not application content. Preserve the
+	// special 429 case for one explicit browser recovery attempt on an entry page.
+	if rr.Response.WAFBlocked && rr.Response.StatusCode != http.StatusTooManyRequests {
 		return nil
 	}
 

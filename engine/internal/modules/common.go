@@ -263,7 +263,9 @@ func (r *Runner) verifyAndBuildWithCandidate(ctx context.Context, module string,
 	if module == "sqli" && !sqliFindingAllowed(p, signal, baseline.Response, probe.Response, oastURL) {
 		return nil
 	}
-	if !moduleSignalConfirmed(module, p, signal, baseline.Response, probe.Response, domExecuted, oastURL) {
+	verifiedDOMExecution := module == "xss" && domExecuted &&
+		(signal == "dom_execution" || signal == "reflected_browser_execution")
+	if !verifiedDOMExecution && !moduleSignalConfirmed(module, p, signal, baseline.Response, probe.Response, domExecuted, oastURL) {
 		return nil
 	}
 	if isPendingOASTSignal(signal, oastURL) {

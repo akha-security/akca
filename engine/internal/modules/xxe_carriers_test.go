@@ -115,7 +115,7 @@ func (xxeOfficeClient) Do(_ context.Context, method, rawURL string, body []byte,
 	}, nil
 }
 
-func TestXXEDOCXCallbackCarrierCanProduceDifferentialFinding(t *testing.T) {
+func TestXXEDOCXUploadCarrierIsSkippedWithoutWriteAuthorization(t *testing.T) {
 	cfg := config.DefaultScanConfig()
 	target := ScanTarget{
 		EndpointURL: "https://example.test/import", Method: "POST", Parameter: "document", Location: "body",
@@ -124,8 +124,8 @@ func TestXXEDOCXCallbackCarrierCanProduceDifferentialFinding(t *testing.T) {
 	runner := NewRunner("scan-xxe-docx", xxeOfficeClient{}, scope.NewEngine(cfg), nil,
 		verification.NewEngine(nil, nil), nil, func(string, string, map[string]interface{}) error { return nil }, cfg)
 	findings := runner.runXXE(context.Background(), target)
-	if len(findings) != 1 || findings[0].VulnClass != "xxe" || !findings[0].Evidence.Verification.ProofSatisfied {
-		t.Fatalf("DOCX XXE findings = %#v", findings)
+	if len(findings) != 0 {
+		t.Fatalf("unapproved multipart document upload produced %d XXE findings", len(findings))
 	}
 }
 

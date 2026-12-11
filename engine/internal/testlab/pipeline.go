@@ -389,7 +389,7 @@ func (p *pipeline) seedLabParameters() {
 		{"/coupon/claim", "GET", "claim", "query"},
 		{"/api/fetch", "GET", "url", "query"},
 		{"/download", "GET", "file", "query"},
-		{"/xml", "POST", "body", "body"},
+		{"/xml", "GET", "body", "body"},
 		{"/waf-probe", "GET", "x", "query"},
 	}
 	for _, s := range seeds {

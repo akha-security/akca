@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -271,6 +272,18 @@ VALUES (?, ?, ?, ?)`, scanID, id, evidenceType, evidenceJSON); err != nil {
 	for _, item := range observations {
 		if item.ID == "" || item.ScanID != scanID {
 			return fmt.Errorf("finding proof observation has an invalid ID or scan binding")
+		}
+		// The same immutable exchange may support more than one finding. The
+		// observation table stores one finding association per row, so give a
+		// cross-finding copy a deterministic row ID while preserving RequestID
+		// (which remains the identity used to detect replay independence).
+		var existingFinding int64
+		err := tx.QueryRow("SELECT COALESCE(finding_id,0) FROM verification_observations WHERE id = ?", item.ID).Scan(&existingFinding)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err == nil && existingFinding != id {
+			item.ID = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s|finding:%d", item.ID, id))))
 		}
 		if err := saveVerificationObservation(tx, id, item); err != nil {
 			return err

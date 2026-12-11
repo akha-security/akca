@@ -58,7 +58,8 @@ VALUES (?, ?, 'http', '', '{}', ?, 3)`, scanID, fmt.Sprintf("invalid-%d", i), fm
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(findings) != 1 || findings[0].Evidence.Payload.Value == "" {
+	if len(findings) != 1 || findings[0].Evidence.Signal != "blind_oast" ||
+		!findings[0].Evidence.Verification.OASTConfirmed || !findings[0].Evidence.Verification.ProofSatisfied {
 		t.Fatalf("old callback beyond first 500 rows was not finalized: %+v", findings)
 	}
 }

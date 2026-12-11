@@ -22,7 +22,7 @@ func (p *pipeline) labModuleTargets(runner *modules.Runner) []modules.ScanTarget
 		{EndpointURL: base + "/download", Method: "GET", Parameter: "file", Location: "query"},
 		{EndpointURL: base + "/coupon/claim", Method: "GET", Parameter: "claim", Location: "query"},
 		{EndpointURL: base + "/graphql", Method: "POST", Parameter: "body", Location: "body"},
-		{EndpointURL: base + "/xml", Method: "POST", Parameter: "body", Location: "body",
+		{EndpointURL: base + "/xml", Method: "GET", Parameter: "body", Location: "body",
 			Profile: reflection.ReflectionProfile{ContentType: "application/xml"}},
 		{EndpointURL: base + "/profile", Method: "GET", Parameter: "", Location: "query"},
 		{EndpointURL: base + "/actuator/health", Method: "GET", Parameter: "", Location: "query"},

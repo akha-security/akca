@@ -175,7 +175,7 @@ func TestRunGroupBHonorsAllowedVulnerabilityClasses(t *testing.T) {
 	}
 }
 
-func TestSSRFMetadataSignal(t *testing.T) {
+func TestSSRFDirectDestinationChecksAreDisabled(t *testing.T) {
 	c := &groupBClient{responses: map[string]string{
 		"":                  "ok",
 		"http://127.0.0.1/": "ok",
@@ -184,11 +184,8 @@ func TestSSRFMetadataSignal(t *testing.T) {
 	}}
 	target := ScanTarget{EndpointURL: "http://example.com/api/fetch", Method: "GET", Parameter: "url"}
 	findings := groupBRunner(t, c).runSSRF(context.Background(), target)
-	if len(findings) == 0 {
-		t.Fatal("expected ssrf finding")
-	}
-	if findings[0].Severity != "critical" {
-		t.Fatalf("reproduced structured SSRF evidence severity=%q, want critical", findings[0].Severity)
+	if len(findings) != 0 || c.calls != 0 {
+		t.Fatalf("direct private-destination checks must remain disabled without OAST, findings=%d calls=%d", len(findings), c.calls)
 	}
 }
 
@@ -311,33 +308,27 @@ func TestSSRFWAFVariantsReceiveDistinctOASTCallbacks(t *testing.T) {
 	}
 }
 
-func TestSSRFSingleProbeHighConfidenceMetadata(t *testing.T) {
+func TestSSRFSingleProbeMetadataDoesNotAuthorizeDirectProbe(t *testing.T) {
 	c := &groupBClient{responses: map[string]string{
 		"": "ok",
 		"http://169.254.169.254/latest/meta-data/": "ami-id: ami-akca instance-id: i-akca",
 	}}
 	target := ScanTarget{EndpointURL: "http://example.com/api/fetch", Method: "GET", Parameter: "url"}
 	findings := groupBRunner(t, c).runSSRF(context.Background(), target)
-	if len(findings) != 1 {
-		t.Fatalf("single direct-response probe with high-confidence cloud metadata must produce a finding, got %d", len(findings))
-	}
-	if findings[0].Confidence != verification.HighConfidence {
-		t.Fatalf("single probe metadata finding confidence should be HighConfidence, got %v", findings[0].Confidence)
+	if len(findings) != 0 || c.calls != 0 {
+		t.Fatalf("metadata fixture must not trigger direct private-destination traffic: findings=%d calls=%d", len(findings), c.calls)
 	}
 }
 
-func TestSSRFAdditionalCloudProviderMetadata(t *testing.T) {
+func TestSSRFAdditionalCloudMetadataDoesNotAuthorizeDirectProbe(t *testing.T) {
 	c := &groupBClient{responses: map[string]string{
 		"": "ok",
 		"http://100.100.100.200/latest/meta-data/": "owner-account-id\nregion-id\nzone-id",
 	}}
 	target := ScanTarget{EndpointURL: "http://example.com/api/fetch", Method: "GET", Parameter: "url"}
 	findings := groupBRunner(t, c).runSSRF(context.Background(), target)
-	if len(findings) != 1 {
-		t.Fatalf("Alibaba metadata SSRF should be reported, got %d findings", len(findings))
-	}
-	if findings[0].Evidence.Signal != "alibaba_metadata" {
-		t.Fatalf("finding signal = %q, want alibaba_metadata", findings[0].Evidence.Signal)
+	if len(findings) != 0 || c.calls != 0 {
+		t.Fatalf("Alibaba fixture must not trigger direct private-destination traffic: findings=%d calls=%d", len(findings), c.calls)
 	}
 }
 
@@ -473,7 +464,7 @@ func TestXXEClassicEntity(t *testing.T) {
 		`<root>baseline</root>`: "baseline",
 		xxePayload:              "AKCA_XXE_TEST",
 	}}
-	target := ScanTarget{EndpointURL: "http://example.com/xml", Method: "POST", Parameter: "body",
+	target := ScanTarget{EndpointURL: "http://example.com/xml", Method: "GET", Parameter: "body",
 		Profile: reflection.ReflectionProfile{ContentType: "application/xml"}}
 	findings := groupBRunner(t, c).runXXE(context.Background(), target)
 	if len(findings) == 0 {

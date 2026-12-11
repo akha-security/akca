@@ -274,7 +274,12 @@ func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) (resultE
 			hasCoverageGap = true
 			reason = err.Error()
 		case errors.Is(err, modules.ErrModuleAssessmentInconclusive):
-			hasCoverageGap = true
+			// A missing PHP version banner is a normal triage outcome, not a
+			// failed scan phase. Preserve the explicit inconclusive module status
+			// while allowing unrelated scan phases to finish.
+			if item.name != "php2shell" {
+				hasCoverageGap = true
+			}
 			reason = err.Error()
 		case err != nil && ctx.Err() == nil:
 			hasError = true

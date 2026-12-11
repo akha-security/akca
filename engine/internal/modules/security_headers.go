@@ -263,6 +263,10 @@ func (r *Runner) runTLSMisconfig(ctx context.Context, target ScanTarget) []Modul
 	}
 	rootTarget := target
 	rootTarget.EndpointURL = rootURL
+	// TLS observations belong to the origin, not to whichever parameterized
+	// endpoint happened to enqueue this host-level check.
+	rootTarget.Parameter = ""
+	rootTarget.Location = ""
 	rr := httpclient.RequestResponse{
 		Request: httpclient.RequestRecord{Method: http.MethodGet, URL: rootURL},
 		Response: httpclient.ResponseRecord{StatusCode: http.StatusOK, Headers: map[string]string{

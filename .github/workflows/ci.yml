@@ -13,6 +13,8 @@ jobs:
   test:
     name: Go ${{ matrix.go-version }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    env:
+      AKCA_RUN_REAL_BROWSER_TESTS: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -32,6 +34,9 @@ jobs:
         with:
           go-version: ${{ matrix.go-version }}
           cache-dependency-path: engine/go.sum
+
+      - name: Set up Chromium for browser-backed coverage
+        uses: browser-actions/setup-chrome@v2
 
       - name: Vet
         run: go vet ./...

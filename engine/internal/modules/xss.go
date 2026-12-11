@@ -4,11 +4,14 @@ import (
 	"context"
 	"fmt"
 	"mime"
+	"net/http"
 	"strings"
 
+	"github.com/akha-security/akca/engine/internal/config"
 	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/oast"
 	"github.com/akha-security/akca/engine/internal/payloadgen"
+	"github.com/akha-security/akca/engine/internal/verification"
 	"golang.org/x/net/html"
 )
 
@@ -37,11 +40,10 @@ func (r *Runner) runXSS(ctx context.Context, target ScanTarget) []ModuleFinding 
 	if len(probes) == 0 {
 		probes = defaultXSSProbes()
 	}
-	// The browser adapter returns markup without a typed browser observation.
-	// Do not issue an additional navigation or upgrade a raw HTTP record to
-	// independent client-side execution evidence.
-	if r.browser != nil {
-		r.emitOnce("xss_dom_provenance_unavailable", "coverage_gap", "DOM execution provenance unavailable; browser-only XSS not assessed", map[string]interface{}{"module": "xss"})
+	if f := r.confirmDOMXSSInBrowser(ctx, target, baseline); f != nil {
+		if r.recordFinding(ctx, &out, f, "xss", f.Evidence.Signal) {
+			return out
+		}
 	}
 	for _, p := range probes {
 		if p.IsControl || p.IsNegativeControl {
@@ -76,6 +78,72 @@ func (r *Runner) runXSS(ctx context.Context, target ScanTarget) []ModuleFinding 
 		}
 	}
 	return out
+}
+
+// confirmDOMXSSInBrowser limits URL-navigation proof to read-only GET input
+// surfaces and requires a clean browser-rendered control before any canary.
+func (r *Runner) confirmDOMXSSInBrowser(ctx context.Context, target ScanTarget, baseline httpclient.RequestResponse) *ModuleFinding {
+	if r.browser == nil || !domBrowserAddressable(target) || baseline.Request.URL == "" {
+		return nil
+	}
+	controlDOM, err := r.renderProbeInBrowser(ctx, baseline)
+	if err != nil || verification.CheckDOMExecution(controlDOM) {
+		return nil
+	}
+	payloads := verification.DOMXSSPayloads()
+	switch r.cfg.PayloadBudget {
+	case config.PayloadBudgetLow:
+		payloads = payloads[:min(1, len(payloads))]
+	case config.PayloadBudgetMedium:
+		payloads = payloads[:min(2, len(payloads))]
+	case config.PayloadBudgetHigh:
+		payloads = payloads[:min(3, len(payloads))]
+	}
+	for index, value := range payloads {
+		attempts := r.injectionProbeAttemptsForModule(ctx, "xss", target, value)
+		if len(attempts) == 0 {
+			continue
+		}
+		attempt := attempts[0]
+		rr := attempt.RR
+		if rr.Request.URL == "" || rr.Response.StatusCode < 200 || rr.Response.StatusCode >= 400 || sqliErrorRe.MatchString(rr.Response.Body) {
+			continue
+		}
+		rendered, renderErr := r.renderProbeInBrowser(ctx, rr)
+		if renderErr != nil || !verification.CheckDOMExecution(rendered) {
+			continue
+		}
+		reflected := injectionPayloadReflected(value, rr.Response.Body, baseline.Response.Body)
+		signal, variant := "dom_execution", fmt.Sprintf("browser_dom_canary_%d", index+1)
+		if reflected {
+			signal, variant = "reflected_browser_execution", fmt.Sprintf("browser_reflected_canary_%d", index+1)
+		}
+		payload := defaultPayload("xss", variant, value, signal)
+		probeTarget := attempt.Target
+		return r.verifyAndBuildWithCandidate(ctx, "xss", probeTarget, payload, baseline, rr, signal,
+			reflected, true, "", "", func(candidate *verification.Candidate) {
+				candidate.NegativeControlSet = true
+				candidate.NegativeControlOK = true
+				candidate.Observations = append(candidate.Observations,
+					r.observation("xss", probeTarget, verification.RoleNegativeControl, 1, baseline))
+			})
+	}
+	return nil
+}
+
+func domBrowserAddressable(target ScanTarget) bool {
+	method := strings.ToUpper(strings.TrimSpace(target.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	if method != http.MethodGet {
+		return false
+	}
+	location := strings.ToLower(strings.TrimSpace(target.Location))
+	if location == "" {
+		location = strings.ToLower(strings.TrimSpace(target.Profile.ParameterLocation))
+	}
+	return location == "" || location == "query" || location == "path"
 }
 
 func xssRenderableResponse(rr httpclient.ResponseRecord) bool {

@@ -38,7 +38,7 @@ func TestPHP2ShellDedicatedPipelineChecksOnlyExplicitTargets(t *testing.T) {
 		{name: "blocked", code: 403, status: "blocked", requests: 1},
 		{name: "connection_timeout", timeout: true, status: "unknown", requests: 1},
 		{name: "active_lab", banner: "PHP/8.3.35", code: 200, status: "active_signal", active: true, requests: 3},
-		{name: "active_retries_after_generic_5xx", banner: "PHP/8.3.35", code: 200, status: "active_signal", active: true, requests: 4},
+		{name: "active_stops_after_generic_5xx", banner: "PHP/8.3.35", code: 200, status: "potential", active: true, requests: 3},
 		{name: "active_no_version_runs_all_probes", code: 200, status: "unknown", active: true, requests: 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -76,7 +76,8 @@ func TestPHP2ShellDedicatedPipelineChecksOnlyExplicitTargets(t *testing.T) {
 					code = 500
 				}
 				body := `<a href="/must-not-crawl">link</a><script src="/must-not-fetch.js"></script>`
-				if tc.active && count > 2 && tc.name != "active_no_version_runs_all_probes" && !(tc.name == "active_retries_after_generic_5xx" && count == 3) {
+				if tc.active && count > 2 && tc.name != "active_no_version_runs_all_probes" &&
+					!(tc.name == "active_stops_after_generic_5xx" && count == 3) {
 					body = "Allowed memory size of 134217728 bytes exhausted (Unknown)"
 				}
 				return &http.Response{

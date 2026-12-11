@@ -26,7 +26,7 @@ func TestFullLabScanIntegration(t *testing.T) {
 
 	result, err := testlab.RunScan(context.Background(), db, testlab.Options{
 		ScanID: "scan-lab-full",
-		Lab:    lab,
+		Lab:    lab, EnableOAST: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -48,8 +48,7 @@ func TestFullLabScanQuick(t *testing.T) {
 
 	result, err := testlab.RunScan(context.Background(), db, testlab.Options{
 		ScanID: "scan-lab-quick",
-		Lab:    lab,
-		Short:  true,
+		Lab:    lab, Short: true, EnableOAST: true,
 	})
 	if err != nil {
 		t.Fatal(err)

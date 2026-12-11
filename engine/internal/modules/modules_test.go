@@ -60,9 +60,11 @@ func TestAllCatalogModulesHaveProofPolicy(t *testing.T) {
 type mockClient struct {
 	responses map[string]string
 	delays    map[string]time.Duration
+	calls     int
 }
 
 func (m *mockClient) Do(_ context.Context, method, rawURL string, _ []byte, _ map[string]string) (httpclient.RequestResponse, error) {
+	m.calls++
 	u, _ := url.Parse(rawURL)
 	key := u.Query().Get("q")
 	if key == "" {
@@ -77,8 +79,9 @@ func (m *mockClient) Do(_ context.Context, method, rawURL string, _ []byte, _ ma
 		time.Sleep(delay)
 	}
 	return httpclient.RequestResponse{
-		Request:  httpclient.RequestRecord{Method: method, URL: rawURL},
-		Response: httpclient.ResponseRecord{StatusCode: 200, Body: body, Duration: delay, Headers: map[string]string{"Content-Type": "text/html"}},
+		ExchangeID: fmt.Sprintf("mock-exchange-%d", m.calls),
+		Request:    httpclient.RequestRecord{Method: method, URL: rawURL},
+		Response:   httpclient.ResponseRecord{StatusCode: 200, Body: body, Duration: delay, Headers: map[string]string{"Content-Type": "text/html"}},
 	}, nil
 }
 

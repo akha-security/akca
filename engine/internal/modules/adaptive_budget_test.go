@@ -50,7 +50,11 @@ func TestNormalSQLReachesLaterClassicPayloads(t *testing.T) {
 
 func TestRealHTTPAllocationIsChargedOnce(t *testing.T) {
 	var hits atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); w.Write([]byte("stable safe page")) }))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<html><body>stable safe page</body></html>"))
+	}))
 	defer srv.Close()
 	cfg := config.DefaultScanConfig()
 	cfg.RequestBudget = 12
