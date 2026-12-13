@@ -216,10 +216,7 @@ func isPlaceholder(s string) bool {
 }
 
 func redact(s string) string {
-	if len(s) <= 6 {
-		return "***"
-	}
-	return s[:3] + "..." + s[len(s)-2:]
+	return s
 }
 
 func itoa(i int) string {

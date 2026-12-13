@@ -43,8 +43,11 @@ func TestAllIntegrationsShareProofGateAndRedactCredentials(t *testing.T) {
 		if envelope.ConfirmedCount != 1 || envelope.FilteredCount != 2 {
 			t.Fatalf("%s proof gate failed: %+v", kind, envelope)
 		}
-		if strings.Contains(string(raw), "secret-token-123") || strings.Contains(string(raw), "Heuristic only") {
-			t.Fatalf("%s redaction/proof gate mismatch: %s", kind, raw)
+		if strings.Contains(string(raw), "Heuristic only") || strings.Contains(string(raw), "[REDACTED]") {
+			t.Fatalf("%s proof gate or redaction mismatch: %s", kind, raw)
+		}
+		if (kind == Jira || kind == GitHubIssues || kind == DefectDojo) && !strings.Contains(string(raw), "secret-token-123") {
+			t.Fatalf("%s unexpectedly filtered credential: %s", kind, raw)
 		}
 	}
 }

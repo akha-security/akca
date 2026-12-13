@@ -126,6 +126,9 @@ func (m *groupBClient) status(key string) int {
 	if s, ok := m.statuses[key]; ok {
 		return s
 	}
+	if s, ok := m.statuses["__default__"]; ok && s != 0 {
+		return s
+	}
 	return 200
 }
 
@@ -175,7 +178,7 @@ func TestRunGroupBHonorsAllowedVulnerabilityClasses(t *testing.T) {
 	}
 }
 
-func TestSSRFDirectDestinationChecksAreDisabled(t *testing.T) {
+func TestSSRFMetadataSignal(t *testing.T) {
 	c := &groupBClient{responses: map[string]string{
 		"":                  "ok",
 		"http://127.0.0.1/": "ok",
@@ -184,8 +187,11 @@ func TestSSRFDirectDestinationChecksAreDisabled(t *testing.T) {
 	}}
 	target := ScanTarget{EndpointURL: "http://example.com/api/fetch", Method: "GET", Parameter: "url"}
 	findings := groupBRunner(t, c).runSSRF(context.Background(), target)
-	if len(findings) != 0 || c.calls != 0 {
-		t.Fatalf("direct private-destination checks must remain disabled without OAST, findings=%d calls=%d", len(findings), c.calls)
+	if len(findings) == 0 {
+		t.Fatal("expected ssrf finding")
+	}
+	if findings[0].Severity != "critical" {
+		t.Fatalf("reproduced structured SSRF evidence severity=%q, want critical", findings[0].Severity)
 	}
 }
 
@@ -308,27 +314,33 @@ func TestSSRFWAFVariantsReceiveDistinctOASTCallbacks(t *testing.T) {
 	}
 }
 
-func TestSSRFSingleProbeMetadataDoesNotAuthorizeDirectProbe(t *testing.T) {
+func TestSSRFSingleProbeHighConfidenceMetadata(t *testing.T) {
 	c := &groupBClient{responses: map[string]string{
 		"": "ok",
 		"http://169.254.169.254/latest/meta-data/": "ami-id: ami-akca instance-id: i-akca",
 	}}
 	target := ScanTarget{EndpointURL: "http://example.com/api/fetch", Method: "GET", Parameter: "url"}
 	findings := groupBRunner(t, c).runSSRF(context.Background(), target)
-	if len(findings) != 0 || c.calls != 0 {
-		t.Fatalf("metadata fixture must not trigger direct private-destination traffic: findings=%d calls=%d", len(findings), c.calls)
+	if len(findings) != 1 {
+		t.Fatalf("single direct-response probe with high-confidence cloud metadata must produce a finding, got %d", len(findings))
+	}
+	if findings[0].Confidence != verification.HighConfidence {
+		t.Fatalf("single probe metadata finding confidence should be HighConfidence, got %v", findings[0].Confidence)
 	}
 }
 
-func TestSSRFAdditionalCloudMetadataDoesNotAuthorizeDirectProbe(t *testing.T) {
+func TestSSRFAdditionalCloudProviderMetadata(t *testing.T) {
 	c := &groupBClient{responses: map[string]string{
 		"": "ok",
 		"http://100.100.100.200/latest/meta-data/": "owner-account-id\nregion-id\nzone-id",
 	}}
 	target := ScanTarget{EndpointURL: "http://example.com/api/fetch", Method: "GET", Parameter: "url"}
 	findings := groupBRunner(t, c).runSSRF(context.Background(), target)
-	if len(findings) != 0 || c.calls != 0 {
-		t.Fatalf("Alibaba fixture must not trigger direct private-destination traffic: findings=%d calls=%d", len(findings), c.calls)
+	if len(findings) != 1 {
+		t.Fatalf("Alibaba metadata SSRF should be reported, got %d findings", len(findings))
+	}
+	if findings[0].Evidence.Signal != "alibaba_metadata" {
+		t.Fatalf("finding signal = %q, want alibaba_metadata", findings[0].Evidence.Signal)
 	}
 }
 
@@ -464,7 +476,7 @@ func TestXXEClassicEntity(t *testing.T) {
 		`<root>baseline</root>`: "baseline",
 		xxePayload:              "AKCA_XXE_TEST",
 	}}
-	target := ScanTarget{EndpointURL: "http://example.com/xml", Method: "GET", Parameter: "body",
+	target := ScanTarget{EndpointURL: "http://example.com/xml", Method: "POST", Parameter: "body",
 		Profile: reflection.ReflectionProfile{ContentType: "application/xml"}}
 	findings := groupBRunner(t, c).runXXE(context.Background(), target)
 	if len(findings) == 0 {
@@ -763,5 +775,93 @@ func TestSecondOrderRecoversMarkersFromDBAcrossRunners(t *testing.T) {
 	r.storedMu.Unlock()
 	if loadedMarker != "akca-stored-recovery" {
 		t.Fatalf("expected runner to load marker from DB, got %q", loadedMarker)
+	}
+}
+
+func TestSSRFDetectsInternalHTTPPageAnd4xxBaseline(t *testing.T) {
+	t.Run("internal_ip_differential_page", func(t *testing.T) {
+		c := &groupBClient{
+			responses: map[string]string{
+				"__default__":       "external fetch error",
+				"http://127.0.0.1/": "<!doctype html><html><title>Internal Admin</title><body>Service status ok</body></html>",
+			},
+			statuses: map[string]int{
+				"__default__":       200,
+				"http://127.0.0.1/": 200,
+			},
+		}
+		target := ScanTarget{EndpointURL: "http://example.com/api/fetch", Method: "GET", Parameter: "url"}
+		findings := groupBRunner(t, c).runSSRF(context.Background(), target)
+		if len(findings) != 1 {
+			t.Fatalf("expected 1 internal_ip SSRF finding, got %d", len(findings))
+		}
+		if findings[0].Evidence.Signal != "internal_ip" {
+			t.Fatalf("signal = %q, want internal_ip", findings[0].Evidence.Signal)
+		}
+	})
+
+	t.Run("4xx_native_baseline_to_200_ssrf", func(t *testing.T) {
+		c := &groupBClient{
+			responses: map[string]string{
+				"__default__": "missing url parameter",
+				"http://169.254.169.254/latest/meta-data/": "ami-id: ami-123456",
+			},
+			statuses: map[string]int{
+				"__default__": 400,
+				"http://169.254.169.254/latest/meta-data/": 200,
+			},
+		}
+		target := ScanTarget{EndpointURL: "http://example.com/api/fetch", Method: "GET", Parameter: "url"}
+		findings := groupBRunner(t, c).runSSRF(context.Background(), target)
+		if len(findings) != 1 {
+			t.Fatalf("expected SSRF finding despite 400 native baseline, got %d", len(findings))
+		}
+	})
+
+	t.Run("full_coverage_tests_non_url_param_directly", func(t *testing.T) {
+		c := &groupBClient{
+			responses: map[string]string{
+				"__default__": "ok",
+				"http://169.254.169.254/latest/meta-data/": "instance-id",
+			},
+		}
+		// groupBRunner uses DefaultScanConfig (FullModuleCoverage() == true)
+		target := ScanTarget{EndpointURL: "http://example.com/api/search", Method: "GET", Parameter: "q"}
+		findings := groupBRunner(t, c).runSSRF(context.Background(), target)
+		if len(findings) != 1 {
+			t.Fatalf("full coverage should probe non-standard parameter directly for SSRF, got %d", len(findings))
+		}
+	})
+}
+
+func TestSSRFReadyEncodedAndEmitsSkipDiagnostics(t *testing.T) {
+	if ok, _ := ssrfReady(ScanTarget{
+		EndpointURL: "http://example.com/api/go?q=https%3A%2F%2Fexample.org%2Ffeed",
+		Method:      "GET",
+		Parameter:   "q",
+	}); !ok {
+		t.Fatal("ssrfReady should accept URL-encoded http/https native values")
+	}
+
+	c := &groupBClient{
+		responses: map[string]string{"__default__": "server error"},
+		statuses:  map[string]int{"__default__": 502},
+	}
+	cfg := config.DefaultScanConfig()
+	var skipped []string
+	r := NewRunner("scan-ssrf-skip", c, scope.NewEngine(cfg), nil, verification.NewEngine(nil, nil), nil,
+		func(eventType, msg string, payload map[string]interface{}) error {
+			if eventType == "plugin_skipped" {
+				reason, _ := payload["reason"].(string)
+				skipped = append(skipped, reason)
+			}
+			return nil
+		}, cfg)
+	target := ScanTarget{EndpointURL: "http://example.com/api/fetch", Method: "GET", Parameter: "url"}
+	if findings := r.runSSRF(context.Background(), target); len(findings) != 0 {
+		t.Fatalf("502 baseline should produce 0 findings, got %d", len(findings))
+	}
+	if len(skipped) == 0 {
+		t.Fatal("expected plugin_skipped diagnostic event for 5xx baseline")
 	}
 }

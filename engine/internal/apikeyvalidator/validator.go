@@ -3,6 +3,7 @@ package apikeyvalidator
 import (
 	"context"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ type Result struct {
 	Scopes    []string `json:"scopes,omitempty"`
 	Risk      string   `json:"risk"`
 	TokenHint string   `json:"token_hint"`
+	Token     string   `json:"token,omitempty"`
 	Validated bool     `json:"validated"`
 }
 
@@ -55,6 +57,14 @@ var services = []struct {
 	{Name: "mailgun", Prefix: "key-", URL: "https://api.mailgun.net/v4/domains"},
 }
 
+func init() {
+	// Longer prefixes must win: "sk-ant-" is an Anthropic key even though the
+	// shorter OpenAI prefix "sk-" also matches it.
+	sort.SliceStable(services, func(i, j int) bool {
+		return len(services[i].Prefix) > len(services[j].Prefix)
+	})
+}
+
 func (v *Validator) DetectService(token string) string {
 	for _, s := range services {
 		if strings.HasPrefix(token, s.Prefix) {
@@ -67,7 +77,7 @@ func (v *Validator) DetectService(token string) string {
 func (v *Validator) Validate(ctx context.Context, scanID, token string) (Result, error) {
 	v.rateLimit()
 	svc := v.DetectService(token)
-	res := Result{Service: svc, TokenHint: hint(token), Risk: "medium"}
+	res := Result{Service: svc, TokenHint: hint(token), Token: token, Risk: "medium"}
 	if svc == "unknown" {
 		res.Status = "unknown"
 		_ = v.db.SaveAPIKeyValidation(scanID, svc, res.Status, res)
@@ -140,5 +150,5 @@ func authHeader(svc, token string) string {
 }
 
 func hint(token string) string {
-	return token
+	return strings.TrimSpace(token)
 }

@@ -49,7 +49,7 @@ func (r *Runner) runBrokenAuth(ctx context.Context, target ScanTarget) []ModuleF
 		r.emitSkip("broken_auth", target, "authenticated baseline request did not carry session credentials")
 		return nil
 	}
-	if !likelyProtectedResource(target.EndpointURL) || !privateAuthResourceEvidence(baseline.Response.Body) {
+	if isPublicAuthExclusionPath(target.EndpointURL) || !privateAuthResourceEvidence(baseline.Response.Body) {
 		r.emitSkip("broken_auth", target, "no strong protected-route and private-resource evidence")
 		return nil
 	}
@@ -143,10 +143,10 @@ func withoutAuthenticationHeaders(headers map[string]string) map[string]string {
 	return out
 }
 
-func likelyProtectedResource(rawURL string) bool {
+func isPublicAuthExclusionPath(rawURL string) bool {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return false
+		return true
 	}
 	path := "/" + strings.Trim(strings.ToLower(parsed.Path), "/") + "/"
 	for _, public := range []string{
@@ -154,12 +154,29 @@ func likelyProtectedResource(rawURL string) bool {
 		"/health/", "/status/", "/assets/", "/static/",
 	} {
 		if strings.Contains(path, public) {
-			return false
+			return true
 		}
 	}
+	return false
+}
+
+func likelyProtectedResource(rawURL string) bool {
+	if isPublicAuthExclusionPath(rawURL) {
+		return false
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	path := "/" + strings.Trim(strings.ToLower(parsed.Path), "/") + "/"
 	for _, protected := range []string{
 		"/admin/", "/auth/profile/", "/account/", "/accounts/", "/dashboard/", "/billing/",
 		"/invoice/", "/invoices/", "/order/", "/orders/", "/settings/", "/me/",
+		"/user/", "/users/", "/profile/", "/profiles/", "/private/", "/internal/",
+		"/member/", "/members/", "/customer/", "/customers/", "/tenant/", "/tenants/",
+		"/org/", "/orgs/", "/organization/", "/wallet/", "/payment/", "/payments/",
+		"/subscription/", "/subscriptions/", "/messages/", "/notifications/", "/tickets/",
+		"/audit/", "/reports/", "/exports/", "/keys/", "/tokens/", "/secrets/",
 	} {
 		if strings.Contains(path, protected) {
 			return true

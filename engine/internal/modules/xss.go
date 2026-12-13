@@ -32,10 +32,8 @@ func (r *Runner) runXSS(ctx context.Context, target ScanTarget) []ModuleFinding 
 			return nil
 		}
 	}
-	if !xssRenderableResponse(baseline.Response) {
-		r.emitSkip("xss", target, "baseline does not establish renderable HTML")
-		return nil
-	}
+	// A plain baseline can negotiate a different content type after mutation.
+	// Require renderability on the positive response, not before probing inputs.
 	probes := payloadsForClass(target.Payloads.Payloads, "xss")
 	if len(probes) == 0 {
 		probes = defaultXSSProbes()
@@ -147,7 +145,7 @@ func domBrowserAddressable(target ScanTarget) bool {
 }
 
 func xssRenderableResponse(rr httpclient.ResponseRecord) bool {
-	if rr.StatusCode < 200 || rr.StatusCode >= 300 || rr.WAFBlocked || rr.BodyTruncated || rr.Redirected {
+	if !((rr.StatusCode >= 200 && rr.StatusCode < 300) || rr.StatusCode == 400 || rr.StatusCode == 404) || rr.WAFBlocked || rr.BodyTruncated || rr.Redirected {
 		return false
 	}
 	if raw := headerValue(rr.Headers, "Content-Disposition"); raw != "" {
@@ -213,6 +211,23 @@ func xssExecutableReflection(body, payload string) bool {
 						return false
 					}
 				}
+				scriptText := strings.ToLower(nodeText(n))
+				if strings.Contains(lowerPayload, "<script") {
+					trimmedScript := strings.TrimSpace(scriptText)
+					if trimmedScript != "" && strings.Contains(lowerPayload, trimmedScript) {
+						return true
+					}
+					for _, attr := range n.Attr {
+						if strings.EqualFold(attr.Key, "src") {
+							if srcVal := strings.TrimSpace(strings.ToLower(attr.Val)); srcVal != "" && strings.Contains(lowerPayload, srcVal) {
+								return true
+							}
+						}
+					}
+				}
+				if strings.Contains(scriptText, lowerPayload) && xssExecutableJSSyntax(lowerPayload) {
+					return true
+				}
 			}
 			if tag == "textarea" || tag == "style" || tag == "title" || tag == "plaintext" || tag == "xmp" || tag == "noembed" || tag == "noframes" {
 				if strings.Contains(strings.ToLower(nodeText(n)), lowerPayload) && !strings.Contains(lowerPayload, "</"+tag) {
@@ -243,6 +258,18 @@ func xssExecutableReflection(body, payload string) bool {
 		return false
 	}
 	return walk(doc)
+}
+
+func xssExecutableJSSyntax(lowerPayload string) bool {
+	for _, token := range []string{
+		"alert(", "confirm(", "prompt(", "eval(", "function(", "constructor(",
+		"constructor'", `constructor"`, "${",
+	} {
+		if strings.Contains(lowerPayload, token) {
+			return true
+		}
+	}
+	return strings.Contains(lowerPayload, "(") && strings.ContainsAny(lowerPayload, "'\"`;)")
 }
 
 func nodeText(n *html.Node) string {

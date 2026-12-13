@@ -34,9 +34,11 @@ func (r *Runner) runLFI(ctx context.Context, target ScanTarget) []ModuleFinding 
 		r.emitSkip("lfi", target, "static asset routes are not file retrieval inputs")
 		return nil
 	}
-	if !r.cfg.FullModuleCoverage() && !isLikelyLFIParam(target.Parameter) {
-		r.emitSkip("lfi", target, "parameter is not a file/path candidate")
-		return nil
+	if !r.cfg.FullModuleCoverage() {
+		if ok, reason := lfiReady(target); !ok {
+			r.emitSkip("lfi", target, reason)
+			return nil
+		}
 	}
 	if ok, reason := r.shouldRunModule("lfi", target); !ok {
 		r.emitSkip("lfi", target, reason)

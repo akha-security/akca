@@ -106,7 +106,7 @@ func (r *Runner) flushDelayedTimingVerifications(ctx context.Context) []ModuleFi
 			item.Target.coverage.pendingTiming.Add(-1)
 		}
 		start := time.Now()
-		rr, err := r.probeForModule(ctx, item.Module, item.Target, item.Payload.Value)
+		rr, err := r.probeDelayedTiming(ctx, item, item.Payload.Value)
 		if err != nil {
 			continue
 		}
@@ -125,13 +125,18 @@ func (r *Runner) flushDelayedTimingVerifications(ctx context.Context) []ModuleFi
 			}
 		} else if item.Module == "nosql" {
 			if strings.Contains(item.Payload.Value, "sleep(") {
-				zeroValue = strings.ReplaceAll(item.Payload.Value, "sleep(5000)", "sleep(0)")
+				zeroValue = item.Payload.Value
+				if item.SleepSec > 0 {
+					zeroValue = strings.ReplaceAll(zeroValue, fmt.Sprintf("sleep(%d)", item.SleepSec*1000), "sleep(0)")
+					zeroValue = strings.ReplaceAll(zeroValue, fmt.Sprintf("sleep(%d)", item.SleepSec), "sleep(0)")
+				}
+				zeroValue = strings.ReplaceAll(zeroValue, "sleep(5000)", "sleep(0)")
 				zeroValue = strings.ReplaceAll(zeroValue, "sleep(5)", "sleep(0)")
 			} else {
 				zeroValue = "akca-nosql-control"
 			}
 		}
-		zeroRR, err := r.probeForModule(ctx, item.Module, item.Target, zeroValue)
+		zeroRR, err := r.probeDelayedTiming(ctx, item, zeroValue)
 		if err != nil {
 			continue
 		}
@@ -141,7 +146,7 @@ func (r *Runner) flushDelayedTimingVerifications(ctx context.Context) []ModuleFi
 		zeroMs := responseDurationMs(zeroRR)
 		zeroSamples := []int64{zeroMs}
 		for len(zeroSamples) < 3 {
-			repeatZero, repeatErr := r.probeForModule(ctx, item.Module, item.Target, zeroValue)
+			repeatZero, repeatErr := r.probeDelayedTiming(ctx, item, zeroValue)
 			if repeatErr != nil || item.Module == "sqli" &&
 				(!usableTimingSQLiResponse(repeatZero.Response) || !acceptableTimingStatusPair(repeatZero.Response.StatusCode, rr.Response.StatusCode)) {
 				zeroSamples = nil
@@ -164,7 +169,7 @@ func (r *Runner) flushDelayedTimingVerifications(ctx context.Context) []ModuleFi
 				}
 			}
 			if falseValue != "" {
-				falseRR, falseErr := r.probeForModule(ctx, item.Module, item.Target, falseValue)
+				falseRR, falseErr := r.probeDelayedTiming(ctx, item, falseValue)
 				if falseErr != nil || !usableTimingSQLiResponse(falseRR.Response) || !acceptableTimingStatusPair(falseRR.Response.StatusCode, rr.Response.StatusCode) {
 					continue
 				}
@@ -173,7 +178,7 @@ func (r *Runner) flushDelayedTimingVerifications(ctx context.Context) []ModuleFi
 				}
 			}
 		}
-		thirdRR, err := r.probeForModule(ctx, item.Module, item.Target, item.Payload.Value)
+		thirdRR, err := r.probeDelayedTiming(ctx, item, item.Payload.Value)
 		if err != nil {
 			continue
 		}
@@ -191,6 +196,13 @@ func (r *Runner) flushDelayedTimingVerifications(ctx context.Context) []ModuleFi
 		}
 	}
 	return out
+}
+
+func (r *Runner) probeDelayedTiming(ctx context.Context, item delayedTimingProbe, value string) (httpclient.RequestResponse, error) {
+	if item.Module == "nosql" && strings.HasPrefix(strings.TrimSpace(value), "{") {
+		return r.probeWithBodyForModule(ctx, "nosql", item.Target, value, "application/json", nil)
+	}
+	return r.probeForModule(ctx, item.Module, item.Target, value)
 }
 
 func responseDurationMs(rr httpclient.RequestResponse) int64 {

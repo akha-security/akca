@@ -41,14 +41,22 @@ func (r *Runner) RunGroupC(ctx context.Context, targets []ScanTarget) ([]ModuleF
 				if ctx.Err() != nil {
 					return
 				}
-				if !r.canModuleProbe("cors") {
-					skippedBudgetCount.Add(1)
-					continue
-				}
 				if !r.scope.IsInScope(target.EndpointURL) {
 					continue
 				}
-				testedCount.Add(1)
+				ranAny := false
+				budgetBlocked := false
+				canRun := func(mod string) bool {
+					if !r.cfg.AllowsModule(mod) {
+						return false
+					}
+					if !r.canModuleProbe(mod) {
+						budgetBlocked = true
+						return false
+					}
+					ranAny = true
+					return true
+				}
 				func() {
 					defer func() {
 						if rec := recover(); rec != nil {
@@ -56,61 +64,61 @@ func (r *Runner) RunGroupC(ctx context.Context, targets []ScanTarget) ([]ModuleF
 						}
 					}()
 					var localFindings []ModuleFinding
-					if r.cfg.AllowsModule("cors") && r.endpointModuleOnce("cors", target) {
+					if canRun("cors") && r.endpointModuleOnce("cors", target) {
 						localFindings = append(localFindings, r.runCORS(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("jwt") {
+					if canRun("jwt") {
 						localFindings = append(localFindings, r.runJWT(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("oauth") {
+					if canRun("oauth") {
 						localFindings = append(localFindings, r.runOAuth(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("cache_poisoning") {
+					if canRun("cache_poisoning") {
 						localFindings = append(localFindings, r.runCachePoisoning(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("cache_deception") && r.endpointModuleOnce("cache_deception", target) {
+					if canRun("cache_deception") && r.endpointModuleOnce("cache_deception", target) {
 						localFindings = append(localFindings, r.runCacheDeception(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("mass_assignment") && r.endpointModuleOnce("mass_assignment", target) {
+					if canRun("mass_assignment") && r.endpointModuleOnce("mass_assignment", target) {
 						localFindings = append(localFindings, r.runMassAssignment(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("api_exposure") {
+					if canRun("api_exposure") {
 						localFindings = append(localFindings, r.runAPIExposure(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("rate_limit") {
+					if canRun("rate_limit") {
 						localFindings = append(localFindings, r.runRateLimit(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("account_enum") {
+					if canRun("account_enum") {
 						localFindings = append(localFindings, r.runAccountEnum(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("hpp") {
+					if canRun("hpp") {
 						localFindings = append(localFindings, r.runHPP(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("broken_auth") && r.endpointModuleOnce("broken_auth", target) {
+					if canRun("broken_auth") && r.endpointModuleOnce("broken_auth", target) {
 						localFindings = append(localFindings, r.runBrokenAuth(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("crlf") {
+					if canRun("crlf") {
 						localFindings = append(localFindings, r.runCRLF(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("xpath") {
+					if canRun("xpath") {
 						localFindings = append(localFindings, r.runXPathInjection(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("ldap") {
+					if canRun("ldap") {
 						localFindings = append(localFindings, r.runLDAPInjection(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("graphql") {
+					if canRun("graphql") {
 						localFindings = append(localFindings, r.runGraphQL(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("websocket") {
+					if canRun("websocket") {
 						localFindings = append(localFindings, r.runWebSocket(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("business_logic") {
+					if canRun("business_logic") {
 						localFindings = append(localFindings, r.runBusinessLogic(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("race_condition") {
+					if canRun("race_condition") {
 						localFindings = append(localFindings, r.runRaceCondition(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("smuggling") {
+					if canRun("smuggling") {
 						localFindings = append(localFindings, r.runSmuggling(ctx, target)...)
 					}
 
@@ -120,6 +128,11 @@ func (r *Runner) RunGroupC(ctx context.Context, targets []ScanTarget) ([]ModuleF
 						mu.Unlock()
 					}
 				}()
+				if !ranAny && budgetBlocked {
+					skippedBudgetCount.Add(1)
+				} else {
+					testedCount.Add(1)
+				}
 			}
 		}()
 	}

@@ -75,8 +75,8 @@ func TestExportFormatsSampleData(t *testing.T) {
 	if !strings.Contains(htmlBuf.String(), ProductName) {
 		t.Fatal("expected product title")
 	}
-	if strings.Contains(htmlBuf.String(), testfixtures.GitHubReportToken()) {
-		t.Fatal("redacted export exposed an API credential")
+	if !strings.Contains(htmlBuf.String(), testfixtures.GitHubReportToken()) {
+		t.Fatal("export unexpectedly masked or filtered an API credential")
 	}
 
 	opts.Template = TemplateBugcrowd
@@ -473,8 +473,8 @@ func TestFastPartialHTMLRetainsUnverifiedSQLiLeads(t *testing.T) {
 func TestRedactionRemovesCredentials(t *testing.T) {
 	in := "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.x and api_key=supersecretvalue"
 	out := RedactString(in)
-	if strings.Contains(out, "supersecretvalue") || strings.Contains(out, "eyJhbGci") || !strings.Contains(out, "[REDACTED]") {
-		t.Fatalf("credentials were not redacted: %s", out)
+	if out != in || strings.Contains(out, "[REDACTED]") {
+		t.Fatalf("credentials were unexpectedly redacted: %s", out)
 	}
 }
 

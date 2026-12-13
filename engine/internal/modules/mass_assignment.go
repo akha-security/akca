@@ -18,11 +18,7 @@ func (r *Runner) runMassAssignment(ctx context.Context, target ScanTarget) []Mod
 	}
 	location := strings.ToLower(strings.TrimSpace(target.Location + " " + target.Profile.ParameterLocation))
 	method := strings.ToUpper(strings.TrimSpace(target.Method))
-	if !strings.Contains(location, "json") || (method != http.MethodPut && method != http.MethodPatch) {
-		if method == http.MethodPost {
-			r.emitStatefulProofGap("mass_assignment", target, "POST creation cannot be safely restored by replaying the original request; use a recorded cleanup policy")
-			r.emitSkip("mass_assignment", target, "POST creation cannot be safely restored by replaying the original request; use a recorded cleanup policy")
-		}
+	if !strings.Contains(location, "json") || (method != http.MethodPut && method != http.MethodPatch && method != http.MethodPost) {
 		return nil
 	}
 	var original map[string]interface{}
@@ -31,14 +27,27 @@ func (r *Runner) runMassAssignment(ctx context.Context, target ScanTarget) []Mod
 		r.emitSkip("mass_assignment", target, "active mutation disabled: a restorable JSON body template is required")
 		return nil
 	}
-	// PATCH requires an original value for exact cleanup. PUT is a full-resource
-	// replacement, so an omitted privileged field can be added and then removed
-	// safely by replaying the original representation.
-	privilegeValues := map[string]interface{}{
-		"is_admin": true, "role": "admin", "roles": []string{"admin"}, "admin": true,
-		"verified": true, "is_verified": true, "discount_percent": 100,
-		"role_id": 1, "user_role": "superuser", "superadmin": true, "account_type": "admin",
-		"email_verified": true, "active": true, "status": "active",
+	// PATCH requires an original value for exact cleanup. PUT and POST with a
+	// restorable BodyTemplate allow replaying the original representation and
+	// verifying exact restoration via the independent GET state snapshot.
+	privilegeValues := []struct {
+		key   string
+		value interface{}
+	}{
+		{"is_admin", true},
+		{"role", "admin"},
+		{"roles", []string{"admin"}},
+		{"admin", true},
+		{"verified", true},
+		{"is_verified", true},
+		{"discount_percent", 100},
+		{"role_id", 1},
+		{"user_role", "superuser"},
+		{"superadmin", true},
+		{"account_type", "admin"},
+		{"email_verified", true},
+		{"active", true},
+		{"status", "active"},
 	}
 	stateTarget := target
 	stateTarget.Method = http.MethodGet
@@ -52,9 +61,10 @@ func (r *Runner) runMassAssignment(ctx context.Context, target ScanTarget) []Mod
 	}
 	var out []ModuleFinding
 
-	for key, privilegedValue := range privilegeValues {
+	for _, kv := range privilegeValues {
+		key, privilegedValue := kv.key, kv.value
 		_, restorable := original[key]
-		if (!restorable && method != http.MethodPut) || ctx.Err() != nil {
+		if (!restorable && method != http.MethodPut && method != http.MethodPost) || ctx.Err() != nil {
 			continue
 		}
 		injected := make(map[string]interface{}, len(original))
@@ -65,7 +75,7 @@ func (r *Runner) runMassAssignment(ctx context.Context, target ScanTarget) []Mod
 		injectedBytes, _ := json.Marshal(injected)
 		tx, beginErr := r.safeMutationGuard().Begin(safemutation.Operation{
 			ID: "mass-assignment-" + key, Risk: safemutation.ReversibleWrite,
-			ResourceID: target.EndpointURL, CleanupDefined: true,
+			ResourceID: target.EndpointURL + "::" + key, CleanupDefined: true,
 		}, resourceFingerprint(before.Response.Body))
 		if beginErr != nil {
 			continue
@@ -77,6 +87,9 @@ func (r *Runner) runMassAssignment(ctx context.Context, target ScanTarget) []Mod
 		cleanupComplete := cleanupErr == nil && cleanupStateErr == nil &&
 			resourceFingerprint(afterCleanup.Response.Body) == resourceFingerprint(before.Response.Body)
 		_, finishErr := r.safeMutationGuard().Finish(tx.ID, resourceFingerprint(after.Response.Body), cleanupComplete)
+		if !cleanupComplete {
+			break
+		}
 		if mutationErr != nil || afterErr != nil || finishErr != nil || mutationRR.Response.StatusCode >= 400 ||
 			resourceFingerprint(after.Response.Body) == resourceFingerprint(before.Response.Body) {
 			continue

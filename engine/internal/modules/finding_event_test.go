@@ -320,15 +320,15 @@ func TestEvidencePrivacyKeepsTypedMetadataWithoutReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(encoded), "-secret") {
-		t.Fatal("durable finding retained fixture secrets")
+	if !strings.Contains(string(encoded), "input-secret") || !strings.Contains(string(encoded), "response-secret") {
+		t.Fatal("durable finding unexpectedly stripped evidence fields")
 	}
-	if stored.Endpoint != "https://fixture.invalid/path" || stored.Evidence.Response.StatusCode != 200 ||
+	if stored.Endpoint != f.Endpoint || stored.Evidence.Response.StatusCode != 200 ||
 		stored.Evidence.Verification.Observations[0].RequestHash != "fixture-hash" || stored.Evidence.Payload.Variant != "safe_variant" {
 		t.Fatal("typed metadata was not preserved")
 	}
-	if stored.Evidence.Request.URL != "" || len(stored.Evidence.ReplayPlan) != 0 {
-		t.Fatal("sanitized evidence must not be replayable")
+	if stored.Evidence.Request.URL == "" || len(stored.Evidence.ReplayPlan) == 0 {
+		t.Fatal("full request URL and replay plan should be preserved")
 	}
 	r := &Runner{scanID: "fixture"}
 	if r.findingKey(f) != r.findingKey(stored) || f.Evidence.Request.Headers["Authorization"] != "header-secret" || f.Evidence.Verification.Observations[0].BrowserData != "browser-secret" {

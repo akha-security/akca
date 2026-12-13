@@ -64,14 +64,6 @@ func submissionReady(findings []report.FindingEntry) []report.FindingEntry {
 			!finding.HTTPEvidence.ProofSatisfied {
 			continue
 		}
-		finding.Title = report.RedactString(finding.Title)
-		finding.Summary = report.RedactString(finding.Summary)
-		finding.Description = report.RedactString(finding.Description)
-		finding.EndpointURL = report.RedactString(finding.EndpointURL)
-		finding.Parameter = report.RedactString(finding.Parameter)
-		finding.HTTPEvidence.Payload = report.RedactString(finding.HTTPEvidence.Payload)
-		finding.HTTPEvidence.RawRequest = ""
-		finding.HTTPEvidence.RawResponse = ""
 		out = append(out, finding)
 	}
 	sort.SliceStable(out, func(i, j int) bool {

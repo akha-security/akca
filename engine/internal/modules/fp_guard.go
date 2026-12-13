@@ -75,7 +75,7 @@ func moduleSignalConfirmed(
 		}
 		return sqliSignalConfirmed(p, body, baseBody, signal)
 	case "xss":
-		if !xssRenderableResponse(baseline) || !xssRenderableResponse(probe) {
+		if !xssRenderableResponse(probe) {
 			return false
 		}
 		if domExecuted || signal == "dom_execution" || signal == "reflected_browser_execution" {
@@ -263,6 +263,12 @@ func moduleSignalConfirmed(
 			probeStatus >= 200 && probeStatus < 300 &&
 			resourceFingerprint(body) != resourceFingerprint(baseBody)
 	case "idor":
+		if signal == "unauthenticated_object_access" {
+			return probeStatus >= 200 && probeStatus < 300 &&
+				successfulResourceResponse(probe) &&
+				resourceFingerprint(body) != resourceFingerprint(baseBody) &&
+				privateObjectRecordSignal(strings.ToLower(body))
+		}
 		return signal == "foreign_object_access" &&
 			probeStatus >= 200 && probeStatus < 300 &&
 			(baseStatus == 401 || baseStatus == 403 || !successfulResourceResponse(baseline)) &&
@@ -411,8 +417,8 @@ func ssrfSignalConfirmed(p payloadgen.Payload, baseline, probe httpclient.Respon
 	case "aws_metadata":
 		return newMarkerCount(body, base, []string{
 			"ami-id", "instance-id", "instance-type", "local-hostname",
-			"iam/security-credentials", "security-credentials/",
-		}) >= 2
+			"iam/security-credentials", "security-credentials/", "accesskeyid", "secretaccesskey",
+		}) >= 1
 	case "gcp_metadata":
 		if strings.EqualFold(headerCI(probe.Headers, "Metadata-Flavor"), "Google") {
 			return newMarkerCount(body, base, []string{
@@ -474,7 +480,17 @@ func ssrfSignalConfirmed(p payloadgen.Payload, baseline, probe httpclient.Respon
 		if newMarkerCount(body, base, []string{"datacenter", "node_name", "node_id", "server_name"}) >= 2 {
 			return true
 		}
-		return newMarkerCount(body, base, []string{"apiversion", `"kind"`, `"items"`}) >= 2
+		if newMarkerCount(body, base, []string{"apiversion", `"kind"`, `"items"`}) >= 2 {
+			return true
+		}
+		if probe.StatusCode >= 200 && probe.StatusCode < 300 &&
+			len(strings.TrimSpace(probe.Body)) >= 24 &&
+			!isGenericSSRFErrorBody(body) &&
+			hasStructuredInternalResponseContent(body) &&
+			bodyDiffRatio(normalizeVolatileFields(baseline.Body), normalizeVolatileFields(probe.Body)) >= 0.35 {
+			return true
+		}
+		return false
 	case "protocol_smuggling":
 		if probe.StatusCode != 0 && (probe.StatusCode < 200 || probe.StatusCode >= 300) {
 			return false
@@ -554,6 +570,31 @@ func newMarkerCount(body, baseline string, markers []string) int {
 		}
 	}
 	return count
+}
+
+func isGenericSSRFErrorBody(lowerBody string) bool {
+	for _, marker := range []string{
+		"404 not found", "page not found", "internal server error", "bad gateway",
+		"gateway timeout", "service unavailable", "invalid url", "invalid target",
+		"connection refused", "could not resolve", "name or service not known",
+		"failed to fetch", "unable to connect", "forbidden", "unauthorized",
+	} {
+		if strings.Contains(lowerBody, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasStructuredInternalResponseContent(lowerBody string) bool {
+	for _, marker := range []string{
+		"<html", "<!doctype", "<title", "<body", "{", "server:", "x-powered-by", "index of /",
+	} {
+		if strings.Contains(lowerBody, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func xxeSignalConfirmed(body, baseline, signal string) bool {

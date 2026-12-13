@@ -1,6 +1,7 @@
 package modules
 
 import (
+	"net/url"
 	"strings"
 
 	"github.com/akha-security/akca/engine/internal/models"
@@ -192,6 +193,18 @@ func openRedirectReady(t ScanTarget) (bool, string) {
 	if isLikelyOpenRedirectParam(t.Parameter) {
 		return true, ""
 	}
+	raw := strings.TrimSpace(nativeTargetValue(t))
+	if unescaped, err := url.QueryUnescape(raw); err == nil && unescaped != "" {
+		raw = unescaped
+	}
+	value := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(value, "http://") || strings.HasPrefix(value, "https://") ||
+		strings.HasPrefix(value, "//") || strings.HasPrefix(value, "/") {
+		return true, ""
+	}
+	if ok, _ := pathContains("redirect", "login", "logout", "signin", "signout", "sso", "oauth", "callback", "goto", "return", "next", "continue", "out")(t); ok {
+		return true, ""
+	}
 	return false, "non-redirect parameter skipped"
 }
 
@@ -200,6 +213,25 @@ func lfiReady(t ScanTarget) (bool, string) {
 		return false, reason
 	}
 	if isLikelyLFIParam(t.Parameter) {
+		return true, ""
+	}
+	raw := strings.TrimSpace(nativeTargetValue(t))
+	if unescaped, err := url.QueryUnescape(raw); err == nil && unescaped != "" {
+		raw = unescaped
+	}
+	value := strings.ToLower(strings.TrimSpace(raw))
+	if strings.Contains(value, "/") || strings.Contains(value, `\`) {
+		return true, ""
+	}
+	for _, ext := range []string{
+		".php", ".html", ".htm", ".txt", ".pdf", ".xml", ".json",
+		".log", ".tpl", ".conf", ".ini", ".csv", ".png", ".jpg", ".jpeg", ".svg", ".md",
+	} {
+		if strings.HasSuffix(value, ext) || strings.Contains(value, ext+"?") {
+			return true, ""
+		}
+	}
+	if ok, _ := pathContains("file", "download", "export", "render", "view", "include", "template", "read", "doc", "report", "preview", "attachment", "load", "media")(t); ok {
 		return true, ""
 	}
 	return false, "non-file/path parameter skipped"
@@ -223,8 +255,18 @@ func ssrfReady(t ScanTarget) (bool, string) {
 	)(t); ok {
 		return true, ""
 	}
-	if value := strings.ToLower(strings.TrimSpace(nativeTargetValue(t))); strings.HasPrefix(value, "http://") ||
-		strings.HasPrefix(value, "https://") || strings.HasPrefix(value, "//") {
+	raw := strings.TrimSpace(nativeTargetValue(t))
+	if unescaped, err := url.QueryUnescape(raw); err == nil && unescaped != "" {
+		raw = unescaped
+	}
+	value := strings.ToLower(strings.TrimSpace(raw))
+	if strings.HasPrefix(value, "http://") ||
+		strings.HasPrefix(value, "https://") ||
+		strings.HasPrefix(value, "//") ||
+		strings.Contains(value, "localhost") ||
+		strings.Contains(value, "127.0.0.1") ||
+		strings.Contains(value, ".internal") ||
+		strings.Contains(value, ".local") {
 		return true, ""
 	}
 	return false, "no server-side fetch semantics detected"

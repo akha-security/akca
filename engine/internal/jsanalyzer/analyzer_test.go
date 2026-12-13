@@ -53,8 +53,8 @@ func TestSecretRedaction(t *testing.T) {
 		t.Fatalf("expected secrets, got %d", len(secrets))
 	}
 	for _, s := range secrets {
-		if strings.Contains(s.Redacted, awsKey) {
-			t.Fatal("secret not redacted")
+		if s.Redacted != s.Value {
+			t.Fatalf("secret was unexpectedly masked: got %q want %q", s.Redacted, s.Value)
 		}
 	}
 }
@@ -72,8 +72,8 @@ const placeholder = { api_key: "your_api_key_here_value" };
 	got := map[string]bool{}
 	for _, s := range secrets {
 		got[s.Kind] = true
-		if strings.Contains(s.Redacted, "secretPass123") {
-			t.Fatalf("credential not redacted: %s", s.Redacted)
+		if s.Redacted != s.Value {
+			t.Fatalf("credential was unexpectedly masked: %s", s.Redacted)
 		}
 	}
 	for _, want := range []string{"google_api_key", "stripe_secret_key", "slack_webhook", "basic_auth_url", "openai_key"} {

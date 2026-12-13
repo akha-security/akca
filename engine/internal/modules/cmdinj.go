@@ -19,7 +19,7 @@ func (r *Runner) runCommandInjection(ctx context.Context, target ScanTarget) []M
 	if strings.TrimSpace(target.Parameter) == "" {
 		return nil
 	}
-	if !r.cfg.FullModuleCoverage() && !isLikelyCommandInjectionParam(target.Parameter) {
+	if !r.cfg.FullModuleCoverage() && !isLikelyCommandInjectionTarget(target) {
 		r.emitSkip("command_injection", target, "parameter is not a command injection candidate")
 		return nil
 	}
@@ -339,6 +339,26 @@ func commandExpectedMarker(p payloadgen.Payload) string {
 		return ""
 	}
 	return fmt.Sprintf("AKCA_CMD_%d", seed+1)
+}
+
+func isLikelyCommandInjectionTarget(target ScanTarget) bool {
+	if isLikelyCommandInjectionParam(target.Parameter) {
+		return true
+	}
+	return strings.TrimSpace(target.Parameter) != "" && hasCommandPathHint(target.EndpointURL)
+}
+
+func hasCommandPathHint(rawURL string) bool {
+	lower := strings.ToLower(rawURL)
+	for _, hint := range []string{
+		"exec", "cmd", "command", "shell", "ping", "host", "lookup",
+		"dig", "nslookup", "system", "run", "tool", "diag", "network", "trace", "whois",
+	} {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
 }
 
 func isLikelyCommandInjectionParam(param string) bool {

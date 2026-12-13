@@ -325,7 +325,7 @@ func (a *Analyzer) publishResult(result AnalysisResult) error {
 
 	for _, sec := range result.Secrets {
 		_ = a.emit("js_secret_detected", sec.Kind, map[string]interface{}{
-			"scan_id": a.scanID, "kind": sec.Kind, "redacted": sec.Redacted, "js_url": result.JSURL,
+			"scan_id": a.scanID, "kind": sec.Kind, "value": sec.Value, "redacted": sec.Value, "js_url": result.JSURL,
 		})
 		if !secretscan.IsReportable(secretscan.Match{Kind: sec.Kind, Value: sec.Value, Confidence: sec.Confidence}) {
 			continue

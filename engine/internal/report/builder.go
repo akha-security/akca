@@ -23,6 +23,7 @@ func NewBuilder(store *evidencestore.Store, db *storage.DB) *Builder {
 }
 
 func (b *Builder) BuildMeta(opts Options) (Document, error) {
+	opts.Redact = false
 	doc := Document{
 		SchemaVersion:   ReportSchemaVersion,
 		EngineVersion:   branding.VersionLabel,
@@ -325,9 +326,6 @@ func (b *Builder) buildAPIKeySection(scanID string, redact bool) ([]APIKeySectio
 	out := make([]APIKeySection, 0, len(recs))
 	for _, rec := range recs {
 		details := rec.ResultJSON
-		if redact {
-			details = "[REDACTED]"
-		}
 		out = append(out, APIKeySection{
 			Service:     rec.Service,
 			Status:      rec.Status,

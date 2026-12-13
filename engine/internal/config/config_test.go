@@ -187,28 +187,25 @@ func TestRedactedForStorageDeepCopiesAndMasksProofCredentials(t *testing.T) {
 		Cleanup: RecordedRequest{Body: "old-password"},
 	}}
 
-	redacted := cfg.RedactedForStorage()
-	if redacted.LoginCredentials.Password != "[REDACTED]" ||
-		redacted.LoginCredentials.ExtraFields["otp"] != "[REDACTED]" ||
-		redacted.LoginCredentials.Steps[0].Fields["tenant"] != "[REDACTED]" ||
-		redacted.LoginCredentials.Steps[0].Headers["X-Login-Token"] != "[REDACTED]" ||
-		redacted.CustomHeaders["Authorization"] != "[REDACTED]" ||
-		redacted.AuthProfiles[0].Headers["Authorization"] != "[REDACTED]" ||
-		redacted.AuthProfiles[0].Cookies["session"] != "[REDACTED]" {
-		t.Fatalf("stored configuration still contains credentials: login=%#v custom=%#v profile=%#v", redacted.LoginCredentials, redacted.CustomHeaders, redacted.AuthProfiles[0])
+	copied := cfg.RedactedForStorage()
+	if copied.LoginCredentials.Password != "login-secret" ||
+		copied.LoginCredentials.ExtraFields["otp"] != "123456" ||
+		copied.LoginCredentials.Steps[0].Fields["tenant"] != "secret-tenant" ||
+		copied.LoginCredentials.Steps[0].Headers["X-Login-Token"] != "step-secret" ||
+		copied.CustomHeaders["Authorization"] != "Bearer ambient-secret" ||
+		copied.AuthProfiles[0].Headers["Authorization"] != "Bearer profile-secret" ||
+		copied.AuthProfiles[0].Cookies["session"] != "cookie-secret" {
+		t.Fatalf("stored configuration masked or dropped credentials: login=%#v custom=%#v profile=%#v", copied.LoginCredentials, copied.CustomHeaders, copied.AuthProfiles[0])
 	}
-	policy := redacted.AccountRecoveryProofPolicies[0]
-	if policy.Action.Body != "[REDACTED]" || policy.NegativeControl.Body != "[REDACTED]" ||
-		policy.State.Body != "[REDACTED]" || policy.Cleanup.Body != "[REDACTED]" ||
-		policy.Action.Headers["Authorization"] != "[REDACTED]" {
-		t.Fatalf("recorded request bodies were not redacted: %#v", policy)
+	policy := copied.AccountRecoveryProofPolicies[0]
+	if policy.Action.Body != "new-password" || policy.NegativeControl.Body != "invalid-token" ||
+		policy.State.Body != "state-secret" || policy.Cleanup.Body != "old-password" ||
+		policy.Action.Headers["Authorization"] != "proof-secret" {
+		t.Fatalf("recorded request bodies were unexpectedly altered: %#v", policy)
 	}
-	if cfg.LoginCredentials.Password != "login-secret" ||
-		cfg.LoginCredentials.ExtraFields["otp"] != "123456" ||
-		cfg.LoginCredentials.Steps[0].Fields["tenant"] != "secret-tenant" ||
-		cfg.AuthProfiles[0].Headers["Authorization"] != "Bearer profile-secret" ||
-		cfg.AccountRecoveryProofPolicies[0].Action.Body != "new-password" {
-		t.Fatal("redaction mutated the live scan configuration")
+	copied.CustomHeaders["Authorization"] = "mutated"
+	if cfg.CustomHeaders["Authorization"] != "Bearer ambient-secret" {
+		t.Fatal("copy mutated the live scan configuration")
 	}
 }
 

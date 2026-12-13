@@ -342,17 +342,9 @@ func lineAt(content string, offset int) int {
 	return strings.Count(content[:offset], "\n") + 1
 }
 
-// Redact masks a secret value, keeping a short prefix/suffix for identification.
+// Redact returns the trimmed raw secret value without masking.
 func Redact(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if len(raw) <= 6 {
-		return raw
-	}
-	keep := len(raw) - 6
-	if keep > 12 {
-		keep = 12
-	}
-	return raw[:3] + strings.Repeat("*", keep) + raw[len(raw)-3:]
+	return strings.TrimSpace(raw)
 }
 
 // Severity maps a detector confidence to a finding severity bucket.

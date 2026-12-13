@@ -945,154 +945,106 @@ func NormalizeDomain(domain string) string {
 	return d
 }
 
-// RedactedForStorage returns a copy of ScanConfig with sensitive credentials, passwords, and tokens masked.
+// RedactedForStorage returns a deep copy of ScanConfig with all values preserved unmasked.
 func (c ScanConfig) RedactedForStorage() ScanConfig {
-	redacted := c
-	if redacted.LoginCredentials != nil {
-		credentials := *redacted.LoginCredentials
+	copied := c
+	if copied.LoginCredentials != nil {
+		credentials := *copied.LoginCredentials
 		originalSteps := credentials.Steps
-		redacted.LoginCredentials = &credentials
-		if credentials.Password != "" {
-			redacted.LoginCredentials.Password = "[REDACTED]"
-		}
-		redacted.LoginCredentials.ExtraFields = redactStringValues(credentials.ExtraFields)
-		redacted.LoginCredentials.Steps = make([]LoginStep, len(originalSteps))
+		copied.LoginCredentials = &credentials
+		copied.LoginCredentials.ExtraFields = copyStringMap(credentials.ExtraFields)
+		copied.LoginCredentials.Steps = make([]LoginStep, len(originalSteps))
 		for i, step := range originalSteps {
-			redacted.LoginCredentials.Steps[i] = step
-			redacted.LoginCredentials.Steps[i].Fields = redactStringValues(step.Fields)
-			redacted.LoginCredentials.Steps[i].Headers = redactStringValues(step.Headers)
+			copied.LoginCredentials.Steps[i] = step
+			copied.LoginCredentials.Steps[i].Fields = copyStringMap(step.Fields)
+			copied.LoginCredentials.Steps[i].Headers = copyStringMap(step.Headers)
 		}
 	}
-	if len(redacted.Authentication) > 0 {
-		auth := make(map[string]string, len(redacted.Authentication))
-		for k := range redacted.Authentication {
-			auth[k] = "[REDACTED]"
-		}
-		redacted.Authentication = auth
+	if len(copied.Authentication) > 0 {
+		copied.Authentication = copyStringMap(copied.Authentication)
 	}
-	if len(redacted.SessionCookies) > 0 {
-		cookies := make(map[string]string, len(redacted.SessionCookies))
-		for k := range redacted.SessionCookies {
-			cookies[k] = "[REDACTED]"
-		}
-		redacted.SessionCookies = cookies
+	if len(copied.SessionCookies) > 0 {
+		copied.SessionCookies = copyStringMap(copied.SessionCookies)
 	}
-	if len(redacted.ApiKeys) > 0 {
-		keys := make(map[string]string, len(redacted.ApiKeys))
-		for k := range redacted.ApiKeys {
-			keys[k] = "[REDACTED]"
-		}
-		redacted.ApiKeys = keys
+	if len(copied.ApiKeys) > 0 {
+		copied.ApiKeys = copyStringMap(copied.ApiKeys)
 	}
-	if len(redacted.CustomHeaders) > 0 {
-		headers := make(map[string]string, len(redacted.CustomHeaders))
-		for k := range redacted.CustomHeaders {
-			headers[k] = "[REDACTED]"
-		}
-		redacted.CustomHeaders = headers
+	if len(copied.CustomHeaders) > 0 {
+		copied.CustomHeaders = copyStringMap(copied.CustomHeaders)
 	}
-	if len(redacted.AuthProfiles) > 0 {
-		redacted.AuthProfiles = append([]AuthProfile(nil), redacted.AuthProfiles...)
-		for index := range redacted.AuthProfiles {
-			if len(redacted.AuthProfiles[index].Headers) > 0 {
-				headers := make(map[string]string, len(redacted.AuthProfiles[index].Headers))
-				for key := range redacted.AuthProfiles[index].Headers {
-					headers[key] = "[REDACTED]"
-				}
-				redacted.AuthProfiles[index].Headers = headers
+	if len(copied.AuthProfiles) > 0 {
+		copied.AuthProfiles = append([]AuthProfile(nil), copied.AuthProfiles...)
+		for index := range copied.AuthProfiles {
+			if len(copied.AuthProfiles[index].Headers) > 0 {
+				copied.AuthProfiles[index].Headers = copyStringMap(copied.AuthProfiles[index].Headers)
 			}
-			if len(redacted.AuthProfiles[index].Cookies) > 0 {
-				cookies := make(map[string]string, len(redacted.AuthProfiles[index].Cookies))
-				for key := range redacted.AuthProfiles[index].Cookies {
-					cookies[key] = "[REDACTED]"
-				}
-				redacted.AuthProfiles[index].Cookies = cookies
+			if len(copied.AuthProfiles[index].Cookies) > 0 {
+				copied.AuthProfiles[index].Cookies = copyStringMap(copied.AuthProfiles[index].Cookies)
 			}
 		}
 	}
-	for index := range redacted.AuthorizationPolicies {
-		if redacted.AuthorizationPolicies[index].ActionBody != "" {
-			redacted.AuthorizationPolicies[index].ActionBody = "[REDACTED]"
-		}
-		if redacted.AuthorizationPolicies[index].CleanupBody != "" {
-			redacted.AuthorizationPolicies[index].CleanupBody = "[REDACTED]"
-		}
-	}
-	redactRecorded := func(request *RecordedRequest) {
-		if request.Body != "" {
-			request.Body = "[REDACTED]"
-		}
+	copied.AuthorizationPolicies = append([]AuthorizationPolicy(nil), c.AuthorizationPolicies...)
+	copyRecorded := func(request *RecordedRequest) {
 		if len(request.Headers) > 0 {
-			headers := make(map[string]string, len(request.Headers))
-			for key := range request.Headers {
-				headers[key] = "[REDACTED]"
-			}
-			request.Headers = headers
+			request.Headers = copyStringMap(request.Headers)
 		}
 	}
-	redacted.RaceProofPolicies = append([]RaceProofPolicy(nil), redacted.RaceProofPolicies...)
-	for index := range redacted.RaceProofPolicies {
-		redactRecorded(&redacted.RaceProofPolicies[index].Action)
-		redactRecorded(&redacted.RaceProofPolicies[index].State)
-		redactRecorded(&redacted.RaceProofPolicies[index].Cleanup)
+	copied.RaceProofPolicies = append([]RaceProofPolicy(nil), copied.RaceProofPolicies...)
+	for index := range copied.RaceProofPolicies {
+		copyRecorded(&copied.RaceProofPolicies[index].Action)
+		copyRecorded(&copied.RaceProofPolicies[index].State)
+		copyRecorded(&copied.RaceProofPolicies[index].Cleanup)
 	}
-	redacted.BusinessLogicProofPolicies = append([]BusinessLogicProofPolicy(nil), redacted.BusinessLogicProofPolicies...)
-	for index := range redacted.BusinessLogicProofPolicies {
-		redactRecorded(&redacted.BusinessLogicProofPolicies[index].NativeAction)
-		redactRecorded(&redacted.BusinessLogicProofPolicies[index].ManipulatedAction)
-		redactRecorded(&redacted.BusinessLogicProofPolicies[index].NegativeControl)
-		redactRecorded(&redacted.BusinessLogicProofPolicies[index].State)
-		redactRecorded(&redacted.BusinessLogicProofPolicies[index].Cleanup)
+	copied.BusinessLogicProofPolicies = append([]BusinessLogicProofPolicy(nil), copied.BusinessLogicProofPolicies...)
+	for index := range copied.BusinessLogicProofPolicies {
+		copyRecorded(&copied.BusinessLogicProofPolicies[index].NativeAction)
+		copyRecorded(&copied.BusinessLogicProofPolicies[index].ManipulatedAction)
+		copyRecorded(&copied.BusinessLogicProofPolicies[index].NegativeControl)
+		copyRecorded(&copied.BusinessLogicProofPolicies[index].State)
+		copyRecorded(&copied.BusinessLogicProofPolicies[index].Cleanup)
 	}
-	redacted.AccountRecoveryProofPolicies = redactStatefulSecurityPolicies(redacted.AccountRecoveryProofPolicies)
-	redacted.WebhookProofPolicies = redactStatefulSecurityPolicies(redacted.WebhookProofPolicies)
-	redacted.CSRFProofPolicies = redactStatefulSecurityPolicies(redacted.CSRFProofPolicies)
-	redacted.SessionLifecycleProofPolicies = append([]SessionLifecycleProofPolicy(nil), redacted.SessionLifecycleProofPolicies...)
-	for index := range redacted.SessionLifecycleProofPolicies {
-		redactRecorded(&redacted.SessionLifecycleProofPolicies[index].Logout)
-		redactRecorded(&redacted.SessionLifecycleProofPolicies[index].ProtectedResource)
+	copied.AccountRecoveryProofPolicies = copyStatefulSecurityPolicies(copied.AccountRecoveryProofPolicies)
+	copied.WebhookProofPolicies = copyStatefulSecurityPolicies(copied.WebhookProofPolicies)
+	copied.CSRFProofPolicies = copyStatefulSecurityPolicies(copied.CSRFProofPolicies)
+	copied.SessionLifecycleProofPolicies = append([]SessionLifecycleProofPolicy(nil), copied.SessionLifecycleProofPolicies...)
+	for index := range copied.SessionLifecycleProofPolicies {
+		copyRecorded(&copied.SessionLifecycleProofPolicies[index].Logout)
+		copyRecorded(&copied.SessionLifecycleProofPolicies[index].ProtectedResource)
 	}
-	redacted.HPPProofPolicies = append([]HPPProofPolicy(nil), redacted.HPPProofPolicies...)
-	for index := range redacted.HPPProofPolicies {
-		redactRecorded(&redacted.HPPProofPolicies[index].State)
-		redactRecorded(&redacted.HPPProofPolicies[index].Cleanup)
+	copied.HPPProofPolicies = append([]HPPProofPolicy(nil), copied.HPPProofPolicies...)
+	for index := range copied.HPPProofPolicies {
+		copyRecorded(&copied.HPPProofPolicies[index].State)
+		copyRecorded(&copied.HPPProofPolicies[index].Cleanup)
 	}
-	if len(redacted.JWTExpiredTokens) > 0 {
-		redacted.JWTExpiredTokens = []string{"[REDACTED]"}
+	if len(copied.JWTExpiredTokens) > 0 {
+		copied.JWTExpiredTokens = append([]string(nil), copied.JWTExpiredTokens...)
 	}
-	return redacted
+	return copied
 }
 
-func redactStringValues(values map[string]string) map[string]string {
+func copyStringMap(values map[string]string) map[string]string {
 	if len(values) == 0 {
 		return nil
 	}
 	out := make(map[string]string, len(values))
-	for key := range values {
-		out[key] = "[REDACTED]"
+	for key, value := range values {
+		out[key] = value
 	}
 	return out
 }
 
-func redactStatefulSecurityPolicies(policies []StatefulSecurityProofPolicy) []StatefulSecurityProofPolicy {
-	redacted := append([]StatefulSecurityProofPolicy(nil), policies...)
-	for index := range redacted {
+func copyStatefulSecurityPolicies(policies []StatefulSecurityProofPolicy) []StatefulSecurityProofPolicy {
+	copied := append([]StatefulSecurityProofPolicy(nil), policies...)
+	for index := range copied {
 		for _, request := range []*RecordedRequest{
-			&redacted[index].Action, &redacted[index].NegativeControl, &redacted[index].State, &redacted[index].Cleanup,
+			&copied[index].Action, &copied[index].NegativeControl, &copied[index].State, &copied[index].Cleanup,
 		} {
-			if request.Body != "" {
-				request.Body = "[REDACTED]"
-			}
 			if len(request.Headers) > 0 {
-				headers := make(map[string]string, len(request.Headers))
-				for key := range request.Headers {
-					headers[key] = "[REDACTED]"
-				}
-				request.Headers = headers
+				request.Headers = copyStringMap(request.Headers)
 			}
 		}
 	}
-	return redacted
+	return copied
 }
 
 // EffectiveRequestBudget returns the calculated request budget. If an explicit

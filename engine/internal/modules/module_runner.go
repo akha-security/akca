@@ -212,7 +212,7 @@ feed:
 	}
 	// Delayed probes retain their target's allocation and coverage state. Report
 	// completion only after those probes have had a chance to finish.
-	if module == "sqli" || module == "command_injection" {
+	if module == "sqli" || module == "command_injection" || module == "nosql" {
 		findings = append(findings, r.flushDelayedTimingVerifications(ctx)...)
 	}
 	tested, attempted, skipped, failed, exhausted, unprocessed, blocked := 0, 0, 0, 0, 0, 0, 0

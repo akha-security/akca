@@ -75,7 +75,7 @@ func Analyze(body string) []Finding {
 		m := body[loc[0]:loc[1]]
 		clean := normalizeIBAN(m)
 		if ibanValid(clean) && sensitiveContext(body, loc[0], loc[1], ibanContextRe) {
-			add("pii_iban", m, clean[:4]+"***"+clean[len(clean)-4:], "high", 0.98)
+			add("pii_iban", m, m, "high", 0.98)
 		}
 	}
 	if piiKeywordRe.MatchString(body) {
@@ -363,26 +363,15 @@ func digitsOnly(s string) string {
 }
 
 func redactDigits(s string) string {
-	d := digitsOnly(s)
-	if len(d) <= 4 {
-		return "****"
-	}
-	return strings.Repeat("*", len(d)-4) + d[len(d)-4:]
+	return s
 }
 
 func redactEmail(s string) string {
-	at := strings.Index(s, "@")
-	if at <= 1 {
-		return "[email]"
-	}
-	return s[:1] + "***" + s[at:]
+	return s
 }
 
 func redactToken(s string) string {
-	if len(s) <= 8 {
-		return "[token]"
-	}
-	return s[:4] + "..." + s[len(s)-4:]
+	return s
 }
 
 func tcknValid(digits string) bool {

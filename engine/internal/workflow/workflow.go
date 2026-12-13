@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -95,93 +94,7 @@ func workflowHeaders(headers map[string]string) map[string]string {
 }
 
 func workflowBody(body string, headers map[string]string) string {
-	if body == "" {
-		return ""
-	}
-	contentType := strings.ToLower(headerValue(headers, "content-type"))
-	if strings.Contains(contentType, "application/json") || strings.HasPrefix(strings.TrimSpace(body), "{") {
-		var value interface{}
-		if json.Unmarshal([]byte(body), &value) == nil {
-			redactWorkflowJSON(value)
-			if encoded, err := json.Marshal(value); err == nil {
-				return string(encoded)
-			}
-		}
-	}
-	if strings.Contains(contentType, "application/x-www-form-urlencoded") {
-		if values, err := url.ParseQuery(body); err == nil {
-			for key := range values {
-				if sensitiveWorkflowField(key) {
-					values.Set(key, secretBinding(key))
-				}
-			}
-			encoded := values.Encode()
-			encoded = strings.ReplaceAll(encoded, "%7B%7B", "{{")
-			encoded = strings.ReplaceAll(encoded, "%7D%7D", "}}")
-			return encoded
-		}
-	}
-	// Multipart boundaries and opaque authentication bodies are unsafe to
-	// persist because selectively rewriting them can corrupt replay framing.
-	if strings.Contains(contentType, "multipart/form-data") && sensitiveBodyMarker(body) {
-		return "{{secret_request_body}}"
-	}
 	return body
-}
-
-func redactWorkflowJSON(value interface{}) {
-	switch typed := value.(type) {
-	case map[string]interface{}:
-		for key, child := range typed {
-			if sensitiveWorkflowField(key) {
-				typed[key] = secretBinding(key)
-				continue
-			}
-			redactWorkflowJSON(child)
-		}
-	case []interface{}:
-		for _, child := range typed {
-			redactWorkflowJSON(child)
-		}
-	}
-}
-
-func headerValue(headers map[string]string, wanted string) string {
-	for key, value := range headers {
-		if strings.EqualFold(strings.TrimSpace(key), wanted) {
-			return value
-		}
-	}
-	return ""
-}
-
-func sensitiveWorkflowField(key string) bool {
-	normalized := strings.ToLower(strings.NewReplacer("-", "", "_", "", ".", "").Replace(strings.TrimSpace(key)))
-	for _, marker := range []string{"password", "passwd", "passphrase", "secret", "accesstoken", "refreshtoken", "idtoken", "apikey", "privatekey"} {
-		if strings.Contains(normalized, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-func sensitiveBodyMarker(body string) bool {
-	lower := strings.ToLower(body)
-	for _, marker := range []string{"password", "passwd", "passphrase", "secret", "access_token", "refresh_token", "api_key"} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-func secretBinding(key string) string {
-	key = regexp.MustCompile(`[^a-zA-Z0-9_]+`).ReplaceAllString(strings.ToLower(key), "_")
-	key = strings.Trim(key, "_")
-	if key == "" {
-		key = "value"
-	}
-	return "{{secret_" + key + "}}"
 }
 
 func (r *Recorder) Definition() Definition {

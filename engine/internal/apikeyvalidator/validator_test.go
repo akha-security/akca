@@ -24,18 +24,25 @@ func TestDetectService(t *testing.T) {
 	if v.DetectService(testfixtures.AWSExampleAccessKey()) != "aws" {
 		t.Fatal("aws prefix")
 	}
+	if got := v.DetectService("sk-ant-api03-abcdefghijklmnopqrstuvwxyz"); got != "anthropic" {
+		t.Fatalf("anthropic key detected as %q", got)
+	}
+	if got := v.DetectService("sk-proj-abcdefghijklmnopqrstuvwxyz"); got != "openai" {
+		t.Fatalf("openai key detected as %q", got)
+	}
 	if v.DetectService("random") != "unknown" {
 		t.Fatal("unknown service")
 	}
 }
 
-func TestHintPreservesRawToken(t *testing.T) {
-	if hint("abcd") != "abcd" {
-		t.Fatal("short token should be preserved")
+func TestHintMasksRawToken(t *testing.T) {
+	if got := hint("abcd"); got != "abcd" {
+		t.Fatalf("short token hint = %q, want %q", got, "abcd")
 	}
-	h := hint(testfixtures.GitHubHintToken())
-	if h != testfixtures.GitHubHintToken() {
-		t.Fatalf("unexpected hint: %s", h)
+	raw := testfixtures.GitHubHintToken()
+	h := hint(raw)
+	if h != raw {
+		t.Fatalf("hint masked the raw token: got %q want %q", h, raw)
 	}
 }
 
