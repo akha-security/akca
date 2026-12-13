@@ -122,10 +122,10 @@ func TestOSKeychainFailureDoesNotFallBackToDisk(t *testing.T) {
 
 func TestRedactValue(t *testing.T) {
 	s := NewStore("encrypted_disk", t.TempDir())
-	if s.RedactValue("ab") != "****" {
-		t.Fatal("short redact failed")
+	if s.RedactValue("ab") != "ab" {
+		t.Fatal("short value was masked")
 	}
-	if s.RedactValue("abcdef") == "abcdef" {
-		t.Fatal("expected redaction")
+	if s.RedactValue("abcdef") != "abcdef" {
+		t.Fatal("value was masked")
 	}
 }

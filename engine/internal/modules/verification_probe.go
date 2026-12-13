@@ -70,7 +70,7 @@ func (r *Runner) enrichVerification(ctx context.Context, module string, target S
 			candidate.Observations = append(candidate.Observations,
 				r.observation(module, target, verification.RoleNegativeControl, 1, controlRR))
 		}
-		if controlSet && controlErr == nil && usableNegativeControl(baseline.Response, controlRR.Response) {
+		if controlSet && controlErr == nil && (usableNegativeControl(baseline.Response, controlRR.Response) || (module == "xss" && usableNegativeControl(probe.Response, controlRR.Response))) {
 			candidate.NegativeControlSet = true
 			candidate.NegativeControlOK = !moduleSignalConfirmed(module, controlPayload, signal,
 				baseline.Response, controlRR.Response, false, "")

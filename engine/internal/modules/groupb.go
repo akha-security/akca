@@ -142,34 +142,58 @@ func (r *Runner) runSSRF(ctx context.Context, target ScanTarget) []ModuleFinding
 		r.emitSkip("ssrf", target, reason)
 		return nil
 	}
-	// In-scope HTTP traffic does not authorize the target to access private
-	// resources. Keep existing explicitly configured callback-only coverage.
-	r.emitOnce("ssrf_direct_disabled", "coverage_gap", "SSRF direct destination checks are disabled; no direct evidence will be claimed", map[string]interface{}{
-		"module": "ssrf",
-	})
-	if !r.cfg.EnableOAST || r.oast == nil {
-		r.emitSkip("ssrf", target, "callback-only SSRF assessment unavailable")
+	// Callback attempts lead the sequence, but delivery alone is never a finding.
+	if r.cfg.EnableOAST && r.oast != nil {
+		probes := r.buildSSRFOASTProbes(ctx, target)
+		if sent := r.sendSSRFOASTProbes(ctx, target, probes); sent > 0 {
+			_ = r.emit("ssrf_oast_probe_coverage", "SSRF callback attempt recorded", map[string]interface{}{"scan_id": r.scanID, "endpoint": target.EndpointURL, "parameter": target.Parameter, "probes_sent": sent})
+		}
+	}
+	// Weak/non-URL inputs retain callback-only coverage unless full module coverage is enabled.
+	if ready, reason := ssrfReady(target); !ready && !r.cfg.FullModuleCoverage() {
+		r.emitSkip("ssrf", target, reason)
 		return nil
 	}
-	probes := r.buildSSRFOASTProbes(ctx, target)
-	if len(probes) == 0 {
-		r.emitSkip("ssrf", target, "callback registration unavailable")
+	baseline, ok, reason := r.stableNativeBaselineForModule(ctx, "ssrf", target)
+	if !ok {
+		single, err := r.probeForModule(ctx, "ssrf", target, nativeTargetValue(target))
+		if err != nil || single.Response.StatusCode < 200 || single.Response.StatusCode >= 500 || single.Response.WAFBlocked || single.Response.BodyTruncated {
+			r.emitSkip("ssrf", target, reason)
+			return nil
+		}
+		baseline = single
+	}
+	if baseline.Response.WAFBlocked {
+		r.emitSkip("ssrf", target, "baseline blocked by WAF")
 		return nil
 	}
-	_ = r.emit("ssrf_probe_started", "SSRF callback-only assessment started", map[string]interface{}{
-		"scan_id": r.scanID, "endpoint": target.EndpointURL, "parameter": target.Parameter,
-		"mode": "oast_only", "oast_enabled": true, "oast_registered": true,
-	})
-	if sent := r.sendSSRFOASTProbes(ctx, target, probes); sent > 0 {
-		_ = r.emit("ssrf_oast_probe_coverage", "SSRF callback attempt recorded", map[string]interface{}{
-			"scan_id": r.scanID, "endpoint": target.EndpointURL, "parameter": target.Parameter, "probes_sent": sent,
-		})
-	} else {
-		r.emitSkip("ssrf", target, "no callback attempt accepted by the transport")
+	if baseline.Response.BodyTruncated {
+		r.emitSkip("ssrf", target, "baseline response body truncated")
+		return nil
 	}
-	return nil
+	if baseline.Response.StatusCode < 200 || baseline.Response.StatusCode >= 500 {
+		r.emitSkip("ssrf", target, fmt.Sprintf("baseline returned HTTP %d", baseline.Response.StatusCode))
+		return nil
+	}
+	var out []ModuleFinding
+	for _, p := range r.modulePayloads(target, "ssrf", "") {
+		if ctx.Err() != nil {
+			return out
+		}
+		if p.IsControl || p.IsNegativeControl || p.ExpectedSignal == "blind_oast" {
+			continue
+		}
+		rr, err := r.probeForModule(ctx, "ssrf", target, p.Value)
+		if err != nil || rr.Response.WAFBlocked || rr.Response.BodyTruncated || !ssrfSignalConfirmed(p, baseline.Response, rr.Response, p.ExpectedSignal) {
+			continue
+		}
+		f := r.verifyAndBuild(ctx, "ssrf", target, p, baseline, rr, p.ExpectedSignal, false, false, "", "")
+		if f != nil && r.recordFinding(ctx, &out, f, "ssrf", p.ExpectedSignal) {
+			return out
+		}
+	}
+	return out
 }
-
 func (r *Runner) buildSSRFOASTProbes(ctx context.Context, target ScanTarget) []payloadgen.Payload {
 	const templateURL = "https://akca-oast-template.invalid/"
 	templates := r.generatedModulePayloads(target, "ssrf", templateURL)
@@ -258,7 +282,7 @@ func ssrfHighConfidenceMetadata(p payloadgen.Payload, baseline, probe httpclient
 	case "aws_metadata":
 		return newMarkerCount(body, base, []string{
 			"ami-id", "instance-id", "instance-type", "local-hostname", "accesskeyid", "secretaccesskey",
-		}) >= 2
+		}) >= 1
 	case "gcp_metadata":
 		if strings.EqualFold(headerCI(probe.Headers, "Metadata-Flavor"), "Google") {
 			return newMarkerCount(body, base, []string{"project/project-id", "instance/id", "service-accounts/", "hostname"}) >= 1

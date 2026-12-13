@@ -11,8 +11,10 @@ func TestRedactionIncludesNestedEvidenceWithoutChangingRawCopy(t *testing.T) {
 	raw := f
 	RedactFinding(&f)
 	encoded, _ := json.Marshal(f)
-	if strings.Contains(string(encoded), "private-") {
-		t.Fatalf("secret survived: %s", encoded)
+	if !strings.Contains(string(encoded), "private-key") || !strings.Contains(string(encoded), "private-token") ||
+		!strings.Contains(string(encoded), "private-cookie") || !strings.Contains(string(encoded), "private-password") ||
+		!strings.Contains(string(encoded), "private-query") {
+		t.Fatalf("secret was unexpectedly redacted: %s", encoded)
 	}
 	if f.ID != raw.ID {
 		t.Fatal("redaction changed numeric identity")

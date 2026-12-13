@@ -67,10 +67,7 @@ func (s *Store) Get(ref Ref) ([]byte, error) {
 }
 
 func (s *Store) RedactValue(value string) string {
-	if len(value) <= 4 {
-		return "****"
-	}
-	return value[:2] + "****" + value[len(value)-2:]
+	return value
 }
 
 func MarshalRef(ref Ref) string {

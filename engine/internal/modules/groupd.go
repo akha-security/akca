@@ -41,14 +41,22 @@ func (r *Runner) RunGroupD(ctx context.Context, targets []ScanTarget) ([]ModuleF
 				if ctx.Err() != nil {
 					return
 				}
-				if !r.canModuleProbe("security_headers") {
-					skippedBudgetCount.Add(1)
-					continue
-				}
 				if !r.scope.IsInScope(target.EndpointURL) {
 					continue
 				}
-				testedCount.Add(1)
+				ranAny := false
+				budgetBlocked := false
+				canRun := func(mod string) bool {
+					if !r.cfg.AllowsModule(mod) {
+						return false
+					}
+					if !r.canModuleProbe(mod) {
+						budgetBlocked = true
+						return false
+					}
+					ranAny = true
+					return true
+				}
 				func() {
 					defer func() {
 						if rec := recover(); rec != nil {
@@ -56,106 +64,106 @@ func (r *Runner) RunGroupD(ctx context.Context, targets []ScanTarget) ([]ModuleF
 						}
 					}()
 					var localFindings []ModuleFinding
-					if r.cfg.AllowsModule("security_headers") {
+					if canRun("security_headers") {
 						localFindings = append(localFindings, r.runSecurityHeaders(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("cookie_security") {
+					if canRun("cookie_security") {
 						localFindings = append(localFindings, r.runCookieSecurity(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("tls_misconfig") && r.endpointModuleOnce("tls_misconfig", target) {
+					if canRun("tls_misconfig") && r.endpointModuleOnce("tls_misconfig", target) {
 						localFindings = append(localFindings, r.runTLSMisconfig(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("vulnerable_components") {
+					if canRun("vulnerable_components") {
 						localFindings = append(localFindings, r.runVulnerableComponents(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("php2shell") {
+					if canRun("php2shell") {
 						localFindings = append(localFindings, r.runPHP2Shell(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("sensitive_data") {
+					if canRun("sensitive_data") {
 						localFindings = append(localFindings, r.runSensitiveData(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("secret_exposure") && r.contentModuleOnce("secret_exposure", target) {
+					if canRun("secret_exposure") && r.contentModuleOnce("secret_exposure", target) {
 						localFindings = append(localFindings, r.runSecretExposure(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("cicd_exposure") && r.endpointModuleOnce("cicd_exposure", target) {
+					if canRun("cicd_exposure") && r.endpointModuleOnce("cicd_exposure", target) {
 						localFindings = append(localFindings, r.runCICDExposure(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("git_recovery") && r.endpointModuleOnce("git_recovery", target) {
+					if canRun("git_recovery") && r.endpointModuleOnce("git_recovery", target) {
 						localFindings = append(localFindings, r.runGitDeepRecovery(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("source_code_disclosure") {
+					if canRun("source_code_disclosure") {
 						localFindings = append(localFindings, r.runSourceCodeDisclosure(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("graphql") {
+					if canRun("graphql") {
 						localFindings = append(localFindings, r.runGraphQL(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("script_source") {
+					if canRun("script_source") {
 						localFindings = append(localFindings, r.runScriptSource(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("websocket") {
+					if canRun("websocket") {
 						localFindings = append(localFindings, r.runWebSocket(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("cloud_storage") && r.endpointModuleOnce("cloud_storage", target) {
+					if canRun("cloud_storage") && r.endpointModuleOnce("cloud_storage", target) {
 						localFindings = append(localFindings, r.runCloudStorage(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("cloud_posture") && r.endpointModuleOnce("cloud_posture", target) {
+					if canRun("cloud_posture") && r.endpointModuleOnce("cloud_posture", target) {
 						localFindings = append(localFindings, r.runCloudPosture(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("client_ssti") {
+					if canRun("client_ssti") {
 						localFindings = append(localFindings, r.runClientSSTI(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("smuggling") && r.endpointModuleOnce("smuggling", target) {
+					if canRun("smuggling") && r.endpointModuleOnce("smuggling", target) {
 						localFindings = append(localFindings, r.runSmuggling(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("prototype_pollution") {
+					if canRun("prototype_pollution") {
 						localFindings = append(localFindings, r.runPrototypePollution(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("insecure_deserialization") {
+					if canRun("insecure_deserialization") {
 						localFindings = append(localFindings, r.runInsecureDeserialization(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("ldap_xpath_injection") {
+					if canRun("ldap_xpath_injection") {
 						localFindings = append(localFindings, r.runLDAPXPathInjection(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("crlf") {
+					if canRun("crlf") {
 						localFindings = append(localFindings, r.runCRLF(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("debug_admin") {
+					if canRun("debug_admin") {
 						localFindings = append(localFindings, r.runDebugAdmin(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("actuator") && r.endpointModuleOnce("actuator", target) {
+					if canRun("actuator") && r.endpointModuleOnce("actuator", target) {
 						localFindings = append(localFindings, r.runSpringActuator(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("cloud_takeover") && r.endpointModuleOnce("cloud_takeover", target) {
+					if canRun("cloud_takeover") && r.endpointModuleOnce("cloud_takeover", target) {
 						localFindings = append(localFindings, r.runCloudTakeover(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("business_logic") {
+					if canRun("business_logic") {
 						localFindings = append(localFindings, r.runBusinessLogic(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("race_condition") {
+					if canRun("race_condition") {
 						localFindings = append(localFindings, r.runRaceCondition(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("api_versioning") && r.endpointModuleOnce("api_versioning", target) {
+					if canRun("api_versioning") && r.endpointModuleOnce("api_versioning", target) {
 						localFindings = append(localFindings, r.runAPIVersioning(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("known_cve") {
+					if canRun("known_cve") {
 						localFindings = append(localFindings, r.runKnownCVE(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("http_methods") && r.endpointModuleOnce("http_methods", target) {
+					if canRun("http_methods") && r.endpointModuleOnce("http_methods", target) {
 						localFindings = append(localFindings, r.runHTTPMethods(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("host_poisoning") && r.endpointModuleOnce("host_poisoning", target) {
+					if canRun("host_poisoning") && r.endpointModuleOnce("host_poisoning", target) {
 						localFindings = append(localFindings, r.runHostPoisoning(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("devops_exposure") && r.endpointModuleOnce("devops_exposure", target) {
+					if canRun("devops_exposure") && r.endpointModuleOnce("devops_exposure", target) {
 						localFindings = append(localFindings, r.runDevOpsExposure(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("backup_archives") && r.endpointModuleOnce("backup_archives", target) {
+					if canRun("backup_archives") && r.endpointModuleOnce("backup_archives", target) {
 						localFindings = append(localFindings, r.runBackupArchives(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("ldap") {
+					if canRun("ldap") {
 						localFindings = append(localFindings, r.runLDAPInjection(ctx, target)...)
 					}
-					if r.cfg.AllowsModule("xpath") {
+					if canRun("xpath") {
 						localFindings = append(localFindings, r.runXPathInjection(ctx, target)...)
 					}
 
@@ -165,6 +173,11 @@ func (r *Runner) RunGroupD(ctx context.Context, targets []ScanTarget) ([]ModuleF
 						mu.Unlock()
 					}
 				}()
+				if !ranAny && budgetBlocked {
+					skippedBudgetCount.Add(1)
+				} else {
+					testedCount.Add(1)
+				}
 			}
 		}()
 	}

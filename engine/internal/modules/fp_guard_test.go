@@ -329,6 +329,32 @@ func TestSSRFRejects404AndClientErrors(t *testing.T) {
 	}
 }
 
+func TestSSRFSingleAWSMarkerAndInternalDifferential(t *testing.T) {
+	aws := payloadgen.Payload{Value: "http://169.254.169.254/latest/meta-data/instance-id", ExpectedSignal: "aws_metadata"}
+	if !ssrfSignalConfirmed(aws, httpclient.ResponseRecord{Body: "ok", StatusCode: 200},
+		httpclient.ResponseRecord{Body: "instance-id", StatusCode: 200}, "aws_metadata") {
+		t.Fatal("single specific AWS metadata marker absent from baseline should confirm aws_metadata")
+	}
+
+	internal := payloadgen.Payload{Value: "http://127.0.0.1/", ExpectedSignal: "internal_ip"}
+	base := httpclient.ResponseRecord{Body: "external fetch failed", StatusCode: 200}
+	probeHTML := httpclient.ResponseRecord{
+		Body:       "<!doctype html><html><title>Internal Admin Dashboard</title><body>Welcome to localhost control panel</body></html>",
+		StatusCode: 200,
+	}
+	if !ssrfSignalConfirmed(internal, base, probeHTML, "internal_ip") {
+		t.Fatal("substantively different 2xx internal HTML response should confirm internal_ip SSRF")
+	}
+
+	probeErr := httpclient.ResponseRecord{
+		Body:       "<html><body>502 Bad Gateway: connection refused</body></html>",
+		StatusCode: 200,
+	}
+	if ssrfSignalConfirmed(internal, base, probeErr, "internal_ip") {
+		t.Fatal("generic fetch error body must not confirm internal_ip SSRF")
+	}
+}
+
 func TestCRLFRejectsJSONStateReflection(t *testing.T) {
 	payload := "\r\n\r\nAKCA_CRLF_BODY_akca-crlf-__state__"
 	base := `{"state":"clean","params":{},"fullPath":"/bignews"}`

@@ -1,7 +1,6 @@
 package crawler
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 
@@ -45,12 +44,11 @@ func TestPassiveSecretIsPublishedAndPersisted(t *testing.T) {
 	if findings[0].VulnClass != "secret_exposure" || live[0]["vuln_class"] != "secret_exposure" {
 		t.Fatalf("category mismatch: report=%q live=%v", findings[0].VulnClass, live[0]["vuln_class"])
 	}
-	if live[0]["payload_str"] == raw || strings.Contains(findings[0].EvidenceJSON, raw) ||
-		!strings.Contains(fmt.Sprint(live[0]["payload_str"]), "*") {
-		t.Fatal("live and report evidence must contain a redacted value, never the raw secret")
+	if live[0]["payload_str"] != raw || !strings.Contains(findings[0].EvidenceJSON, raw) {
+		t.Fatal("live and report evidence must preserve the full unmasked secret")
 	}
 	technical := storage.ParseEvidenceBody(findings[0].EvidenceJSON)
-	if technical.Payload == raw || technical.Signal != "github_token" || technical.RespBody != "" ||
+	if technical.Payload != raw || technical.Signal != "github_token" || technical.RespBody != "" ||
 		!strings.Contains(findings[0].EvidenceJSON, technical.Payload) {
 		t.Fatalf("incomplete report evidence: %+v", technical)
 	}

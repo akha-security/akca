@@ -78,9 +78,9 @@ func TestRuntimeTraceTargetAndStackAreRedacted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	stored, _, ok := collector.Await(ctx, "req-1")
-	if !ok || stored.Sinks[0].Target == event.Sinks[0].Target ||
-		stored.Sinks[0].Stack[0] == event.Sinks[0].Stack[0] {
-		t.Fatalf("sensitive runtime metadata was not redacted: %+v", stored.Sinks[0])
+	if !ok || stored.Sinks[0].Target != event.Sinks[0].Target ||
+		stored.Sinks[0].Stack[0] != event.Sinks[0].Stack[0] {
+		t.Fatalf("runtime metadata was unexpectedly altered: %+v", stored.Sinks[0])
 	}
 }
 

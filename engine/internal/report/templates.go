@@ -248,13 +248,14 @@ func apiKeysHTML(keys []APIKeySection) string {
 		return "<p class=\"meta-line\">No API key validation results recorded.</p>"
 	}
 	var b strings.Builder
-	b.WriteString("<table class=\"data\"><thead><tr><th>Service</th><th>Status</th><th>Risk</th><th>Remediation</th></tr></thead><tbody>")
+	b.WriteString("<table class=\"data\"><thead><tr><th>Service</th><th>Status</th><th>Risk</th><th>Remediation</th><th>Key / evidence details</th></tr></thead><tbody>")
 	for _, k := range keys {
-		b.WriteString(fmt.Sprintf("<tr><td><strong>%s</strong></td><td>%s</td><td>%s</td><td>%s</td></tr>",
+		b.WriteString(fmt.Sprintf("<tr><td><strong>%s</strong></td><td>%s</td><td>%s</td><td>%s</td><td><code>%s</code></td></tr>",
 			template.HTMLEscapeString(k.Service),
 			template.HTMLEscapeString(k.Status),
 			template.HTMLEscapeString(k.Risk),
-			template.HTMLEscapeString(k.Remediation)))
+			template.HTMLEscapeString(k.Remediation),
+			template.HTMLEscapeString(k.Details)))
 	}
 	b.WriteString("</tbody></table>")
 	return scrollTableHTML(b.String())

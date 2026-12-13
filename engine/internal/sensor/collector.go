@@ -2,9 +2,7 @@ package sensor
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -233,19 +231,7 @@ func (c *Collector) Await(ctx context.Context, requestID string) (Event, Assessm
 }
 
 func redactEvent(event Event) Event {
-	out := event
-	out.Sinks = append([]Sink(nil), event.Sinks...)
-	for index := range out.Sinks {
-		if out.Sinks[index].Target != "" {
-			sum := sha256.Sum256([]byte(out.Sinks[index].Target))
-			out.Sinks[index].Target = "sha256:" + hex.EncodeToString(sum[:])
-		}
-		if len(out.Sinks[index].Stack) > 0 {
-			sum := sha256.Sum256([]byte(strings.Join(out.Sinks[index].Stack, "\n")))
-			out.Sinks[index].Stack = []string{"sha256:" + hex.EncodeToString(sum[:])}
-		}
-	}
-	return out
+	return event
 }
 
 func Assess(event Event) Assessment {

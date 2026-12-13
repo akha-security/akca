@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"mime"
 	"net/url"
 	"regexp"
 	"strings"
@@ -1000,41 +999,15 @@ func evidenceLabel(value string) string {
 	return value
 }
 
-// findingForStorage is a one-way projection after proof validation. Raw
-// inputs stay in the current operation only; the durable view is not replayable.
+// findingForStorage prepares a finding for durable local storage while
+// preserving full request, response, payload, and verification evidence.
 func findingForStorage(f ModuleFinding) ModuleFinding {
 	f.Evidence.EndpointIdentity = findingEndpointIdentity(f)
-	f.Endpoint = storage.EvidenceDisplayURL(f.Endpoint)
-	f.Title = findingtext.HumanTitle(f.VulnClass)
-	f.Description = "The scanner recorded typed proof metadata. Raw request and response data were not retained."
-	ev := &f.Evidence
-	ev.Module = evidenceLabel(ev.Module)
-	ev.Signal = evidenceLabel(ev.Signal)
-	ev.RawRequest = ""
-	ev.Request = httpclient.RequestRecord{Method: evidenceLabel(ev.Request.Method)}
-	ev.Response.Headers = nil
-	ev.Response.Body = ""
-	ev.Response.FinalURL = storage.EvidenceDisplayURL(ev.Response.FinalURL)
-	ev.Payload = payloadgen.Payload{VulnClass: f.VulnClass, Variant: evidenceLabel(ev.Payload.Variant)}
-	ev.ResponseMarkers = nil
-	ev.StoredMarker = ""
-	ev.ReplayPlan = nil
-	ev.MethodVariants = nil
-	ev.ResourceReference = nil
-	ev.OASTURL = storage.EvidenceDisplayURL(ev.OASTURL)
-	ev.Verification.SemanticDelta.AddedSensitiveData = nil
-	ev.Verification.SemanticDelta.AddedErrorSignals = nil
-	ev.Verification.ErrorFingerprint = ""
-	ev.Verification.UpgradeReasons = nil
-	ev.Verification.Observations = append([]verification.Observation(nil), ev.Verification.Observations...)
-	for i := range ev.Verification.Observations {
-		item := &ev.Verification.Observations[i]
-		item.Endpoint = storage.EvidenceDisplayURL(item.Endpoint)
-		item.RequestURL = storage.EvidenceDisplayURL(item.RequestURL)
-		item.BrowserData = ""
-		mediaType, _, _ := mime.ParseMediaType(item.ContentType)
-		item.ContentType = mediaType
+	if strings.TrimSpace(f.Title) == "" {
+		f.Title = findingtext.HumanTitle(f.VulnClass)
 	}
+	ev := &f.Evidence
+	ev.Verification.Observations = append([]verification.Observation(nil), ev.Verification.Observations...)
 	return f
 }
 

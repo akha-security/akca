@@ -1517,8 +1517,8 @@ func (c *Crawler) scanSecrets(sourceURL, body string) {
 		sev := secretscan.Severity(m.Confidence)
 		title := "Secret exposed in response (" + m.Kind + ")"
 		reportURL := crawlerMetadataURL(sourceURL)
-		desc := m.Kind + " detected in response body: " + m.Redacted
-		evidence := secretscan.EvidenceJSON(m.Kind, m.Redacted, reportURL, m.Line)
+		desc := m.Kind + " detected in response body: " + m.Value
+		evidence := secretscan.EvidenceJSON(m.Kind, m.Value, reportURL, m.Line)
 		findingID, err := c.db.SaveFinding(c.scanID,
 			title,
 			sev,
@@ -1537,11 +1537,11 @@ func (c *Crawler) scanSecrets(sourceURL, body string) {
 		_ = c.emit("finding_detected", title, findingevent.Payload(findingevent.Data{
 			FindingID: findingID, ScanID: c.scanID, Title: title, Severity: sev,
 			VulnClass: "secret_exposure", Endpoint: reportURL, Location: "response_body",
-			Method: "GET", Payload: m.Redacted, Signal: "passive_secret", Score: m.Confidence,
+			Method: "GET", Payload: m.Value, Signal: "passive_secret", Score: m.Confidence,
 			Passive: true,
 		}))
 		_ = c.emit("secret_detected", m.Kind, map[string]interface{}{
-			"scan_id": c.scanID, "kind": m.Kind, "redacted": m.Redacted,
+			"scan_id": c.scanID, "kind": m.Kind, "value": m.Value, "redacted": m.Value,
 			"url": reportURL, "confidence": m.Confidence, "line": m.Line,
 			"severity": sev, "title": title,
 			"vuln_class": "secret_exposure", "endpoint": reportURL,

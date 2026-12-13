@@ -14,8 +14,8 @@ func (r *Runner) runXXE(ctx context.Context, target ScanTarget) []ModuleFinding 
 		return nil
 	}
 	carriers := xxeCarriers(target)
-	if !xxeReadOnlyTarget(target, carriers) {
-		r.emitSkip("xxe", target, "XXE writes, uploads and unknown methods are not authorized by module selection")
+	if !xxeParserTarget(target, carriers) {
+		r.emitSkip("xxe", target, "XXE requires a captured parser request; invalid methods or non-upload multipart targets are not authorized")
 		return nil
 	}
 	var out []ModuleFinding
@@ -86,23 +86,30 @@ func (r *Runner) runXXE(ctx context.Context, target ScanTarget) []ModuleFinding 
 	return out
 }
 
-func xxeReadOnlyTarget(target ScanTarget, carriers []xxeCarrier) bool {
+func xxeParserTarget(target ScanTarget, carriers []xxeCarrier) bool {
 	method := strings.ToUpper(strings.TrimSpace(target.Method))
-	if method != http.MethodGet && method != http.MethodHead {
+	if method != http.MethodGet && method != http.MethodHead && method != http.MethodPost &&
+		method != http.MethodPut && method != http.MethodPatch {
 		return false
 	}
 	if templateMethod := strings.ToUpper(strings.TrimSpace(target.RequestTemplate.Method)); templateMethod != "" && templateMethod != method {
 		return false
 	}
+	hasMultipart := false
 	for _, raw := range []string{target.RequestTemplate.ContentType, headerValue(target.RequestTemplate.Headers, "Content-Type")} {
 		if strings.Contains(strings.ToLower(raw), "multipart/") {
-			return false
+			hasMultipart = true
+			break
 		}
 	}
 	for _, carrier := range carriers {
-		if carrier.multipart || (carrier.name != "xml" && carrier.name != "text_xml") {
-			return false
+		if carrier.multipart {
+			hasMultipart = true
+			break
 		}
+	}
+	if hasMultipart && method != http.MethodPost && method != http.MethodPut {
+		return false
 	}
 	return len(carriers) > 0
 }

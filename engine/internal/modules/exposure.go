@@ -60,7 +60,7 @@ func (r *Runner) runSensitiveData(ctx context.Context, target ScanTarget) []Modu
 		}
 		f.Title = "Sensitive data exposure (" + hit.Kind + ")"
 		f.Severity = hit.Severity
-		f.Description = hit.Kind + " detected in response body"
+		f.Description = hit.Kind + " detected in response body: " + hit.Match
 		if hit.Kind == "directory_listing" {
 			f.Title = "Directory listing enabled"
 			f.Description = "The web server exposes the contents of this directory (CWE-548). Disable directory indexing or restrict access to prevent unintended file and path disclosure."
@@ -118,7 +118,7 @@ func (r *Runner) runSecretExposure(ctx context.Context, target ScanTarget) []Mod
 			continue
 		}
 		f.Title = "Secret exposure (" + strings.ReplaceAll(m.Kind, "_", " ") + ")"
-		f.Description = m.Kind + " detected in response body"
+		f.Description = m.Kind + " detected in response body: " + m.Value
 		f.Evidence.Response.Body = secretEvidenceSnippet(rr.Response.Body, m.Value)
 		switch {
 		case strings.Contains(m.Kind, "private_key") || strings.Contains(m.Kind, "secret_access_key") ||

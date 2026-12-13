@@ -13,8 +13,10 @@ func (r *Runner) runOpenRedirect(ctx context.Context, target ScanTarget) []Modul
 		r.emitSkip("open_redirect", target, reason)
 		return nil
 	}
-	if target.Parameter != "" && !isLikelyOpenRedirectParam(target.Parameter) {
-		return nil
+	if !r.cfg.FullModuleCoverage() && target.Parameter != "" {
+		if ok, _ := openRedirectReady(target); !ok {
+			return nil
+		}
 	}
 	var out []ModuleFinding
 	baseline, err := r.probe(ctx, target, "/")

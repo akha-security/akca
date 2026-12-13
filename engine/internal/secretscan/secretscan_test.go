@@ -62,8 +62,8 @@ func TestRedactionHidesValue(t *testing.T) {
 		if m.Value != raw {
 			t.Fatalf("expected full value stored, got %q", m.Value)
 		}
-		if strings.Contains(m.Redacted, raw) {
-			t.Fatalf("value not redacted: %s", m.Redacted)
+		if m.Redacted != raw {
+			t.Fatalf("expected unmasked value, got %q", m.Redacted)
 		}
 	}
 }

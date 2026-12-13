@@ -145,11 +145,14 @@ func (r *Runner) runIDORHeuristic(ctx context.Context, target ScanTarget) []Modu
 		return nil
 	}
 
-	// Extract original value of parameter if present in URL
-	origVal := "100"
-	if u, err := url.Parse(target.EndpointURL); err == nil {
-		if qVal := u.Query().Get(target.Parameter); qVal != "" {
-			origVal = qVal
+	// Extract original value of parameter from native request surface or URL query
+	origVal := strings.TrimSpace(nativeTargetValue(target))
+	if origVal == "" {
+		origVal = "100"
+		if u, err := url.Parse(target.EndpointURL); err == nil {
+			if qVal := u.Query().Get(target.Parameter); qVal != "" {
+				origVal = qVal
+			}
 		}
 	}
 
@@ -158,11 +161,27 @@ func (r *Runner) runIDORHeuristic(ctx context.Context, target ScanTarget) []Modu
 	vType := mutation.Classify(origVal, hint)
 	mSet := mutation.Generate(origVal, vType, nil)
 
-	idorPayloads := []string{"102", "1", "100", "999999", "00000000-0000-0000-0000-000000000001"}
+	var rawPayloads []string
+	if n, err := strconv.ParseInt(origVal, 10, 64); err == nil {
+		rawPayloads = append(rawPayloads, strconv.FormatInt(n+1, 10), strconv.FormatInt(n-1, 10), strconv.FormatInt(n+2, 10))
+	}
+	rawPayloads = append(rawPayloads, "102", "1", "100", "999999", "00000000-0000-0000-0000-000000000001")
 	for _, mut := range mSet.Mutations {
-		if mut.Value != "" && mut.Value != origVal {
-			idorPayloads = append(idorPayloads, mut.Value)
+		if mut.Value != "" {
+			rawPayloads = append(rawPayloads, mut.Value)
 		}
+	}
+	seenPayloads := map[string]struct{}{origVal: {}}
+	idorPayloads := make([]string, 0, len(rawPayloads))
+	for _, candidateVal := range rawPayloads {
+		if candidateVal == "" {
+			continue
+		}
+		if _, exists := seenPayloads[candidateVal]; exists {
+			continue
+		}
+		seenPayloads[candidateVal] = struct{}{}
+		idorPayloads = append(idorPayloads, candidateVal)
 	}
 	var out []ModuleFinding
 
@@ -184,9 +203,14 @@ func (r *Runner) runIDORHeuristic(ctx context.Context, target ScanTarget) []Modu
 			// caller's own baseline object.  What matters is a stable, distinct object
 			// value plus a negative control, not absence of the word "email".
 			if privateObjectRecordSignal(bodyLower) {
-				replay, replayErr := r.probeForModule(ctx, "idor", target, val)
-				if replayErr != nil || replay.Response.StatusCode != probeRR.Response.StatusCode ||
-					resourceFingerprint(replay.Response.Body) != resourceFingerprint(probeRR.Response.Body) {
+				replay1, replayErr1 := r.probeForModule(ctx, "idor", target, val)
+				if replayErr1 != nil || replay1.Response.StatusCode != probeRR.Response.StatusCode ||
+					resourceFingerprint(replay1.Response.Body) != resourceFingerprint(probeRR.Response.Body) {
+					continue
+				}
+				replay2, replayErr2 := r.probeForModule(ctx, "idor", target, val)
+				if replayErr2 != nil || replay2.Response.StatusCode != probeRR.Response.StatusCode ||
+					resourceFingerprint(replay2.Response.Body) != resourceFingerprint(probeRR.Response.Body) {
 					continue
 				}
 				negativeValue := "akca-nonexistent-" + randomProbeToken()
@@ -201,10 +225,10 @@ func (r *Runner) runIDORHeuristic(ctx context.Context, target ScanTarget) []Modu
 						candidate.RequestedProofType = verification.ProofDifferentialReplay
 						candidate.NegativeControlSet = true
 						candidate.NegativeControlOK = true
-						candidate.TypedReplayHits = []bool{true, true}
+						candidate.TypedReplayHits = []bool{true, true, true}
 						candidate.Observations = append(candidate.Observations,
-							r.observation("idor", target, verification.RolePositiveProbe, 1, probeRR),
-							r.observation("idor", target, verification.RolePositiveReplay, 2, replay),
+							r.observation("idor", target, verification.RolePositiveReplay, 2, replay1),
+							r.observation("idor", target, verification.RolePositiveReplay, 3, replay2),
 							r.observation("idor", target, verification.RoleNegativeControl, 1, negative),
 						)
 					})
