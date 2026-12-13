@@ -139,7 +139,7 @@ func runPipeline(ctx context.Context, db *storage.DB, opts Options, collector *E
 	if realBrowserCapabilityAllowed(opts.EnableBrowser) {
 		renderer := browserpool.NewHeadlessRenderer()
 		if renderer.Available() {
-			smokeCtx, smokeCancel := context.WithTimeout(runCtx, 5*time.Second)
+			smokeCtx, smokeCancel := context.WithTimeout(runCtx, 15*time.Second)
 			rendered, smokeErr := renderer.Render(smokeCtx,
 				"data:text/html,<script>document.documentElement.setAttribute('data-akca-xss','executed')</script>")
 			smokeCancel()

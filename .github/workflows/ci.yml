@@ -15,6 +15,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       AKCA_RUN_REAL_BROWSER_TESTS: "1"
+      AKCA_BROWSER_DISABLE_SANDBOX: "1"
     strategy:
       fail-fast: false
       matrix:

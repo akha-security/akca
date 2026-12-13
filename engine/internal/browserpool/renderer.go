@@ -232,7 +232,7 @@ func (r *HeadlessRenderer) commandArgs(rawURL string, profileDirs ...string) []s
 		"--disable-background-networking", "--no-first-run", "--no-default-browser-check",
 		"--disable-sync", "--disable-component-update", "--disable-default-apps",
 		"--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,WebOTP,MicrosoftAccount,EdgeSignin,Sync",
-		"--identity-provider-disabled", "--disable-single-click-autofill", "--disable-autofill", "--guest",
+		"--identity-provider-disabled", "--disable-single-click-autofill", "--disable-autofill",
 		"--virtual-time-budget=1500", "--dump-dom",
 	}
 	if len(profileDirs) > 0 && strings.TrimSpace(profileDirs[0]) != "" {
@@ -243,6 +243,9 @@ func (r *HeadlessRenderer) commandArgs(rawURL string, profileDirs ...string) []s
 	}
 	if r.insecureTLS {
 		args = append(args, "--ignore-certificate-errors")
+	}
+	if os.Getenv("AKCA_BROWSER_DISABLE_SANDBOX") == "1" {
+		args = append(args, "--no-sandbox")
 	}
 	return append(args, rawURL)
 }

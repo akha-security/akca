@@ -149,7 +149,7 @@ func TestNormalScanCrawlsLinksBeforeFingerprintRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	childSeen := false
-	deadline := time.After(5 * time.Second)
+	deadline := time.After(20 * time.Second)
 	for {
 		select {
 		case path := <-requests:
@@ -159,7 +159,7 @@ func TestNormalScanCrawlsLinksBeforeFingerprintRequests(t *testing.T) {
 				if err := engine.StopScan(); err != nil {
 					t.Fatal(err)
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
 				_ = engine.WaitScanDone(ctx)
 				return

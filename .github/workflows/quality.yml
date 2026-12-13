@@ -12,6 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       AKCA_RUN_REAL_BROWSER_TESTS: "1"
+      AKCA_BROWSER_DISABLE_SANDBOX: "1"
     defaults:
       run:
         working-directory: engine
@@ -48,6 +49,8 @@ jobs:
       - name: Complete-corpus coverage audit
         if: startsWith(github.ref, 'refs/tags/')
         continue-on-error: true
+        env:
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: go run ./cmd/akca benchmark --db "${RUNNER_TEMP}/akca-release-benchmark.db" --output benchmark-release-quality.json --complete-corpus
       - name: Upload benchmark evidence
         if: always()
