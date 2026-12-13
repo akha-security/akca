@@ -7,6 +7,19 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [v0.3.4] - 2026-12-13
+
+### Changed
+
+- Preserve unmasked API keys, secrets, tokens, and full request/response evidence across findings storage, reports, CLI exports, workflows, and sensors.
+
+### Fixed
+
+- Expand SSRF detection to probe URL-like parameters across GET, POST, PUT, and PATCH (JSON and form) surfaces, broaden AWS/internal markers, and detect structured internal responses.
+- Fix single-role IDOR confirmation, NoSQL delayed timing flush and JSON timing probes, and XSS handling for non-HTML baselines, 400/404 HTML responses, and `<script>` contexts.
+- Isolate per-module probe budgets in Group C and Group D checks so one module cannot starve sibling modules.
+- Broaden Open Redirect, LFI, and Command Injection native-value/route heuristics, add PUT/PATCH/multipart XXE carriers, and expand Mass Assignment (`POST` JSON) and Broken Auth coverage.
+
 ## [v0.3.3] - 2026-12-06
 
 ### Fixed
@@ -501,7 +514,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - HTML, JSON, Markdown, CSV and SARIF reporting.
 - CWE and OWASP Top 10:2025 report classification.
 
-[Unreleased]: https://github.com/akha-security/akca/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/akha-security/akca/compare/v0.3.4...HEAD
+[v0.3.4]: https://github.com/akha-security/akca/compare/v0.3.3...v0.3.4
 [v0.3.3]: https://github.com/akha-security/akca/compare/v0.3.2...v0.3.3
 [v0.3.2]: https://github.com/akha-security/akca/compare/v0.3.1...v0.3.2
 [v0.3.1]: https://github.com/akha-security/akca/compare/v0.3.0...v0.3.1

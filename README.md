@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/akha-security/akca/actions/workflows/ci.yml"><img src="https://github.com/akha-security/akca/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/akha-security/akca/releases/tag/v0.3.3"><img src="https://img.shields.io/badge/version-v0.3.3-8b5cf6" alt="Version v0.3.3"></a>
+  <a href="https://github.com/akha-security/akca/releases/tag/v0.3.4"><img src="https://img.shields.io/badge/version-v0.3.4-8b5cf6" alt="Version v0.3.4"></a>
   <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.25 or newer"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache License 2.0"></a>
 </p>
@@ -441,13 +441,11 @@ Discovered URLs are retained even when they cannot be visited. A crawl that exha
 
 Unconfigured rate-limit checks produce observations, not vulnerability findings. A configured threshold proof also requires `window_seconds`; if the requests do not fit inside that window, the check is inconclusive. SQLi does not treat a 400 response or arithmetic evaluation alone as proof. New vendor-specific SQL errors in 400/422 responses must pass the replay and control verification path.
 
-## What's new in v0.3.3
+## What's new in v0.3.4
 
-- Keep blocked and inconclusive work distinct from completed assessments, and save module progress atomically when a stage exits.
-- Reject incomplete or mismatched proof, including unsupported XSS confirmations and interrupted SQLi baselines.
-- Isolate browser cookies and omit raw credentials from new module findings and callback evidence.
-- Skip unsafe writes and proxy-incompatible raw transports instead of reporting unverified success.
-- Count declared benchmark fixtures separately from measured outcomes.
+- Preserve raw API keys, secrets, tokens, and full request/response evidence across scanner storage, reports, exports, and logs without automatic masking.
+- Expand SSRF detection to cover POST/PUT/PATCH JSON and form bodies, common URL parameter names, additional metadata/internal markers, and structured internal service responses.
+- Fix 7 false-negative gaps across single-role IDOR, NoSQL delayed timing verification, XSS baseline/4xx/script contexts, per-module Group C/D budgets, Open Redirect/LFI/Command Injection preconditions, XXE PUT/PATCH/multipart carriers, and Mass Assignment/Broken Auth coverage.
 
 See [CHANGELOG.md](CHANGELOG.md) for release details.
 
