@@ -7,6 +7,14 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [v0.3.5] - 2026-12-14
+
+### Fixed
+
+- Remove the `--guest` flag from headless `--dump-dom` invocations in `browserpool.HeadlessRenderer` so Chromium returns post-execution DOM output reliably for browser-backed XSS verification, and honor `AKCA_BROWSER_DISABLE_SANDBOX=1`.
+- Increase browser smoke-test and Windows crawler startup deadlines and configure `AKCA_BROWSER_DISABLE_SANDBOX=1` in CI/quality workflows.
+- Publish synchronized `engine/v0.3.5` Go submodule tags so `go install github.com/akha-security/akca/engine/cmd/akca@latest` installs the current release.
+
 ## [v0.3.4] - 2026-12-13
 
 ### Changed
@@ -514,7 +522,8 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - HTML, JSON, Markdown, CSV and SARIF reporting.
 - CWE and OWASP Top 10:2025 report classification.
 
-[Unreleased]: https://github.com/akha-security/akca/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/akha-security/akca/compare/v0.3.5...HEAD
+[v0.3.5]: https://github.com/akha-security/akca/compare/v0.3.4...v0.3.5
 [v0.3.4]: https://github.com/akha-security/akca/compare/v0.3.3...v0.3.4
 [v0.3.3]: https://github.com/akha-security/akca/compare/v0.3.2...v0.3.3
 [v0.3.2]: https://github.com/akha-security/akca/compare/v0.3.1...v0.3.2

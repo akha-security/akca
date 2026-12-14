@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/akha-security/akca/actions/workflows/ci.yml"><img src="https://github.com/akha-security/akca/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/akha-security/akca/releases/tag/v0.3.4"><img src="https://img.shields.io/badge/version-v0.3.4-8b5cf6" alt="Version v0.3.4"></a>
+  <a href="https://github.com/akha-security/akca/releases/tag/v0.3.5"><img src="https://img.shields.io/badge/version-v0.3.5-8b5cf6" alt="Version v0.3.5"></a>
   <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.25 or newer"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache License 2.0"></a>
 </p>
@@ -441,11 +441,11 @@ Discovered URLs are retained even when they cannot be visited. A crawl that exha
 
 Unconfigured rate-limit checks produce observations, not vulnerability findings. A configured threshold proof also requires `window_seconds`; if the requests do not fit inside that window, the check is inconclusive. SQLi does not treat a 400 response or arithmetic evaluation alone as proof. New vendor-specific SQL errors in 400/422 responses must pass the replay and control verification path.
 
-## What's new in v0.3.4
+## What's new in v0.3.5
 
-- Preserve raw API keys, secrets, tokens, and full request/response evidence across scanner storage, reports, exports, and logs without automatic masking.
-- Expand SSRF detection to cover POST/PUT/PATCH JSON and form bodies, common URL parameter names, additional metadata/internal markers, and structured internal service responses.
-- Fix 7 false-negative gaps across single-role IDOR, NoSQL delayed timing verification, XSS baseline/4xx/script contexts, per-module Group C/D budgets, Open Redirect/LFI/Command Injection preconditions, XXE PUT/PATCH/multipart carriers, and Mass Assignment/Broken Auth coverage.
+- Fix headless Chromium `--dump-dom` rendering by removing the incompatible `--guest` flag and honoring `AKCA_BROWSER_DISABLE_SANDBOX=1` for restricted CI/container runners.
+- Publish matching `engine/v0.3.5` Go submodule tags alongside release tags so `go install github.com/akha-security/akca/engine/cmd/akca@latest` resolves to the latest release.
+- Include all `v0.3.4` unmasked evidence output, expanded SSRF coverage, and 7 false-negative detection fixes with green Linux/Windows CI and quality gates.
 
 See [CHANGELOG.md](CHANGELOG.md) for release details.
 
