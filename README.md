@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/akha-security/akca/actions/workflows/ci.yml"><img src="https://github.com/akha-security/akca/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/akha-security/akca/releases/tag/v0.3.5"><img src="https://img.shields.io/badge/version-v0.3.5-8b5cf6" alt="Version v0.3.5"></a>
+  <a href="https://github.com/akha-security/akca/releases/tag/v0.3.6"><img src="https://img.shields.io/badge/version-v0.3.6-8b5cf6" alt="Version v0.3.6"></a>
   <a href="https://akha-security.github.io/"><img src="https://img.shields.io/badge/docs-akha--security.github.io-0ea5e9" alt="Documentation"></a>
   <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.25 or newer"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache License 2.0"></a>

@@ -4,7 +4,7 @@ import "strings"
 
 const (
 	ProductName  = "AKCA ADVANCED WEB SECURITY SCANNER"
-	Version      = "0.3.5"
+	Version      = "0.3.6"
 	VersionLabel = "v" + Version
 	UserAgent    = ProductName + "/" + Version
 )
