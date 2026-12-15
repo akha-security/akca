@@ -37,6 +37,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
+          check-latest: true
           cache-dependency-path: engine/go.sum
 
       - name: Formatting
@@ -79,6 +80,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.26.x'
+          check-latest: true
           cache-dependency-path: engine/go.sum
 
       - name: Build
