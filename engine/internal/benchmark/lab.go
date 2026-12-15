@@ -552,6 +552,7 @@ func EvaluateQualityGate(scenarios []Scenario, results []Result, cfg GateConfig)
 	synthetic, skipped := false, false
 	var total benchmarkCounts
 	moduleCounts := map[string]benchmarkCounts{}
+	moduleAttemptedPositives := map[string]int{}
 	for _, scenario := range scenarios {
 		result, ok := ledger.outcomes[scenario.ID]
 		if !ok {
@@ -559,6 +560,9 @@ func EvaluateQualityGate(scenarios []Scenario, results []Result, cfg GateConfig)
 		}
 		synthetic = synthetic || result.Synthetic
 		skipped = skipped || result.Skipped
+		if scenario.Vulnerable && !result.Skipped {
+			moduleAttemptedPositives[scenario.VulnClass]++
+		}
 		countBenchmarkOutcome(&total, moduleCounts, scenario, result)
 	}
 	metrics := total.metrics()
@@ -597,7 +601,8 @@ func EvaluateQualityGate(scenarios []Scenario, results []Result, cfg GateConfig)
 		if m.Samples.Precision > 0 && m.Precision < cfg.MinimumModulePrecision {
 			report.Violations = append(report.Violations, "module:"+name+" precision below required threshold")
 		}
-		if m.Samples.Recall > 0 && m.Recall < cfg.MinimumModuleRecall {
+		if m.Samples.Recall > 0 && m.Recall < cfg.MinimumModuleRecall &&
+			(!cfg.AllowSkippedCapabilities || moduleAttemptedPositives[name] > 0) {
 			report.Violations = append(report.Violations, "module:"+name+" recall below required threshold")
 		}
 	}
