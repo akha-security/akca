@@ -3,7 +3,7 @@ stages:
 
 akca_authorized_dast:
   stage: dast
-  image: golang:1.25
+  image: golang:1.26
   timeout: 1h
   rules:
     - if: '$AKCA_AUTHORIZED == "true" && $AKCA_TARGET =~ /^https?:\/\//'

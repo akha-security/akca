@@ -6,16 +6,18 @@ pipeline {
   }
   parameters {
     string(name: 'AKCA_TARGET', defaultValue: '', description: 'Explicitly authorized http(s) target')
+    string(name: 'AKCA_MODE', defaultValue: 'full', description: 'Scan mode (full, passive, sql, xss, api, auth, etc.)')
     booleanParam(name: 'AKCA_AUTHORIZED', defaultValue: false, description: 'I confirm authorization to scan')
   }
   stages {
-    stage('Authorized Akca DAST') {
+    stage('Authorized AKCA DAST') {
       when {
         expression { params.AKCA_AUTHORIZED && params.AKCA_TARGET ==~ /^https?:\/\/.+/ }
       }
       steps {
         withEnv([
           "AKCA_TARGET=${params.AKCA_TARGET}",
+          "AKCA_MODE=${params.AKCA_MODE}",
           'AKCA_AUTHORIZED=true',
           'AKCA_REPORT_PATH=akca-results.sarif',
           'AKCA_RATE_LIMIT=10',

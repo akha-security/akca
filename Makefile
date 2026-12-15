@@ -1,4 +1,4 @@
-.PHONY: build build-linux build-windows build-api build-policy test benchmark benchmark-release quality clean
+.PHONY: build build-linux build-windows build-api build-policy docker-build test benchmark benchmark-release quality clean
 
 # Yerel isletim sisteminize gore derler (Windows'ta akca.exe, Linux/macOS'ta akca olusturur)
 build:
@@ -17,6 +17,9 @@ build-api:
 
 build-policy:
 	cd engine && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o ../akca-policy ./cmd/akca-policy
+
+docker-build:
+	docker build -t akca:latest .
 
 test:
 	cd engine && go test ./... -short

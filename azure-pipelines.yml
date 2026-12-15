@@ -20,9 +20,9 @@ jobs:
     steps:
       - task: GoTool@0
         inputs:
-          version: "1.25.0"
+          version: "1.26.12"
       - bash: bash scripts/ci-scan.sh
-        displayName: Run authorized Akca DAST
+        displayName: Run authorized AKCA DAST
         env:
           AKCA_TARGET: ${{ parameters.target }}
           AKCA_AUTHORIZED: "true"

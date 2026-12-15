@@ -15,6 +15,7 @@ case "${AKCA_TARGET:-}" in
 esac
 
 AKCA_REPORT_PATH="${AKCA_REPORT_PATH:-akca-results.sarif}"
+AKCA_MODE="${AKCA_MODE:-full}"
 AKCA_RATE_LIMIT="${AKCA_RATE_LIMIT:-10}"
 AKCA_CONCURRENCY="${AKCA_CONCURRENCY:-8}"
 AKCA_SCAN_ID="${AKCA_SCAN_ID:-akca-ci-${CI_PIPELINE_ID:-${GITHUB_RUN_ID:-${BUILD_NUMBER:-local}}}}"
@@ -24,13 +25,20 @@ if [[ ! -x "./akca" ]]; then
   CGO_ENABLED=0 go -C engine build -buildvcs=false -trimpath -o ../akca ./cmd/akca
 fi
 
-./akca \
-  --url "${AKCA_TARGET}" \
-  --format sarif \
-  --output "${AKCA_REPORT_PATH}" \
-  --scan-id "${AKCA_SCAN_ID}" \
-  --rate-limit "${AKCA_RATE_LIMIT}" \
+scan_args=(
+  --url "${AKCA_TARGET}"
+  --mode "${AKCA_MODE}"
+  --format sarif
+  --output "${AKCA_REPORT_PATH}"
+  --scan-id "${AKCA_SCAN_ID}"
+  --rate-limit "${AKCA_RATE_LIMIT}"
   --concurrency "${AKCA_CONCURRENCY}"
+)
+if [[ -n "${AKCA_NOTIFY_WEBHOOK:-}" ]]; then
+  scan_args+=(--notify-webhook "${AKCA_NOTIFY_WEBHOOK}" --notify-type "${AKCA_NOTIFY_TYPE:-generic}")
+fi
+
+./akca "${scan_args[@]}"
 
 test -s "${AKCA_REPORT_PATH}"
 
