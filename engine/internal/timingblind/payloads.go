@@ -10,10 +10,11 @@ import (
 
 var (
 	pgSleepControlRe    = regexp.MustCompile(`(?i)pg_sleep\(\s*\d+\s*\)`)
-	sleepControlRe      = regexp.MustCompile(`(?i)(?:sleep|dbms_lock\.sleep)\(\s*\d+\s*\)`)
+	sleepControlRe      = regexp.MustCompile(`(?i)(?:\bsleep|dbms_lock\.sleep)\(\s*\d+\s*\)`)
 	waitforControlRe    = regexp.MustCompile(`(?i)waitfor\s+delay\s+'\d+:\d+:\d+'`)
 	benchmarkControlRe  = regexp.MustCompile(`(?i)benchmark\(\s*\d+\s*,`)
 	randomblobControlRe = regexp.MustCompile(`(?i)randomblob\(\s*\d+\s*\)`)
+	dbmsPipeControlRe   = regexp.MustCompile(`(?i)dbms_pipe\.receive_message\(\s*'[^']*'\s*,\s*\d+\s*\)`)
 	xorNowPredicateRe   = regexp.MustCompile(`(?i)now\(\)\s*=\s*sysdate\(\)`)
 )
 
@@ -119,6 +120,7 @@ func SQLiMatchedZeroDelayPayload(originalValue, dbHint string) payloadgen.Payloa
 	value = waitforControlRe.ReplaceAllString(value, "WAITFOR DELAY '0:0:0'")
 	value = benchmarkControlRe.ReplaceAllString(value, "BENCHMARK(1,")
 	value = randomblobControlRe.ReplaceAllString(value, "randomblob(1)")
+	value = dbmsPipeControlRe.ReplaceAllString(value, "DBMS_PIPE.RECEIVE_MESSAGE('a',0)")
 	if strings.Contains(value, "sleep(5000)") {
 		value = strings.ReplaceAll(value, "sleep(5000)", "sleep(0)")
 	}
@@ -157,7 +159,7 @@ func IsTimeDelayPayload(value, expectedSignal string) bool {
 	}
 	for _, marker := range []string{
 		"sleep(", "pg_sleep", "waitfor delay", "benchmark(", "dbms_lock.sleep",
-		"randomblob", ";sleep", "ping -n",
+		"dbms_pipe.receive_message", "randomblob", ";sleep", "ping -n",
 	} {
 		if strings.Contains(v, marker) {
 			return true
@@ -182,6 +184,8 @@ func RewriteSleepDuration(value string, sleepSec int) string {
 		{"'0:0:5'", fmt.Sprintf("'0:0:%d'", sleepSec)},
 		{"'0:0:30'", fmt.Sprintf("'0:0:%d'", sleepSec*6)},
 		{"DBMS_LOCK.SLEEP(5)", fmt.Sprintf("DBMS_LOCK.SLEEP(%d)", sleepSec)},
+		{"RECEIVE_MESSAGE('a',5)", fmt.Sprintf("RECEIVE_MESSAGE('a',%d)", sleepSec)},
+		{"randomblob(100000000)", fmt.Sprintf("randomblob(%d)", sleepSec*20_000_000)},
 		{";sleep 5", fmt.Sprintf(";sleep %d", sleepSec)},
 		{"ping -n 5", fmt.Sprintf("ping -n %d", sleepSec+1)},
 	}

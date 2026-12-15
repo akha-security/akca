@@ -12,6 +12,7 @@ import (
 )
 
 type Config struct {
+	AllowIncompleteScans    bool           `json:"allow_incomplete_scans,omitempty"`
 	FailOnNewSeverities     []string       `json:"fail_on_new_severities"`
 	MaxConfirmedBySeverity  map[string]int `json:"max_confirmed_by_severity,omitempty"`
 	MaxNewEndpoints         int            `json:"max_new_endpoints"`
@@ -57,6 +58,14 @@ func Evaluate(db *storage.DB, currentScanID, previousScanID string, cfg Config) 
 	if db == nil || strings.TrimSpace(currentScanID) == "" {
 		return Evaluation{}, fmt.Errorf("policy storage and current scan id are required")
 	}
+	status, err := db.ScanStatus(currentScanID)
+	if err != nil {
+		return Evaluation{}, fmt.Errorf("current scan is unavailable: %w", err)
+	}
+	coverage, err := db.CoverageEventCounts(currentScanID)
+	if err != nil {
+		return Evaluation{}, err
+	}
 	currentRecords, err := db.ListFindings(currentScanID, 100000, 0)
 	if err != nil {
 		return Evaluation{}, err
@@ -79,6 +88,9 @@ func Evaluate(db *storage.DB, currentScanID, previousScanID string, cfg Config) 
 			CurrentConfirmed: countSeverity(current), PreviousConfirmed: countSeverity(previous),
 			Delta: map[string]int{},
 		},
+	}
+	if !cfg.AllowIncompleteScans && (status != "completed" || coverage.Gaps > 0) {
+		evaluation.Violations = append(evaluation.Violations, fmt.Sprintf("scan is not fully assessed: status=%s coverage_gaps=%d", status, coverage.Gaps))
 	}
 	for _, severity := range []string{"critical", "high", "medium", "low", "info"} {
 		evaluation.Trend.Delta[severity] = evaluation.Trend.CurrentConfirmed[severity] -

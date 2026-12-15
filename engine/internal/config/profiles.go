@@ -85,6 +85,7 @@ func ApplyScanProfile(cfg ScanConfig) ScanConfig {
 		cfg.EnableSecondOrderTracking = false
 		cfg.EnableHeadlessCrawler = false
 		cfg.EnableWAFBypassHeaders = false
+		cfg.EnableSSTISandboxBypass = false
 		cfg.WAFPayloadMode = WAFPayloadOff
 	}
 	restrictPHP2ShellDiscovery(&cfg)

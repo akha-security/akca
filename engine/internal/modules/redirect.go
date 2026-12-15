@@ -25,14 +25,34 @@ func (r *Runner) runOpenRedirect(ctx context.Context, target ScanTarget) []Modul
 	}
 	probes := []struct{ value, signal string }{
 		{"https://evil.example/akca", "parameter_redirect"},
+		{"http://evil.example/akca", "http_parameter_redirect"},
 		{"//evil.example/akca", "protocol_relative"},
 		{"///evil.example/akca", "triple_slash_protocol_relative"},
-		{"/\\evil.example", "path_confusion"},
+		{"////evil.example/akca", "quad_slash_protocol_relative"},
+		{"%2f%2fevil.example/akca", "encoded_protocol_relative"},
+		{"%09//evil.example/akca", "tab_protocol_relative"},
+		{`/\evil.example`, "path_confusion"},
+		{`\/evil.example`, "backslash_slash_confusion"},
+		{`\\evil.example/akca`, "double_backslash_protocol_relative"},
+		{`https:\\evil.example\akca`, "backslash_scheme"},
+		{"/\tevil.example/akca", "tab_slash_bypass"},
+		{"https://evil.example?@trusted.local/", "query_at_authority_confusion"},
+		{"https://evil.example#@trusted.local/", "fragment_at_authority_confusion"},
+		{"https://evil.example%2f@trusted.local/", "encoded_slash_userinfo_confusion"},
 		{"https:evil.example", "scheme_relative_colon"},
 		{"https:/evil.example", "single_slash_scheme"},
+		{"HTTPS://evil.example/akca", "uppercase_scheme_bypass"},
 		{"@evil.example", "userinfo_confusion"},
 		{"javascript:alert(1)", "javascript_uri"},
 		{"data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==", "data_uri"},
+	}
+	if parsedTarget, parseErr := url.Parse(target.EndpointURL); parseErr == nil {
+		if host := strings.ToLower(strings.TrimSpace(parsedTarget.Hostname())); host != "" && host != "evil.example" {
+			probes = append(probes,
+				struct{ value, signal string }{"https://" + host + ".evil.example/akca", "subdomain_prefix_bypass"},
+				struct{ value, signal string }{"https://" + host + "@evil.example/akca", "userinfo_host_bypass"},
+			)
+		}
 	}
 	for _, pr := range probes {
 		rr, err := r.probe(ctx, target, pr.value)
@@ -80,7 +100,8 @@ func redirectDestinationIsCanary(location string) bool {
 	case "data":
 		return strings.EqualFold(location, "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==")
 	case "http", "https":
-		return strings.EqualFold(strings.TrimSuffix(u.Hostname(), "."), "evil.example")
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		return host == "evil.example" || strings.HasSuffix(host, ".evil.example")
 	default:
 		return false
 	}
@@ -95,13 +116,13 @@ func (r *Runner) runHostHeader(ctx context.Context, target ScanTarget) []ModuleF
 	baseline, _ := r.cachedEmptyHeaderProbe(ctx, target)
 	headers := map[string]string{"Host": "evil.akca.local", "X-Forwarded-Host": "evil.akca.local"}
 	rr, err := r.probeWithHeaders(ctx, target, "", headers)
-	if err != nil {
-		return nil
-	}
-	if hostHeaderSignal(rr.Response.Body, baseline.Response.Body) {
+	if err == nil && hostHeaderSignal(rr.Response.Body, baseline.Response.Body) {
 		p := defaultPayload("host_header", "password_reset_poison", "evil.akca.local", "host_reflection")
 		f := r.verifyAndBuild(ctx, "host_header", target, p, baseline, rr, "host_injection", false, false, "", "")
 		r.recordFinding(ctx, &out, f, "host_header", "host_injection")
+	}
+	if len(out) == 0 {
+		out = append(out, r.runHostPoisoningAs(ctx, target, "host_header")...)
 	}
 	return out
 }

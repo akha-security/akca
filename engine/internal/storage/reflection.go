@@ -26,12 +26,7 @@ type ParameterTarget struct {
 func (db *DB) ListParameterTargets(scanID string, limit int) ([]ParameterTarget, error) {
 	baseQuery := `
 SELECT e.url, e.method, p.name, p.location,
-       COALESCE(json_extract(e.discovery_trail_json, '$.request_template.body'), ''),
-       COALESCE(json_extract(e.discovery_trail_json, '$.request_template.content_type'), ''),
-       COALESCE(json_extract(e.discovery_trail_json, '$.request_template.headers'), '{}'),
-       COALESCE(json_extract(e.discovery_trail_json, '$.request_template.response_status'), 0),
-       COALESCE(json_extract(e.discovery_trail_json, '$.request_template.response_headers'), '{}'),
-       COALESCE(json_extract(e.discovery_trail_json, '$.request_template.response_body'), '')
+       COALESCE(e.discovery_trail_json, '')
 FROM parameters p
 JOIN endpoints e ON e.id = p.endpoint_id
 WHERE e.scan_id = ?
@@ -52,13 +47,24 @@ ORDER BY p.priority DESC, p.id ASC`
 	out := make([]ParameterTarget, 0, limit)
 	for rows.Next() {
 		var t ParameterTarget
-		var headersJSON string
-		var responseHeadersJSON string
-		if err := rows.Scan(&t.EndpointURL, &t.Method, &t.Parameter, &t.Location, &t.BodyTemplate, &t.ContentType, &headersJSON, &t.ResponseStatus, &responseHeadersJSON, &t.ResponseBody); err != nil {
+		var trailJSON string
+		if err := rows.Scan(&t.EndpointURL, &t.Method, &t.Parameter, &t.Location, &trailJSON); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(headersJSON), &t.Headers)
-		_ = json.Unmarshal([]byte(responseHeadersJSON), &t.ResponseHeaders)
+		trailJSON, err = db.openDiscoveryTrail(trailJSON)
+		if err != nil {
+			return nil, err
+		}
+		var doc struct {
+			Template DiscoveryRequestTemplate `json:"request_template"`
+		}
+		if trailJSON != "" {
+			if err := json.Unmarshal([]byte(trailJSON), &doc); err != nil {
+				return nil, err
+			}
+		}
+		t.BodyTemplate, t.ContentType, t.Headers = doc.Template.Body, doc.Template.ContentType, doc.Template.Headers
+		t.ResponseStatus, t.ResponseHeaders, t.ResponseBody = doc.Template.ResponseStatus, doc.Template.ResponseHeaders, doc.Template.ResponseBody
 		out = append(out, t)
 	}
 	return out, rows.Err()

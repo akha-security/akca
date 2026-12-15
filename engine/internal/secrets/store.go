@@ -117,27 +117,35 @@ func loadOrCreateDiskKey(dataDir string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode disk master key: %w", err)
 	}
-	f, err := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if os.IsExist(err) {
-		return readKey()
-	}
+	// Publish only a complete key. O_EXCL on the final path exposes an empty
+	// file to concurrent scanners between creation and Write/Sync.
+	f, err := os.CreateTemp(filepath.Dir(keyPath), ".master-key-*")
 	if err != nil {
 		return nil, fmt.Errorf("create disk master key: %w", err)
 	}
-	written := false
+	tempPath := f.Name()
 	defer func() {
 		_ = f.Close()
-		if !written {
-			_ = os.Remove(keyPath)
-		}
+		_ = os.Remove(tempPath)
 	}()
+	if err := f.Chmod(0o600); err != nil {
+		return nil, err
+	}
 	if _, err := f.Write(encodedKey); err != nil {
 		return nil, fmt.Errorf("write disk master key: %w", err)
 	}
 	if err := f.Sync(); err != nil {
 		return nil, fmt.Errorf("sync disk master key: %w", err)
 	}
-	written = true
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	// Linking is atomic and never replaces another process's key.
+	if err := os.Link(tempPath, keyPath); os.IsExist(err) {
+		return readKey()
+	} else if err != nil {
+		return nil, fmt.Errorf("publish disk master key: %w", err)
+	}
 	return key, nil
 }
 

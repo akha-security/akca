@@ -79,11 +79,13 @@ var requiredTables = []string{
 }
 
 type DB struct {
-	conn *sql.DB
+	conn             *sql.DB
+	privateDir       string
+	privateEphemeral bool
 }
 
 func Open(path string) (*DB, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
 	conn, err := sql.Open("sqlite", path)
@@ -112,11 +114,28 @@ func Open(path string) (*DB, error) {
 	// WAL improves read/write concurrency; best-effort since some filesystems
 	// (network/synced folders) reject it.
 	_, _ = conn.Exec(`PRAGMA journal_mode = WAL;`)
-	return &DB{conn: conn}, nil
+	privateDir := filepath.Dir(path)
+	ephemeral := path == ":memory:" || strings.Contains(path, "mode=memory")
+	if ephemeral {
+		privateDir, err = os.MkdirTemp("", "akca-memory-evidence-")
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	}
+	return &DB{conn: conn, privateDir: privateDir, privateEphemeral: ephemeral}, nil
 }
 
 func (db *DB) Close() error {
-	return db.conn.Close()
+	err := db.conn.Close()
+	if db.privateEphemeral {
+		// Remove only the exact files owned by this ephemeral database. Never
+		// recursively delete a caller-selected database or credential directory.
+		_ = os.Remove(filepath.Join(db.privateDir, "secrets", "master.key"))
+		_ = os.Remove(filepath.Join(db.privateDir, "secrets"))
+		_ = os.Remove(db.privateDir)
+	}
+	return err
 }
 
 func (db *DB) Conn() *sql.DB {

@@ -117,8 +117,7 @@ func TestDuplicateCandidateRetainsCapturedRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(endpoints) != 1 || endpoints[0].RequestTemplate.Body != template.Body ||
-		endpoints[0].RequestTemplate.Headers["Authorization"] != "" {
+	if len(endpoints) != 1 || endpoints[0].RequestTemplate.Body != template.Body || endpoints[0].RequestTemplate.Headers["Authorization"] != "Bearer test" {
 		t.Fatalf("captured request lost: %+v", endpoints)
 	}
 	if c.q.Len() != 0 {

@@ -19,7 +19,7 @@ func taxonomyFor(vulnClass, signal string) ([]string, []string) {
 	switch {
 	case match("sqli"):
 		return []string{"CWE-89"}, []string{"A05:2025 Injection"}
-	case match("xss", "csti"):
+	case match("xss", "csti", "dom_taint"):
 		return []string{"CWE-79"}, []string{"A05:2025 Injection"}
 	case match("command_injection", "server_side_js_injection"):
 		return []string{"CWE-78"}, []string{"A05:2025 Injection"}
@@ -41,7 +41,7 @@ func taxonomyFor(vulnClass, signal string) ([]string, []string) {
 		return []string{"CWE-326"}, []string{"A04:2025 Cryptographic Failures"}
 	case match("cookie_security", "sensitive_data", "secret_exposure"):
 		return []string{"CWE-319"}, []string{"A04:2025 Cryptographic Failures"}
-	case match("broken_auth", "improper_auth", "account_enum", "account_recovery", "jwt", "oauth", "session_lifecycle"):
+	case match("broken_auth", "improper_auth", "account_enum", "account_recovery", "jwt", "oauth", "saml_security", "session_lifecycle"):
 		return []string{"CWE-287"}, []string{"A07:2025 Authentication Failures"}
 	case match("insecure_deserialization"):
 		return []string{"CWE-502"}, []string{"A08:2025 Software or Data Integrity Failures"}

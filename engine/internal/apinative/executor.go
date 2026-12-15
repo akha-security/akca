@@ -26,12 +26,14 @@ type ReplayResult struct {
 }
 
 type ReplaySummary struct {
-	Attempted         int            `json:"attempted"`
-	Succeeded         int            `json:"succeeded"`
-	SkippedUnsafe     int            `json:"skipped_unsafe"`
-	DependenciesBound int            `json:"dependencies_bound"`
-	DependenciesFound int            `json:"dependencies_found"`
-	Results           []ReplayResult `json:"results"`
+	TransportCompleted int            `json:"transport_completed"`
+	Rejected           int            `json:"rejected"`
+	Attempted          int            `json:"attempted"`
+	Succeeded          int            `json:"succeeded"`
+	SkippedUnsafe      int            `json:"skipped_unsafe"`
+	DependenciesBound  int            `json:"dependencies_bound"`
+	DependenciesFound  int            `json:"dependencies_found"`
+	Results            []ReplayResult `json:"results"`
 }
 
 // ReplayReadOnly executes imported read-only operations in definition order.
@@ -75,6 +77,13 @@ func ReplayReadOnly(ctx context.Context, inventory Inventory, baseURL string, do
 		}
 		response := rr.Response
 		result.Response = &response
+		summary.TransportCompleted++
+		if response.StatusCode < 200 || response.StatusCode >= 300 {
+			summary.Rejected++
+			result.Error = fmt.Sprintf("API operation rejected: HTTP %d", response.StatusCode)
+			summary.Results = append(summary.Results, result)
+			continue
+		}
 		if response.StatusCode >= 200 && response.StatusCode < 400 && strings.TrimSpace(response.Body) != "" {
 			if extracted, observeErr := graph.Observe(operation.ID, []byte(response.Body)); observeErr == nil {
 				result.Extracted = extracted

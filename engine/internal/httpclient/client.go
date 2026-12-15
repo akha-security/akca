@@ -73,12 +73,15 @@ func StampExchange(rr *RequestResponse) {
 
 type Client struct {
 	healthyProbe                       map[string]string
+	hostBaseURL                        map[string]string
 	recoveryAttempted                  map[string]bool
 	httpClient                         *http.Client
+	baseTransport                      http.RoundTripper
 	scope                              *scope.Engine
 	limiter                            *ratelimit.Limiter
 	cfg                                config.ScanConfig
 	sessionMu                          sync.RWMutex
+	credentialOrigin                   string
 	browserDomainMu                    sync.RWMutex
 	browserDomains                     map[string]struct{}
 	uaMu                               sync.Mutex
@@ -87,6 +90,10 @@ type Client struct {
 	hostBlocks                         map[string]int
 	hostHealthy                        map[string]int
 	blockedUntil                       map[string]time.Time
+	activeWAFHits                      map[string]int
+	lastBanProbe                       map[string]time.Time
+	ipBanned                           map[string]bool
+	banProbeActive                     map[string]bool
 	trafficMu                          sync.Mutex
 	globalLimit, hostLimit, activeHTTP int
 	activeHosts                        map[string]int
@@ -174,9 +181,15 @@ func New(cfg config.ScanConfig, scopeEngine *scope.Engine, limiter *ratelimit.Li
 		scope:          scopeEngine,
 		limiter:        limiter,
 		cfg:            cfg,
+		baseTransport:  transport,
+		hostBaseURL:    make(map[string]string),
 		hostBlocks:     make(map[string]int),
 		hostHealthy:    make(map[string]int),
 		blockedUntil:   make(map[string]time.Time),
+		activeWAFHits:  make(map[string]int),
+		lastBanProbe:   make(map[string]time.Time),
+		ipBanned:       make(map[string]bool),
+		banProbeActive: make(map[string]bool),
 		browserDomains: make(map[string]struct{}),
 		globalLimit:    cfg.MaxConcurrency, hostLimit: cfg.PerHostConcurrency,
 	}
@@ -284,7 +297,8 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, hea
 	if err != nil {
 		return RequestResponse{}, err
 	}
-	if err := c.waitForHostCircuit(ctx, u.Hostname()); err != nil {
+	c.recordHostBase(u)
+	if err := c.waitForHostCircuit(ctx, originKey(u)); err != nil {
 		return RequestResponse{}, err
 	}
 
@@ -348,6 +362,13 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, hea
 				}
 			}
 		}
+		if !c.credentialsAllowed(req.URL) {
+			for name := range req.Header {
+				if isAuthenticationHeader(name) {
+					req.Header.Del(name)
+				}
+			}
+		}
 		if req.Header.Get("Accept") == "" {
 			req.Header.Set("Accept", "*/*")
 		}
@@ -384,26 +405,28 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, hea
 		// but future requests on this host/limiter are slowed down.
 		if resp.StatusCode == http.StatusTooManyRequests {
 			if !expectsRateLimitResponse(ctx) {
-				c.limiter.SetWAFSlowDown(5.0)
+				if c.limiter != nil {
+					c.limiter.SetWAFSlowDown(5.0)
+				}
 				// Many WAFs omit Retry-After. Treat the first unexpected 429 as a real
 				// host-pressure signal instead of letting queued workers continue.
 				cooldown := retryAfterDuration(resp.Header.Get("Retry-After"), 30*time.Second)
 				if cooldown < 30*time.Second {
 					cooldown = 30 * time.Second
 				}
-				c.recordHostBlock(u.Hostname(), cooldown)
+				c.markIPBanned(originKey(u), cooldown)
 			}
 			break
 		}
 
 		if resp.StatusCode >= 520 && resp.StatusCode <= 527 {
-			c.recordHostBlock(u.Hostname(), 15*time.Second)
+			c.recordHostBlock(originKey(u), 15*time.Second)
 			c.limiter.SetWAFSlowDown(3.0)
-			if !isSafeMethod(method) || attempt == 2 || c.discoveryDeferred(ctx, u.Hostname()) {
+			if !isSafeMethod(method) || attempt == 2 || c.discoveryDeferred(ctx, originKey(u)) {
 				break
 			}
 			resp.Body.Close()
-			if err := c.waitForHostCircuit(ctx, u.Hostname()); err != nil {
+			if err := c.waitForHostCircuit(ctx, originKey(u)); err != nil {
 				return RequestResponse{}, err
 			}
 
@@ -433,17 +456,32 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, hea
 		respBody = respBody[:maxBodyBytes]
 		bodyTruncated = true
 	}
+	// A clean verification probe needs its own admission slot.
+	_ = resp.Body.Close()
 	wafBlocked := activeWAFBlockResponse(resp.StatusCode, resp.Header, string(respBody))
 	if resp.StatusCode != http.StatusTooManyRequests && wafBlocked {
-		c.limiter.SetWAFSlowDown(5.0)
 		cooldown := retryAfterDuration(resp.Header.Get("Retry-After"), 30*time.Second)
 		if cooldown < 30*time.Second {
 			cooldown = 30 * time.Second
 		}
-		c.recordHostBlock(u.Hostname(), cooldown)
-	} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if c.recordSuccessfulRequest(u.Hostname(), method, rawURL) {
-			c.limiter.DecayWAFSlowDown(0.10)
+		if isActiveScan(ctx) {
+			// During active payload testing, a WAF 403 usually blocks only the
+			// attack string. Verify against a clean request before parking the host.
+			c.handleActiveWAFBlock(ctx, u, cooldown)
+		} else {
+			if c.limiter != nil {
+				c.limiter.SetWAFSlowDown(5.0)
+			}
+			c.recordHostBlock(originKey(u), cooldown)
+		}
+	} else {
+		if isActiveScan(ctx) {
+			c.resetActiveWAFHits(originKey(u))
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if c.recordSuccessfulRequest(originKey(u), method, rawURL) && c.limiter != nil {
+				c.limiter.DecayWAFSlowDown(0.10)
+			}
 		}
 	}
 
@@ -490,6 +528,9 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, hea
 		},
 	}
 	StampExchange(&rr)
+	if c.cfg.RedactionEnabled {
+		rr = Redact(rr)
+	}
 	return rr, nil
 }
 
@@ -570,12 +611,35 @@ func (c *Client) circuitOpen(host string) (time.Time, bool) {
 func (c *Client) waitForHostCircuit(ctx context.Context, host string) error {
 	const recheckInterval = 250 * time.Millisecond
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if c.cfg.RequestBudget > 0 && c.networkAttempts.Load() >= int64(c.cfg.RequestBudget) {
+			return fmt.Errorf("global request budget exhausted after %d requests", c.cfg.RequestBudget)
+		}
 		if c.discoveryDeferred(ctx, host) {
 			return ErrHostDeferred
 		}
 		until, blocked := c.circuitOpen(host)
 		if !blocked {
-			return nil
+			if !c.isIPBanned(host) {
+				return nil
+			}
+			lifted, err := c.tryVerifyBanLifted(ctx, host)
+			if err != nil {
+				return err
+			}
+			if lifted {
+				return nil
+			}
+			timer := time.NewTimer(recheckInterval)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			continue
 		}
 		wait := time.Until(until)
 		if wait <= 0 {
@@ -652,7 +716,230 @@ func (c *Client) clearHostBlocks(host string) {
 	delete(c.hostHealthy, host)
 	delete(c.blockedUntil, host)
 	delete(c.recoveryAttempted, host)
+	delete(c.ipBanned, host)
+	delete(c.activeWAFHits, host)
 	c.blockMu.Unlock()
+}
+
+func (c *Client) recordHostBase(u *url.URL) {
+	if u == nil || originKey(u) == "" {
+		return
+	}
+	host := originKey(u)
+	clean := *u
+	clean.RawQuery, clean.Fragment, clean.RawFragment, clean.User = "", "", "", nil
+	base := clean.String()
+	c.blockMu.Lock()
+	if c.hostBaseURL == nil {
+		c.hostBaseURL = make(map[string]string)
+	}
+	if c.hostBaseURL[host] == "" {
+		c.hostBaseURL[host] = base
+	}
+	c.blockMu.Unlock()
+}
+
+func (c *Client) cleanProbeURL(host string) string {
+	c.blockMu.Lock()
+	defer c.blockMu.Unlock()
+	if c.healthyProbe != nil && c.healthyProbe[host] != "" {
+		return c.healthyProbe[host]
+	}
+	if c.hostBaseURL != nil && c.hostBaseURL[host] != "" {
+		return c.hostBaseURL[host]
+	}
+	if host == "" {
+		return ""
+	}
+	return ""
+}
+
+func (c *Client) resetActiveWAFHits(host string) {
+	if host == "" {
+		return
+	}
+	c.blockMu.Lock()
+	if c.activeWAFHits != nil {
+		delete(c.activeWAFHits, host)
+	}
+	c.blockMu.Unlock()
+}
+
+func (c *Client) isIPBanned(host string) bool {
+	c.blockMu.Lock()
+	defer c.blockMu.Unlock()
+	return c.ipBanned[host]
+}
+
+func (c *Client) markIPBanned(host string, cooldown time.Duration) {
+	c.blockMu.Lock()
+	if c.ipBanned == nil {
+		c.ipBanned = make(map[string]bool)
+	}
+	c.ipBanned[host] = true
+	c.blockMu.Unlock()
+	c.recordHostBlock(host, cooldown)
+}
+
+func (c *Client) handleActiveWAFBlock(ctx context.Context, u *url.URL, cooldown time.Duration) {
+	if u == nil {
+		return
+	}
+	host := originKey(u)
+	if host == "" {
+		return
+	}
+	c.blockMu.Lock()
+	if c.ipBanned[host] {
+		c.blockMu.Unlock()
+		return
+	}
+	if c.activeWAFHits == nil {
+		c.activeWAFHits = make(map[string]int)
+	}
+	if c.lastBanProbe == nil {
+		c.lastBanProbe = make(map[string]time.Time)
+	}
+	if c.banProbeActive == nil {
+		c.banProbeActive = make(map[string]bool)
+	}
+	c.activeWAFHits[host]++
+	if c.activeWAFHits[host] < 5 || time.Since(c.lastBanProbe[host]) < 15*time.Second || c.banProbeActive[host] {
+		c.blockMu.Unlock()
+		return
+	}
+	c.activeWAFHits[host] = 0
+	c.lastBanProbe[host] = time.Now()
+	c.banProbeActive[host] = true
+	c.blockMu.Unlock()
+
+	defer func() {
+		c.blockMu.Lock()
+		delete(c.banProbeActive, host)
+		c.blockMu.Unlock()
+	}()
+
+	probeURL := c.cleanProbeURL(host)
+	if probeURL == "" {
+		return
+	}
+	_, banned, err := c.probeHostClean(ctx, probeURL)
+	if err == nil && banned {
+		if c.limiter != nil {
+			c.limiter.SetWAFSlowDown(5.0)
+		}
+		c.markIPBanned(host, cooldown)
+	}
+}
+
+func (c *Client) tryVerifyBanLifted(ctx context.Context, host string) (bool, error) {
+	c.blockMu.Lock()
+	if !c.ipBanned[host] {
+		c.blockMu.Unlock()
+		return true, nil
+	}
+	if c.banProbeActive == nil {
+		c.banProbeActive = make(map[string]bool)
+	}
+	if c.banProbeActive[host] {
+		c.blockMu.Unlock()
+		return false, nil
+	}
+	c.banProbeActive[host] = true
+	c.blockMu.Unlock()
+
+	defer func() {
+		c.blockMu.Lock()
+		delete(c.banProbeActive, host)
+		c.blockMu.Unlock()
+	}()
+
+	probeURL := c.cleanProbeURL(host)
+	if probeURL == "" {
+		return false, ErrOutsideScope
+	}
+	_, banned, err := c.probeHostClean(ctx, probeURL)
+	if err != nil {
+		return false, err
+	}
+	if banned {
+		c.markIPBanned(host, 30*time.Second)
+		return false, nil
+	}
+	c.clearHostBlocks(host)
+	if c.limiter != nil {
+		c.limiter.ResetWAFSlowDown()
+	}
+	return true, nil
+}
+
+func (c *Client) probeHostClean(ctx context.Context, probeURL string) (status int, banned bool, err error) {
+	if c.scope == nil || !c.scope.IsInScope(probeURL) {
+		return 0, false, ErrOutsideScope
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		return 0, false, err
+	}
+	c.sessionMu.RLock()
+	customHeaders := cloneStringMap(c.cfg.CustomHeaders)
+	sessionCookies := cloneStringMap(c.cfg.SessionCookies)
+	c.sessionMu.RUnlock()
+	for k, v := range MergeHeaders(nil, customHeaders) {
+		setRequestHeader(req, k, v)
+	}
+	for k, v := range sessionCookies {
+		req.AddCookie(&http.Cookie{Name: k, Value: v})
+	}
+	if !c.credentialsAllowed(req.URL) {
+		for name := range req.Header {
+			if isAuthenticationHeader(name) {
+				req.Header.Del(name)
+			}
+		}
+	}
+	if req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", "*/*")
+	}
+	if req.Header.Get("Accept-Language") == "" {
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	}
+	if _, explicit := req.Header["User-Agent"]; !explicit {
+		req.Header.Set("User-Agent", c.pickUserAgent())
+	}
+	rt := c.baseTransport
+	if rt == nil && c.httpClient != nil {
+		if wt, ok := c.httpClient.Transport.(*WireTransport); ok && wt.base != nil {
+			rt = wt.base
+		} else {
+			rt = c.httpClient.Transport
+		}
+	}
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	wire := NewWireTransport(rt, c.limiter, &c.networkAttempts, c.cfg.RequestBudget)
+	// Deliberately omit hostGate: this is the operation that verifies the ban.
+	wire.admit = c.acquireHTTP
+	probeClient := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: wire,
+	}
+	if c.httpClient != nil {
+		probeClient.CheckRedirect = c.httpClient.CheckRedirect
+	}
+	resp, err := probeClient.Do(req)
+	if err != nil {
+		return 0, false, err
+	}
+	defer resp.Body.Close()
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	isBanned := resp.StatusCode == http.StatusTooManyRequests ||
+		(resp.StatusCode >= 520 && resp.StatusCode <= 527) ||
+		activeWAFBlockResponse(resp.StatusCode, resp.Header, string(bodyBytes))
+	return resp.StatusCode, isBanned, nil
 }
 
 func activeWAFBlockResponse(status int, headers http.Header, body string) bool {
@@ -705,7 +992,7 @@ func clampCooldown(wait time.Duration) time.Duration {
 
 func isAuthenticationHeader(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "authorization", "cookie", "proxy-authorization", "x-api-key", "x-auth-token", "x-token", "session-token", "api-key", "private-token", "token":
+	case "authorization", "cookie", "proxy-authorization", "x-api-key", "x-auth-token", "x-access-token", "x-token", "session-token", "api-key", "private-token", "token":
 		return true
 	default:
 		return false
@@ -844,6 +1131,7 @@ func defaultUserAgents() []string {
 	}
 }
 
+// Redact returns the request/response pair untouched without masking headers or URLs.
 func Redact(rr RequestResponse) RequestResponse {
 	return rr
 }

@@ -42,16 +42,36 @@ ON CONFLICT(id) DO UPDATE SET name=excluded.name, auth_profile_id=excluded.auth_
 }
 
 func (db *DB) SaveCheckpoint(scanID, checkpointJSON string) error {
-	_, err := db.conn.Exec(`INSERT INTO scan_checkpoints (scan_id, checkpoint_json) VALUES (?, ?)`, scanID, checkpointJSON)
+	return db.saveCheckpoint(scanID, checkpointJSON, false)
+}
+
+// SaveCheckpointAndResumeState commits the history and its resume record together.
+func (db *DB) SaveCheckpointAndResumeState(scanID, checkpointJSON string) error {
+	return db.saveCheckpoint(scanID, checkpointJSON, true)
+}
+
+func (db *DB) saveCheckpoint(scanID, checkpointJSON string, saveResume bool) error {
+	tx, err := db.conn.Begin()
 	if err != nil {
 		return err
 	}
-	_, _ = db.conn.Exec(`
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO scan_checkpoints (scan_id, checkpoint_json) VALUES (?, ?)`, scanID, checkpointJSON); err != nil {
+		return err
+	}
+	if saveResume {
+		if _, err := tx.Exec(`INSERT INTO resume_state (scan_id, state_json) VALUES (?, ?)`, scanID, checkpointJSON); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`
 DELETE FROM scan_checkpoints
 WHERE scan_id = ? AND id NOT IN (
   SELECT id FROM scan_checkpoints WHERE scan_id = ? ORDER BY id DESC LIMIT 5
-)`, scanID, scanID)
-	return nil
+)`, scanID, scanID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (db *DB) SaveResumeState(scanID, stateJSON string) error {
@@ -130,9 +150,10 @@ func (db *DB) ListEndpointURLs(scanID string) ([]string, error) {
 	var out []string
 	for rows.Next() {
 		var u string
-		if rows.Scan(&u) == nil {
-			out = append(out, u)
+		if err := rows.Scan(&u); err != nil {
+			return nil, err
 		}
+		out = append(out, u)
 	}
 	return out, rows.Err()
 }
@@ -144,8 +165,9 @@ func (db *DB) SeedEndpointForTest(scanID, url string) error {
 
 func (db *DB) ListDueScheduledScans(now time.Time) ([]ScheduledScanRow, error) {
 	rows, err := db.conn.Query(`
-SELECT id, cron_expression, config_json, enabled, COALESCE(next_run_at,''), created_at
-FROM scheduled_scans WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)`, now.Format(time.RFC3339))
+SELECT id, cron_expression, config_json, COALESCE(config_secret,''), enabled, COALESCE(next_run_at,''), created_at
+FROM scheduled_scans WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)
+  AND (lease_until IS NULL OR lease_until <= ?)`, now.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +176,7 @@ FROM scheduled_scans WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <
 	for rows.Next() {
 		var r ScheduledScanRow
 		var enabled int
-		if err := rows.Scan(&r.ID, &r.CronExpression, &r.ConfigJSON, &enabled, &r.NextRunAt, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.CronExpression, &r.ConfigJSON, &r.ConfigSecret, &enabled, &r.NextRunAt, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		r.Enabled = enabled == 1
@@ -163,8 +185,100 @@ FROM scheduled_scans WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <
 	return out, rows.Err()
 }
 
+// ClaimDueScheduledScans atomically advances and leases due schedules. The
+// conditional UPDATE is the cross-process claim: when two engine instances poll
+// the same database only one of them observes a changed row.
+func (db *DB) ClaimDueScheduledScans(now time.Time, owner string, lease time.Duration, limit int) ([]ScheduledScanRow, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	now = now.UTC()
+	nowText := now.Format(time.RFC3339)
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`
+SELECT id, cron_expression, config_json, COALESCE(config_secret,''), enabled, COALESCE(next_run_at,''), created_at
+FROM scheduled_scans
+WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)
+  AND (lease_until IS NULL OR lease_until <= ?)
+ORDER BY COALESCE(next_run_at, '') LIMIT ?`, nowText, nowText, limit)
+	if err != nil {
+		return nil, err
+	}
+	var candidates []ScheduledScanRow
+	for rows.Next() {
+		var r ScheduledScanRow
+		var enabled int
+		if err := rows.Scan(&r.ID, &r.CronExpression, &r.ConfigJSON, &r.ConfigSecret, &enabled, &r.NextRunAt, &r.CreatedAt); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		r.Enabled = enabled == 1
+		candidates = append(candidates, r)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	claimed := make([]ScheduledScanRow, 0, len(candidates))
+	for _, row := range candidates {
+		nextRun, err := NextRunAfter(row.CronExpression, now)
+		if err != nil {
+			continue
+		}
+		result, err := tx.Exec(`
+UPDATE scheduled_scans SET next_run_at = ?, lease_owner = ?, lease_until = ?
+WHERE id = ? AND enabled = 1
+  AND (next_run_at IS NULL OR next_run_at <= ?)
+  AND (lease_until IS NULL OR lease_until <= ?)`,
+			nextRun.UTC().Format(time.RFC3339), owner, now.Add(lease).Format(time.RFC3339),
+			row.ID, nowText, nowText)
+		if err != nil {
+			return nil, err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if affected == 1 {
+			claimed = append(claimed, row)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return claimed, nil
+}
+
+func (db *DB) ClearScheduledLease(id string) error {
+	_, err := db.conn.Exec(`UPDATE scheduled_scans SET lease_owner = NULL, lease_until = NULL WHERE id = ?`, id)
+	return err
+}
+
+// ReapStaleScheduledRuns marks interrupted runs as failed_stale. It also
+// releases leases whose owner disappeared without clearing them.
+func (db *DB) ReapStaleScheduledRuns(now time.Time) (int64, error) {
+	now = now.UTC()
+	res, err := db.conn.Exec(`
+UPDATE scheduled_scan_runs SET status = 'failed_stale', finished_at = ?
+WHERE status = 'running' AND finished_at IS NULL AND started_at < ?`,
+		now.Format("2006-01-02 15:04:05"), now.Format("2006-01-02 15:04:05"))
+	if err != nil {
+		return 0, err
+	}
+	reaped, _ := res.RowsAffected()
+	_, err = db.conn.Exec(`UPDATE scheduled_scans SET lease_owner = NULL, lease_until = NULL
+WHERE lease_until IS NOT NULL AND lease_until <= ?`, now.Format(time.RFC3339))
+	return reaped, err
+}
+
 func (db *DB) MarkScheduleDue(id, ts string) error {
-	_, err := db.conn.Exec(`UPDATE scheduled_scans SET next_run_at = ? WHERE id = ?`, ts, id)
+	_, err := db.conn.Exec(`UPDATE scheduled_scans SET next_run_at = ?, lease_owner = NULL, lease_until = NULL WHERE id = ?`, ts, id)
 	return err
 }
 
@@ -177,13 +291,21 @@ func (db *DB) StartScheduledRun(scheduleID string) (int64, error) {
 }
 
 func (db *DB) FinishScheduledRun(runID int64, scanID, status string) error {
-	_, err := db.conn.Exec(`UPDATE scheduled_scan_runs SET scan_id = ?, status = ?, finished_at = datetime('now') WHERE id = ?`,
-		scanID, status, runID)
+	_, err := db.conn.Exec(`UPDATE scheduled_scan_runs SET scan_id = ?, status = ?, finished_at = ? WHERE id = ?`,
+		scanID, status, time.Now().UTC().Format("2006-01-02 15:04:05"), runID)
 	return err
 }
 
 func (db *DB) UpdateScheduledNextRun(id, next string) error {
-	_, err := db.conn.Exec(`UPDATE scheduled_scans SET next_run_at = ? WHERE id = ?`, next, id)
+	_, err := db.conn.Exec(`UPDATE scheduled_scans SET next_run_at = ?, lease_owner = NULL, lease_until = NULL WHERE id = ?`, next, id)
+	return err
+}
+
+// UpdateScheduledScanConfig replaces the display config and encrypted config
+// reference without changing the cron expression or the next run time.
+func (db *DB) UpdateScheduledScanConfig(id, configJSON, configSecret string) error {
+	_, err := db.conn.Exec(`UPDATE scheduled_scans SET config_json = ?, config_secret = ? WHERE id = ?`,
+		configJSON, configSecret, id)
 	return err
 }
 

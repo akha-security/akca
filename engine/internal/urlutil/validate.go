@@ -56,10 +56,10 @@ func IsPlausibleEndpointURL(raw string) bool {
 	if host == "" || badHostRe.MatchString(host) {
 		return false
 	}
-	pathQuery := u.Path + "?" + u.RawQuery
-	if embeddedSchemeRe.MatchString(pathQuery) {
+	if embeddedSchemeRe.MatchString(u.Path) {
 		return false
 	}
+	pathQuery := u.Path + "?" + u.RawQuery
 	if templateTokenRe.MatchString(pathQuery) {
 		return false
 	}
@@ -89,11 +89,42 @@ func IsPlausibleEndpointURL(raw string) bool {
 
 	for _, vals := range u.Query() {
 		for _, v := range vals {
-			vl := strings.ToLower(strings.TrimSpace(v))
-			if strings.Contains(v, "://") || strings.Contains(vl, "%3a%2f%2f") || strings.Contains(vl, "http%3") {
+			if !isPlausibleQueryURLValue(v) {
 				return false
 			}
 		}
+	}
+	return true
+}
+
+func isPlausibleQueryURLValue(v string) bool {
+	vl := strings.ToLower(strings.TrimSpace(v))
+	if !strings.Contains(v, "://") && !strings.Contains(vl, "%3a%2f%2f") && !strings.Contains(vl, "http%3") {
+		return true
+	}
+	candidate := strings.TrimSpace(v)
+	if strings.Contains(vl, "%3a%2f%2f") || strings.Contains(vl, "http%3") {
+		unescaped, err := url.QueryUnescape(candidate)
+		if err != nil {
+			return false
+		}
+		candidate = strings.TrimSpace(unescaped)
+	}
+	lower := strings.ToLower(candidate)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return false
+	}
+	parsed, err := url.Parse(candidate)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := parsed.Hostname()
+	if host == "" || strings.HasSuffix(host, ".") || badHostRe.MatchString(host) {
+		return false
 	}
 	return true
 }

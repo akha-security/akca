@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/akha-security/akca/engine/internal/config"
 	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/payloadgen"
+	"github.com/akha-security/akca/engine/internal/scope"
 	"github.com/akha-security/akca/engine/internal/storage"
 	"github.com/akha-security/akca/engine/internal/verification"
 )
@@ -320,15 +322,15 @@ func TestEvidencePrivacyKeepsTypedMetadataWithoutReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(encoded), "input-secret") || !strings.Contains(string(encoded), "response-secret") {
-		t.Fatal("durable finding unexpectedly stripped evidence fields")
+	if !strings.Contains(string(encoded), "input-secret") || !strings.Contains(string(encoded), "header-secret") {
+		t.Fatal("finding storage stripped raw evidence")
 	}
 	if stored.Endpoint != f.Endpoint || stored.Evidence.Response.StatusCode != 200 ||
 		stored.Evidence.Verification.Observations[0].RequestHash != "fixture-hash" || stored.Evidence.Payload.Variant != "safe_variant" {
-		t.Fatal("typed metadata was not preserved")
+		t.Fatal("metadata was not preserved")
 	}
 	if stored.Evidence.Request.URL == "" || len(stored.Evidence.ReplayPlan) == 0 {
-		t.Fatal("full request URL and replay plan should be preserved")
+		t.Fatal("replay metadata was stripped")
 	}
 	r := &Runner{scanID: "fixture"}
 	if r.findingKey(f) != r.findingKey(stored) || f.Evidence.Request.Headers["Authorization"] != "header-secret" || f.Evidence.Verification.Observations[0].BrowserData != "browser-secret" {
@@ -380,5 +382,71 @@ func TestEvidencePrivacyDoesNotPublishWhenProofInsertFails(t *testing.T) {
 	}
 	if err := r.persistFinding(f); err != nil || events != 1 {
 		t.Fatalf("dedup key not released after rollback: events=%d err=%v", events, err)
+	}
+}
+
+func TestPersistFindingAllowsSharedObservationsAcrossDistinctFindings(t *testing.T) {
+	db, err := storage.Open(t.TempDir() + "/shared-obs.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	const scanID = "scan-shared-obs"
+	if err := db.EnsureScan(scanID); err != nil {
+		t.Fatal(err)
+	}
+
+	secretBody := "google_api_key=" + "AIza" + "SyA1234567890abcdefghijklmnopqrstuv\n" +
+		"aws_access_key=" + "AKIA" + "IOSFODNN7EXAMPLE1234\n" +
+		"stripe_key=" + "sk_" + "live_" + "1234567890abcdefghijklmnopqr\n"
+	client := auditDoer(func(_ context.Context, method, rawURL string, body []byte, headers map[string]string) (httpclient.RequestResponse, error) {
+		respBody := "<html><body>ok</body></html>"
+		if strings.Contains(rawURL, "/passive/secrets") {
+			respBody = secretBody
+		}
+		return httpclient.RequestResponse{
+			ExchangeID: "shared-exchange-1",
+			Request:    httpclient.RequestRecord{Method: method, URL: rawURL, Body: string(body), Headers: headers},
+			Response:   httpclient.ResponseRecord{StatusCode: http.StatusOK, Body: respBody, Headers: map[string]string{"Content-Type": "text/html"}},
+		}, nil
+	})
+
+	cfg := config.DefaultScanConfig()
+	cfg.EnableOAST = false
+	var scanErrors []string
+	r := NewRunner(scanID, client, scope.NewEngine(cfg), db, verification.NewEngine(db, nil), nil,
+		func(kind, msg string, _ map[string]interface{}) error {
+			if kind == "scan_error" {
+				scanErrors = append(scanErrors, msg)
+			}
+			return nil
+		}, cfg)
+	defer r.Close()
+
+	secHeadersTarget := ScanTarget{EndpointURL: "http://lab.test/", Method: "GET"}
+	headerFindings := r.runSecurityHeaders(context.Background(), secHeadersTarget)
+	if len(headerFindings) < 2 {
+		t.Fatalf("expected multiple security_headers findings, got %d", len(headerFindings))
+	}
+
+	secretsTarget := ScanTarget{EndpointURL: "http://lab.test/passive/secrets", Method: "GET"}
+	secretFindings := r.runSecretExposure(context.Background(), secretsTarget)
+	if len(secretFindings) < 2 {
+		t.Fatalf("expected multiple secret_exposure findings, got %d", len(secretFindings))
+	}
+
+	if len(scanErrors) > 0 {
+		t.Fatalf("unexpected scan errors: %v", scanErrors)
+	}
+	persisted, err := db.ListFindings(scanID, 50, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := len(headerFindings) + len(secretFindings)
+	if len(persisted) != want {
+		t.Fatalf("persisted findings=%d want %d", len(persisted), want)
 	}
 }

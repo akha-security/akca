@@ -12,6 +12,11 @@ import (
 
 var errVulnModuleCoverageIncomplete = errors.New("one or more vulnerability modules had incomplete coverage")
 
+// errVulnModuleInconclusive is a soft gap: the module ran to completion but
+// could not determine the target state (for example a hidden PHP version).
+// It is reported as a coverage gap, not as a failed scan pipeline.
+var errVulnModuleInconclusive = errors.New("one or more vulnerability module assessments were inconclusive")
+
 type vulnModulePhase struct {
 	name     string
 	title    string
@@ -28,6 +33,8 @@ var fullScanModuleOrder = []vulnModulePhase{
 	{name: "vulnerable_components", title: "Passive component inventory"},
 	{name: "known_cve", title: "Offline CVE catalog matching"},
 	{name: "script_source", title: "Script source scanning"},
+	{name: "dom_taint", title: "DOM taint & postMessage analysis"},
+	{name: "saml_security", title: "SAML 2.0 metadata & configuration scanning"},
 	{name: "php2shell", title: "PHP2Shell active memory-signature assessment"},
 
 	// 2. Lightweight Active & Exposure Probing
@@ -64,8 +71,6 @@ var fullScanModuleOrder = []vulnModulePhase{
 	{name: "swagger_exposure", title: "Swagger & OpenAPI specification scanning"},
 	{name: "sensitive_file_discovery", title: "Sensitive file & configuration scanning"},
 	{name: "http_smuggling", title: "HTTP Request Smuggling scanning"},
-	{name: "race_condition_sync", title: "Synchronized race condition scanning"},
-	{name: "oauth_flow_audit", title: "OAuth & OIDC flow security auditing"},
 	{name: "cloud_native_exposure", title: "Cloud native & container API exposure scanning"},
 	{name: "grpc_scan", title: "gRPC & gRPC-Web protocol security scanning"},
 
@@ -88,12 +93,10 @@ var fullScanModuleOrder = []vulnModulePhase{
 
 	// 4. Client-side & Target Protocol Probes
 	{name: "open_redirect", title: "Open redirect scanning"},
-	{name: "client_ssti", title: "Client-side SSTI scanning"},
 	{name: "prototype_pollution", title: "Prototype pollution scanning"},
 	{name: "hpp", title: "HTTP parameter pollution scanning"},
 	{name: "crlf", title: "CRLF injection scanning"},
 	{name: "host_header", title: "Host header scanning"},
-	{name: "host_poisoning", title: "Host poisoning scanning"},
 	{name: "graphql", title: "GraphQL scanning"},
 	{name: "websocket", title: "WebSocket scanning"},
 
@@ -110,7 +113,6 @@ var fullScanModuleOrder = []vulnModulePhase{
 	{name: "file_upload", title: "File upload scanning"},
 	{name: "ldap", title: "LDAP injection scanning"},
 	{name: "xpath", title: "XPath injection scanning"},
-	{name: "ldap_xpath_injection", title: "LDAP/XPath composite scanning"},
 	{name: "insecure_deserialization", title: "Insecure deserialization scanning"},
 	{name: "business_logic", title: "Business logic scanning"},
 	{name: "race_condition", title: "Race condition scanning"},
@@ -226,6 +228,7 @@ func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) (resultE
 	}()
 	hasError := false
 	hasCoverageGap := false
+	hasInconclusive := false
 
 	lastModuleForCategory := make(map[string]int)
 	for i, item := range moduleOrder {
@@ -263,6 +266,7 @@ func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) (resultE
 		moduleIndex := moduleOffset + 1
 		moduleTotal := len(moduleOrder)
 		_ = e.Emit("phase_started", item.title, map[string]interface{}{
+			"stage": stage,
 			"phase": phase, "module": item.name, "module_index": moduleIndex, "module_total": moduleTotal,
 			"new_inputs": stage == "followup" && initialModule(item.name),
 		})
@@ -274,12 +278,7 @@ func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) (resultE
 			hasCoverageGap = true
 			reason = err.Error()
 		case errors.Is(err, modules.ErrModuleAssessmentInconclusive):
-			// A missing PHP version banner is a normal triage outcome, not a
-			// failed scan phase. Preserve the explicit inconclusive module status
-			// while allowing unrelated scan phases to finish.
-			if item.name != "php2shell" {
-				hasCoverageGap = true
-			}
+			hasInconclusive = true
 			reason = err.Error()
 		case err != nil && ctx.Err() == nil:
 			hasError = true
@@ -288,6 +287,7 @@ func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) (resultE
 			_ = e.Emit("scan_error", reason, map[string]interface{}{"phase": phase, "module": item.name})
 		}
 		_ = e.Emit("phase_finished", item.title, map[string]interface{}{
+			"stage": stage,
 			"phase": phase, "module": item.name, "findings": len(findings),
 			"module_index": moduleIndex, "module_total": moduleTotal, "status": status,
 			"new_inputs": stage == "followup" && initialModule(item.name), "reason": reason,
@@ -308,6 +308,9 @@ func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) (resultE
 	}
 	if hasCoverageGap {
 		return errVulnModuleCoverageIncomplete
+	}
+	if hasInconclusive {
+		return errVulnModuleInconclusive
 	}
 	return nil
 }

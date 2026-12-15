@@ -116,6 +116,22 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.serveArchive(w)
 	case path == "/static/app.js":
 		s.serveAppJS(w)
+	case path == "/static/client.js":
+		s.serveClientJS(w)
+	case path == "/saml/metadata":
+		s.serveSAMLMetadata(w)
+	case path == "/reset-password":
+		s.serveResetPassword(w)
+	case path == "/grpc.service/Get" || path == "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo" || path == "/grpc.health.v1.Health/Check":
+		s.serveGRPC(w, r)
+	case path == "/api/cors-data":
+		s.serveCORSData(w, r)
+	case path == "/session/login":
+		s.serveSessionLogin(w)
+	case path == "/host-check":
+		s.serveHostCheck(w, r)
+	case path == "/swagger.json" || path == "/swagger-check":
+		s.serveSwaggerDoc(w, r)
 	case path == "/graphql":
 		s.serveGraphQL(w, r)
 	case path == "/waf-probe":
@@ -142,8 +158,110 @@ func (s *Server) setWAFHeaders(w http.ResponseWriter) {
 	w.Header().Set("CF-RAY", "akca-lab-test")
 }
 
+func (s *Server) serveClientJS(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/javascript")
+	if s.Mode == ModeFull {
+		_, _ = w.Write([]byte(`window.addEventListener("message", function(e) { document.getElementById("out").innerHTML = e.data; });`))
+		return
+	}
+	_, _ = w.Write([]byte(`window.addEventListener("message", function(e) { if (e.origin !== "https://trusted.akca.test") return; console.log(e.data); });`))
+}
+
+func (s *Server) serveSAMLMetadata(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/xml")
+	if s.Mode == ModeFull {
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sp.akca.test"><md:SPSSODescriptor WantAssertionsSigned="false"><md:AssertionConsumerService Location="http://sp.akca.test/saml/acs" index="0"/></md:SPSSODescriptor></md:EntityDescriptor>`))
+		return
+	}
+	_, _ = w.Write([]byte(`<?xml version="1.0"?><md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" entityID="https://sp.akca.test"><md:SPSSODescriptor WantAssertionsSigned="true"><md:AssertionConsumerService Location="https://sp.akca.test/saml/acs" index="0"/></md:SPSSODescriptor></md:EntityDescriptor>`))
+}
+
+func (s *Server) serveResetPassword(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/html")
+	if s.Mode != ModeFull {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+	}
+	_, _ = w.Write([]byte(`<html><body>Reset password form</body></html>`))
+}
+
+func (s *Server) serveGRPC(w http.ResponseWriter, r *http.Request) {
+	if s.Mode != ModeFull {
+		http.NotFound(w, r)
+		return
+	}
+	if !strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/grpc") {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		_, _ = w.Write([]byte("expected application/grpc"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/grpc-web+proto")
+	w.Header().Set("grpc-status", "0")
+	_, _ = w.Write([]byte("\x00\x00\x00\x00\x00"))
+}
+
+func (s *Server) serveCORSData(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if s.Mode == ModeFull {
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
+	}
+	_, _ = w.Write([]byte(`{"status":"ok","items":[1,2,3]}`))
+}
+
+func (s *Server) serveSessionLogin(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	if s.Mode == ModeFull {
+		w.Header().Add("Set-Cookie", "session_id=akca-bench-session-123; Path=/")
+	} else {
+		w.Header().Add("Set-Cookie", "session_id=akca-bench-session-123; Path=/; HttpOnly; SameSite=Strict")
+	}
+	_, _ = w.Write([]byte(`{"authenticated":true}`))
+}
+
+func (s *Server) serveHostCheck(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html")
+	if s.Mode == ModeFull {
+		candidate := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+		if candidate == "" {
+			candidate = strings.TrimSpace(r.Host)
+		}
+		lower := strings.ToLower(candidate)
+		if strings.Contains(lower, "evil.akca.local") || strings.Contains(lower, "akca-poison-") {
+			_, _ = w.Write([]byte(`<html><a href="https://` + html.EscapeString(candidate) + `/reset">Continue</a></html>`))
+			return
+		}
+	}
+	_, _ = w.Write([]byte(`<html><a href="https://lab.akca.test/reset">Continue</a></html>`))
+}
+
+func (s *Server) serveSwaggerDoc(w http.ResponseWriter, r *http.Request) {
+	if s.Mode != ModeFull || r.URL.Path != "/swagger.json" {
+		if r.URL.Path == "/swagger-check" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>API docs landing</html>"))
+			return
+		}
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"swagger":"2.0","info":{"title":"AKCA Lab API","version":"1.0.0"},"paths":{"/api/users":{"get":{"summary":"List users"}}}}`))
+}
+
 func (s *Server) serveIndex(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if s.Mode != ModeFull {
+		w.Header().Set("Content-Security-Policy", "default-src 'self'")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Permissions-Policy", "geolocation=()")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+	}
 	_, _ = io.WriteString(w, `<!doctype html><html><body>
 <h1>`+html.EscapeString(branding.ProductName)+` Lab Target</h1>
 <a href="/search?q=hello">search</a>

@@ -399,6 +399,12 @@ func allMigrations() []Migration {
 			Up:          migration016Up,
 			Down:        migration016Down,
 		},
+		{
+			Version:     17,
+			Description: "scheduled scan leases and encrypted config references",
+			Up:          migration017Up,
+			Down:        migration017Down,
+		},
 	}
 }
 
@@ -421,6 +427,26 @@ const migration016Down = `
 DROP INDEX IF EXISTS idx_second_order_markers_unique;
 DROP INDEX IF EXISTS idx_second_order_markers_scan;
 DROP TABLE IF EXISTS second_order_markers;
+`
+
+const migration017Up = `
+ALTER TABLE scheduled_scans ADD COLUMN config_secret TEXT NOT NULL DEFAULT '';
+ALTER TABLE scheduled_scans ADD COLUMN lease_owner TEXT;
+ALTER TABLE scheduled_scans ADD COLUMN lease_until TEXT;
+ALTER TABLE scheduled_scan_runs ADD COLUMN detail TEXT;
+UPDATE scheduled_scans
+SET next_run_at = strftime('%Y-%m-%dT%H:%M:%SZ', next_run_at)
+WHERE next_run_at IS NOT NULL AND length(next_run_at) = 19;
+CREATE INDEX IF NOT EXISTS idx_scheduled_scans_due
+  ON scheduled_scans(enabled, next_run_at, lease_until);
+`
+
+const migration017Down = `
+DROP INDEX IF EXISTS idx_scheduled_scans_due;
+ALTER TABLE scheduled_scan_runs DROP COLUMN detail;
+ALTER TABLE scheduled_scans DROP COLUMN lease_until;
+ALTER TABLE scheduled_scans DROP COLUMN lease_owner;
+ALTER TABLE scheduled_scans DROP COLUMN config_secret;
 `
 
 const migration004Up = `

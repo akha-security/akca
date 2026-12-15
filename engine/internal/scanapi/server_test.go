@@ -97,6 +97,31 @@ func TestAPIRequiresTokenAndStartsDefaultedScan(t *testing.T) {
 	engine.StopScan()
 }
 
+func TestHealthzAllowsUnauthenticatedLivenessProbe(t *testing.T) {
+	engine := &fakeEngine{started: make(chan struct{}), done: make(chan struct{})}
+	server, _ := New(engine, "this-is-a-long-test-token-123")
+	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("healthz status = %d, want 200", response.Code)
+	}
+}
+
+func TestOversizedJSONReturns413(t *testing.T) {
+	engine := &fakeEngine{started: make(chan struct{}), done: make(chan struct{})}
+	server, _ := New(engine, "this-is-a-long-test-token-123")
+	body := `{"targets":["https://example.test"],"padding":"` + strings.Repeat("a", maxJSONBodyBytes) + `"}`
+	request := httptest.NewRequest(http.MethodPost, "/v1/scans", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer this-is-a-long-test-token-123")
+	response := httptest.NewRecorder()
+	server.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body status = %d, want 413", response.Code)
+	}
+}
+
 func TestReportIsRedactedAndAttachmentSafe(t *testing.T) {
 	engine := &fakeEngine{started: make(chan struct{}), done: make(chan struct{})}
 	server, _ := New(engine, "this-is-a-long-test-token-123")

@@ -227,27 +227,42 @@ func booleanPairConfirmed(baseline, trueRR, falseRR httpclient.ResponseRecord, t
 	if baseline.StatusCode == 0 {
 		return false
 	}
-	if isSQLiClientError(baseline.StatusCode) || isSQLiClientError(trueRR.StatusCode) || isSQLiClientError(falseRR.StatusCode) {
+	baseOK := !isSQLiClientError(baseline.StatusCode) || sqliAuthOrLookupStatus(baseline.StatusCode)
+	trueOK := !isSQLiClientError(trueRR.StatusCode) || sqliAuthOrLookupStatus(trueRR.StatusCode)
+	falseOK := !isSQLiClientError(falseRR.StatusCode) || sqliAuthOrLookupStatus(falseRR.StatusCode)
+	if !baseOK || !trueOK || !falseOK {
 		return false
 	}
 	if isInfrastructureError(trueRR.StatusCode) || isInfrastructureError(falseRR.StatusCode) ||
 		trueRR.StatusCode == 405 || falseRR.StatusCode == 405 || trueRR.StatusCode == 429 || falseRR.StatusCode == 429 {
 		return false
 	}
-	if !usableBooleanSQLiResponse(trueRR) || !usableBooleanSQLiResponse(falseRR) {
+	if trueRR.StatusCode >= 400 && falseRR.StatusCode >= 400 {
+		return false
+	}
+	if !usableBooleanSQLiResponseForBaseline(trueRR, baseline.StatusCode) || !usableBooleanSQLiResponseForBaseline(falseRR, baseline.StatusCode) {
 		return false
 	}
 	return booleanSQLiConfirmed(trueRR.Body, falseRR.Body, baseline.Body)
 }
 
 func usableBooleanSQLiResponse(rr httpclient.ResponseRecord) bool {
-	if isSQLiClientError(rr.StatusCode) || strings.TrimSpace(rr.Body) == "" || sqliErrorRe.MatchString(rr.Body) {
+	return usableBooleanSQLiResponseForBaseline(rr, 0)
+}
+
+func usableBooleanSQLiResponseForBaseline(rr httpclient.ResponseRecord, baselineStatus int) bool {
+	clientBlocked := isSQLiClientError(rr.StatusCode) && !sqliAuthOrLookupStatus(rr.StatusCode)
+	if clientBlocked || strings.TrimSpace(rr.Body) == "" || sqliErrorRe.MatchString(rr.Body) {
 		return false
 	}
 	if fp, matched := verification.MatchErrorFingerprint(rr.Body, rr.StatusCode, rr.Headers); matched {
 		switch fp.Classification {
-		case "waf_block", "generic_error", "login_redirect", "framework_error":
+		case "waf_block", "generic_error", "framework_error":
 			return false
+		case "login_redirect":
+			if baselineStatus != 401 && rr.StatusCode != 401 {
+				return false
+			}
 		}
 	}
 	lower := strings.ToLower(rr.Body)
@@ -413,7 +428,7 @@ func (r *Runner) collectSQLiBaselineAndTiming(ctx context.Context, target ScanTa
 		samples = append(samples, ms)
 
 		if !haveFirst {
-			if isSQLiClientError(rr.Response.StatusCode) && rr.Response.StatusCode != 400 && rr.Response.StatusCode != 422 {
+			if !sqliBaselineStatusAllowed(target.Method, rr.Response.StatusCode) {
 				return sqliBaselineSnapshot{ok: false, reason: fmt.Sprintf(
 					"baseline request was rejected with HTTP %d", rr.Response.StatusCode)}
 			}
@@ -535,9 +550,6 @@ func (r *Runner) sqliTimingMedianMs(ctx context.Context, target ScanTarget, payl
 func (r *Runner) sqliTimingVerified(ctx context.Context, target ScanTarget, payload string, dbHint string,
 	timingBase timingblind.Baseline, sleepSec int, matchedControls ...string) (ok bool, delayMs int64, samples []int64, zeroSamples []int64) {
 	gate := r.sqliTimingGate(target.EndpointURL)
-	gate.Lock()
-	defer gate.Unlock()
-	ctx = context.WithValue(ctx, sqliTimingIsolationKey{}, gate)
 	var delaySamples []int64
 	var delayStatus int
 	var delayDelivered, zeroDelivered, falseDelivered int
@@ -554,6 +566,8 @@ func (r *Runner) sqliTimingVerified(ctx context.Context, target ScanTarget, payl
 			})
 		}
 	}()
+	// Run the single scout probe without taking the exclusive host lock so
+	// unrelated workers can run in parallel; only suspicious delays isolate the host.
 	delayMs, delaySamples, delayStatus, delayDelivered, seriesOK = r.sqliTimingMedianMs(ctx, target, payload, 1)
 	if !seriesOK {
 		reason = "delay_series_incomplete_or_unusable"
@@ -563,6 +577,10 @@ func (r *Runner) sqliTimingVerified(ctx context.Context, target ScanTarget, payl
 		reason = "delay_scout_within_baseline"
 		return false, delayMs, delaySamples, nil
 	}
+
+	gate.Lock()
+	defer gate.Unlock()
+	ctx = context.WithValue(ctx, sqliTimingIsolationKey{}, gate)
 
 	zeroValue := timingblind.SQLiMatchedZeroDelayPayload(payload, dbHint).Value
 	if len(matchedControls) > 0 && strings.TrimSpace(matchedControls[0]) != "" {
@@ -648,11 +666,30 @@ func sqliTimingPairPlausible(delayMs, zeroMs int64, baseline timingblind.Baselin
 	return delayDelta >= minDelta && float64(delayMs) >= baseline.AvgMs+float64(sleepSec*1000)*0.45
 }
 
+func sqliBaselineStatusAllowed(method string, status int) bool {
+	if status == 0 {
+		return false
+	}
+	if !isSQLiClientError(status) {
+		return true
+	}
+	if status == 400 || status == 401 || status == 422 {
+		return true
+	}
+	if status == 404 {
+		switch strings.ToUpper(strings.TrimSpace(method)) {
+		case "POST", "PUT", "PATCH", "DELETE":
+			return true
+		}
+	}
+	return false
+}
+
 func acceptableTimingStatusPair(a, b int) bool {
 	if a == b {
 		return true
 	}
-	isOK := func(code int) bool { return code >= 200 && code < 400 }
+	isOK := func(code int) bool { return (code >= 200 && code < 400) || code == 401 }
 	isErr := func(code int) bool { return code == 500 || code == 501 }
 	if (isOK(a) && isOK(b)) || (isErr(a) && isOK(b)) || (isErr(b) && isOK(a)) || (isErr(a) && isErr(b)) {
 		return true
@@ -662,9 +699,8 @@ func acceptableTimingStatusPair(a, b int) bool {
 
 func usableTimingSQLiResponse(rr httpclient.ResponseRecord) bool {
 	// For timing-based probes, the signal is response delay, not status code.
-	// Reject request-validation responses as well as connection/CDN failures:
-	// latency on a rejected request does not demonstrate SQL execution.
-	if rr.StatusCode == 0 || isSQLiClientError(rr.StatusCode) {
+	// Allow 401 on authenticated/login endpoints while rejecting generic 4xx/CDN failures.
+	if rr.StatusCode == 0 || (isSQLiClientError(rr.StatusCode) && rr.StatusCode != 401) {
 		return false
 	}
 	if isInfrastructureError(rr.StatusCode) {

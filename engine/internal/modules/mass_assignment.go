@@ -35,8 +35,11 @@ func (r *Runner) runMassAssignment(ctx context.Context, target ScanTarget) []Mod
 		value interface{}
 	}{
 		{"is_admin", true},
+		{"is_superuser", true},
 		{"role", "admin"},
 		{"roles", []string{"admin"}},
+		{"permissions", []string{"*"}},
+		{"plan", "enterprise"},
 		{"admin", true},
 		{"verified", true},
 		{"is_verified", true},

@@ -33,7 +33,7 @@ func fpCategoryFor(module string) fpCategory {
 		"cpdos", "proxy_path_confusion", "ws_cswsh", "jsonp_callback",
 		"react_rsc_rce", "server_side_js_injection", "csti_detection", "swagger_exposure", "sensitive_file_discovery",
 		"http_smuggling", "race_condition_sync", "oauth_flow_audit",
-		"cloud_native_exposure", "grpc_scan":
+		"cloud_native_exposure", "grpc_scan", "dom_taint", "saml_security":
 		return fpContentMatch
 	case "cors", "open_redirect", "host_header", "host_poisoning", "crlf", "cache_poisoning", "cache_deception", "jwt", "oauth":
 		return fpHeaderEvidence
@@ -117,12 +117,13 @@ func moduleSignalConfirmed(
 	case "host_header":
 		return hostHeaderSignal(body, baseBody)
 	case "host_poisoning":
+		needle := strings.TrimPrefix(strings.ToLower(p.Value), "host=")
 		if strings.HasSuffix(signal, "_body_reflection") {
-			return strings.Contains(strings.ToLower(body), strings.ToLower(p.Value)) &&
-				!strings.Contains(strings.ToLower(baseBody), strings.ToLower(p.Value))
+			return strings.Contains(strings.ToLower(body), needle) &&
+				!strings.Contains(strings.ToLower(baseBody), needle)
 		}
 		for key, value := range probeHeaders {
-			if strings.EqualFold(key, "Location") && strings.Contains(strings.ToLower(value), strings.ToLower(p.Value)) {
+			if strings.EqualFold(key, "Location") && strings.Contains(strings.ToLower(value), needle) {
 				return true
 			}
 		}
@@ -149,6 +150,9 @@ func moduleSignalConfirmed(
 	case "security_headers", "cookie_security", "tls_misconfig", "api_exposure", "api_versioning":
 		return probeStatus >= 200 && probeStatus < 400
 	case "llm_injection":
+		if signal == "llm_mcp_unauthenticated_tools" {
+			return mcpToolsListConfirmed(probeStatus, body)
+		}
 		if signal == "llm_private_canary_disclosure" {
 			return len(p.ExpectedSignal) >= 12 && !strings.Contains(p.Value, p.ExpectedSignal) && !strings.Contains(baseBody, p.ExpectedSignal) && probeStatus == 200 && strings.Contains(extractLLMCompletionOrSanitizedText(body), p.ExpectedSignal)
 		}
@@ -185,6 +189,9 @@ func moduleSignalConfirmed(
 	case "tenant_isolation":
 		return signal == "cross_tenant_access_confirmed" && successfulResourceResponse(probe)
 	case "account_recovery":
+		if signal == "recovery_token_exposure_headers" {
+			return probeStatus >= 200 && probeStatus < 300 && recoveryTokenHeadersWeak(probe.Headers)
+		}
 		return signal == "recovery_state_mutation" && probeStatus >= 200 && probeStatus < 300 &&
 			resourceFingerprint(body) != resourceFingerprint(baseBody)
 	case "webhook_security":
@@ -321,6 +328,10 @@ func moduleSignalConfirmed(
 		return cloudNativeSignalConfirmed(signal, probeStatus, body)
 	case "grpc_scan":
 		return grpcSignalConfirmed(signal, probe)
+	case "dom_taint":
+		return domTaintSignalConfirmed(body, signal)
+	case "saml_security":
+		return samlSignalConfirmed(body, signal)
 	case "graphql":
 		return graphqlSignalConfirmed(body, baseBody, signal, probeStatus, baseStatus)
 	case "csrf":
@@ -456,6 +467,10 @@ func ssrfSignalConfirmed(p payloadgen.Payload, baseline, probe httpclient.Respon
 		return newMarkerCount(body, base, []string{
 			"bonding_mode", "facility", "operating_system", "iqn",
 		}) >= 2
+	case "openstack_metadata":
+		return newMarkerCount(body, base, []string{
+			"availability_zone", "launch_index", "project_id", "uuid", "hostname",
+		}) >= 2
 	case "internal_ip":
 		// Disallow matching AWS metadata markers on internal IP probes
 		if strings.Contains(body, "ami-id") || strings.Contains(body, "instance-id") {
@@ -481,6 +496,10 @@ func ssrfSignalConfirmed(p payloadgen.Payload, baseline, probe httpclient.Respon
 			return true
 		}
 		if newMarkerCount(body, base, []string{"apiversion", `"kind"`, `"items"`}) >= 2 {
+			return true
+		}
+		if strings.Contains(body, "[extensions]") && strings.Contains(body, "for 16-bit app support") &&
+			!strings.Contains(base, "[extensions]") {
 			return true
 		}
 		if probe.StatusCode >= 200 && probe.StatusCode < 300 &&
@@ -525,7 +544,7 @@ func canonicalSSRFSignal(p payloadgen.Payload, signal string) string {
 		return "gcp_metadata"
 	case "azure_metadata", "azure_token", "azure_identity_token":
 		return "azure_metadata"
-	case "alibaba_metadata", "do_metadata", "oracle_metadata", "tencent_metadata", "packet_metadata":
+	case "alibaba_metadata", "do_metadata", "oracle_metadata", "tencent_metadata", "packet_metadata", "openstack_metadata":
 		return raw
 	case "docker_api", "consul_api", "k8s_secrets", "internal_ip":
 		return "internal_ip"
@@ -548,6 +567,10 @@ func canonicalSSRFSignal(p payloadgen.Payload, signal string) string {
 		return "tencent_metadata"
 	case strings.Contains(value, "metadata.packet.net"):
 		return "packet_metadata"
+	case strings.Contains(value, "openstack/latest"):
+		return "openstack_metadata"
+	case strings.HasPrefix(value, "netdoc://"):
+		return "internal_ip"
 	case strings.Contains(value, "docker"), strings.Contains(value, "2375/version"),
 		strings.Contains(value, "consul"), strings.Contains(value, "8500/v1/agent"),
 		strings.Contains(value, "kubernetes"), strings.Contains(value, "serviceaccount"):
@@ -556,7 +579,8 @@ func canonicalSSRFSignal(p payloadgen.Payload, signal string) string {
 		strings.HasPrefix(value, "ldap://"):
 		return "protocol_smuggling"
 	case strings.Contains(value, "169.254.169.254"), strings.Contains(value, "2852039166"),
-		strings.Contains(value, "0xa9fea9fe"), strings.Contains(value, "0251.0372.0251.0372"):
+		strings.Contains(value, "0xa9fea9fe"), strings.Contains(value, "0251.0372.0251.0372"),
+		strings.Contains(value, "fd00:ec2::254"):
 		return "aws_metadata"
 	}
 	return raw

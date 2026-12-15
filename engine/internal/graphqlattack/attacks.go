@@ -21,12 +21,22 @@ func queryProbe(query, name string) Probe {
 
 // Only bounded, read-only operations are used. Acceptance is not a vulnerability.
 func DiscoveryProbes() []Probe {
-	return []Probe{
+	probes := []Probe{
 		queryProbe("{ akca_nonexistent_field_xyz }", "validation_error"),
 		{Body: `{"query":"query($v:Int!){__typename}","variables":{"v":"akca-invalid-int"}}`, Name: "variable_validation"},
 		queryProbe("{ _service { sdl } }", "federation_schema"),
+		queryProbe(`{ __type(name:"Query") { name fields { name } } }`, "type_introspection"),
+		queryProbe("{ __schema\n{ queryType { name } } }", "introspection_newline_bypass"),
+		queryProbe("{ __typename a1:__typename a2:__typename a3:__typename }", "alias_capability"),
+		queryProbe("{ __typename @skip(if:false) }", "directive_probe"),
+		queryProbe(`{ user(id:"'") { __typename } }`, "arg_quote_error"),
+		queryProbe(`{ node(id:"'") { id } }`, "node_quote_error"),
+		BuildSuggestionsProbe("user"),
+		BuildSuggestionsProbe("admin"),
 		BuildBatchProbe(2),
 	}
+	probes = append(probes, BuildTypeInversionProbes("user")...)
+	return probes
 }
 
 func BuildBatchProbe(count int) Probe {
@@ -219,13 +229,52 @@ func Signals(body string) []string {
 		}
 		if data, exists := obj["data"]; exists {
 			inspectSecrets(data, found)
+			inspectFederationSDL(data, found)
 		}
 	}
 	envelope(raw)
 	var out []string
-	for _, signal := range []string{"graphql_stack_trace_disclosure", "graphql_database_error_disclosure", "graphql_server_secret_exposure"} {
+	for _, signal := range []string{"graphql_stack_trace_disclosure", "graphql_database_error_disclosure", "graphql_server_secret_exposure", "graphql_federation_sdl_exposure"} {
 		if found[signal] {
 			out = append(out, signal)
+		}
+	}
+	return out
+}
+
+func inspectFederationSDL(v interface{}, found map[string]bool) {
+	dataMap, ok := v.(map[string]interface{})
+	if !ok {
+		return
+	}
+	serviceObj, ok := dataMap["_service"].(map[string]interface{})
+	if !ok {
+		return
+	}
+	sdl, ok := serviceObj["sdl"].(string)
+	if !ok || strings.TrimSpace(sdl) == "" {
+		return
+	}
+	if strings.Contains(sdl, "type Query") || strings.Contains(sdl, "type Mutation") ||
+		strings.Contains(sdl, "extend type ") || strings.Contains(sdl, "directive @") {
+		found["graphql_federation_sdl_exposure"] = true
+	}
+}
+
+var fieldSuggestionRE = regexp.MustCompile(`Did you mean\s+\\?"([_A-Za-z][_0-9A-Za-z]*)\\?"`)
+
+// ExtractFieldSuggestions returns suggested GraphQL field names leaked in validation errors.
+func ExtractFieldSuggestions(body string) []string {
+	matches := fieldSuggestionRE.FindAllStringSubmatch(body, 10)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(matches))
+	var out []string
+	for _, m := range matches {
+		if len(m) > 1 && !seen[m[1]] {
+			seen[m[1]] = true
+			out = append(out, m[1])
 		}
 	}
 	return out

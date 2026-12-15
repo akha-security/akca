@@ -16,7 +16,7 @@ func (r *HeadlessRenderer) SetRequestGuard(guard func(context.Context, string, s
 }
 
 func (r *HeadlessRenderer) guardBrowserRequests(ctx context.Context, c *cdpClient) error {
-	if r.requestGuard == nil {
+	if r.requestGuard == nil && r.credentialGuard == nil {
 		return nil
 	}
 	c.mu.Lock()
@@ -35,8 +35,15 @@ func (r *HeadlessRenderer) guardBrowserRequests(ctx context.Context, c *cdpClien
 		}
 		method := "Fetch.continueRequest"
 		params := map[string]interface{}{"requestId": event.RequestID}
+		if r.credentialGuard != nil && !r.credentialGuard(event.Request.URL) {
+			params["headers"] = credentialFreeHeaders(event.Request.Headers)
+		}
 		if strings.HasPrefix(event.Request.URL, "http:") || strings.HasPrefix(event.Request.URL, "https:") {
-			if err := r.requestGuard(ctx, event.Request.URL, "browser"); err != nil {
+			var guardErr error
+			if r.requestGuard != nil {
+				guardErr = r.requestGuard(ctx, event.Request.URL, "browser")
+			}
+			if err := guardErr; err != nil {
 				method = "Fetch.failRequest"
 				params["errorReason"] = "BlockedByClient"
 				if errors.Is(err, httpclient.ErrOutsideScope) && r.resourceGuard != nil && passiveBrowserResource(event.ResourceType, event.Request.Method) && r.resourceGuard(ctx, event.Request.URL, "browser_resource") == nil {
@@ -57,6 +64,16 @@ func (r *HeadlessRenderer) guardBrowserRequests(ctx context.Context, c *cdpClien
 	}
 	c.mu.Unlock()
 	return c.call(ctx, "Fetch.enable", map[string]interface{}{"patterns": []map[string]string{{"urlPattern": "*", "requestStage": "Request"}}}, nil)
+}
+
+func credentialFreeHeaders(headers map[string]string) []map[string]string {
+	out := []map[string]string{}
+	for name, value := range headers {
+		if !httpclient.IsAuthenticationHeader(name) {
+			out = append(out, map[string]string{"name": name, "value": value})
+		}
+	}
+	return out
 }
 
 func passiveBrowserResource(kind, method string) bool {

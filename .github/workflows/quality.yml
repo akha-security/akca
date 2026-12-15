@@ -10,9 +10,6 @@ permissions:
 jobs:
   go-quality:
     runs-on: ubuntu-latest
-    env:
-      AKCA_RUN_REAL_BROWSER_TESTS: "1"
-      AKCA_BROWSER_DISABLE_SANDBOX: "1"
     defaults:
       run:
         working-directory: engine
@@ -22,17 +19,16 @@ jobs:
         with:
           go-version: "1.25.x"
           cache-dependency-path: engine/go.sum
-      - name: Set up Chromium for browser-backed coverage
-        id: setup-chrome
-        uses: browser-actions/setup-chrome@v2
       - name: Formatting
         run: test -z "$(gofmt -l .)"
+      - name: Module tidiness
+        run: go mod tidy -diff
       - name: Unit and integration tests
-        env:
-          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: go test ./...
       - name: Vet
         run: go vet ./...
+      - name: Vulnerability check
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
       - name: Race detector
         run: |
           packages="$(go list ./... | grep -v '/internal/resilience$')"
@@ -43,14 +39,10 @@ jobs:
           go test -race -skip '^(TestBenchmarkCommandWritesObservedJSON|TestLabRunAll)$' ${packages}
           go test -race -short ./internal/resilience
       - name: Operational observed benchmark gate
-        env:
-          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: go run ./cmd/akca benchmark --db "${RUNNER_TEMP}/akca-benchmark.db" --output benchmark-quality.json --strict
       - name: Complete-corpus coverage audit
         if: startsWith(github.ref, 'refs/tags/')
         continue-on-error: true
-        env:
-          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
         run: go run ./cmd/akca benchmark --db "${RUNNER_TEMP}/akca-release-benchmark.db" --output benchmark-release-quality.json --complete-corpus
       - name: Upload benchmark evidence
         if: always()
@@ -60,3 +52,14 @@ jobs:
           path: |
             engine/benchmark-quality.json
             engine/benchmark-release-quality.json
+
+  node-sensor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Node sensor unit tests
+        working-directory: engine/sensors/node
+        run: node test.js

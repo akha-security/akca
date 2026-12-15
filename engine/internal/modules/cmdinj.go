@@ -41,29 +41,34 @@ func (r *Runner) runCommandInjection(ctx context.Context, target ScanTarget) []M
 	primarySeed, verificationSeed := commandCanarySeeds(r.scanID, target)
 	canaryProbes := commandCanaryProbes(windows, primarySeed, "primary")
 	probes = append(canaryProbes, probes...)
-	if len(probes) == len(canaryProbes) {
-		probes = append(probes, []payloadgen.Payload{
+	if r.cfg.FullModuleCoverage() || r.cfg.ScanIntensity != "fast" || len(probes) == len(canaryProbes) {
+		probes = mergeUniquePayloads(probes, []payloadgen.Payload{
 			{Value: `|id`, VulnClass: "command_injection", Variant: "pipe", ExpectedSignal: "command_output"},
 			{Value: `;id`, VulnClass: "command_injection", Variant: "semicolon", ExpectedSignal: "command_output"},
 			{Value: `&&id`, VulnClass: "command_injection", Variant: "and", ExpectedSignal: "command_output"},
 			{Value: `||id`, VulnClass: "command_injection", Variant: "or", ExpectedSignal: "command_output"},
-			{Value: `\nid`, VulnClass: "command_injection", Variant: "newline", ExpectedSignal: "command_output"},
+			{Value: "\nid", VulnClass: "command_injection", Variant: "newline", ExpectedSignal: "command_output"},
 			{Value: `$(id)`, VulnClass: "command_injection", Variant: "subshell", ExpectedSignal: "command_output"},
 			{Value: "`id`", VulnClass: "command_injection", Variant: "backtick", ExpectedSignal: "command_output"},
-		}...)
+			{Value: `;sleep 5`, VulnClass: "command_injection", Variant: "unix_sleep", ExpectedSignal: "timing_unix"},
+			{Value: `| sleep 5`, VulnClass: "command_injection", Variant: "unix_sleep_pipe", ExpectedSignal: "timing_unix"},
+			{Value: `&& sleep 5`, VulnClass: "command_injection", Variant: "unix_sleep_and", ExpectedSignal: "timing_unix"},
+		})
 	}
 	if windows {
-		probes = append(probes, []payloadgen.Payload{
+		probes = mergeUniquePayloads(probes, []payloadgen.Payload{
 			{Value: `& powershell -c "echo akca_ps_test"`, VulnClass: "command_injection", Variant: "powershell_ampersand", ExpectedSignal: "command_output"},
 			{Value: `| powershell -c "echo akca_ps_test"`, VulnClass: "command_injection", Variant: "powershell_pipe", ExpectedSignal: "command_output"},
 			{Value: `& cmd /c echo akca_cmd_test`, VulnClass: "command_injection", Variant: "cmd_ampersand", ExpectedSignal: "command_output"},
 			{Value: `| cmd /c echo akca_cmd_test`, VulnClass: "command_injection", Variant: "cmd_pipe", ExpectedSignal: "command_output"},
-		}...)
+			{Value: `& ping -n 5 127.0.0.1`, VulnClass: "command_injection", Variant: "win_ping_sleep", ExpectedSignal: "timing_win"},
+		})
 	}
 	isNumeric := isNumericTargetValue(target)
 	nativeVal := nativeTargetValue(target)
+	var numericProbes []payloadgen.Payload
 	if isNumeric && nativeVal != "" {
-		numericProbes := []payloadgen.Payload{
+		numericProbes = []payloadgen.Payload{
 			{Value: nativeVal + "; id", VulnClass: "command_injection", Variant: "numeric_semicolon", ExpectedSignal: "command_output"},
 			{Value: nativeVal + "| id", VulnClass: "command_injection", Variant: "numeric_pipe", ExpectedSignal: "command_output"},
 			{Value: nativeVal + "&& id", VulnClass: "command_injection", Variant: "numeric_and", ExpectedSignal: "command_output"},
@@ -81,12 +86,11 @@ func (r *Runner) runCommandInjection(ctx context.Context, target ScanTarget) []M
 				BudgetCost:           2,
 			},
 		}
-		probes = append(numericProbes, probes...)
+		probes = mergeUniquePayloads(numericProbes, probes)
 	}
-	fastFailLimit := 6
-	if isNumeric {
-		fastFailLimit = 10
-	}
+	// Reserve fast-fail headroom past prepended canary and numeric probes so fast
+	// scans still exercise classic and timing command payloads.
+	fastFailLimit := len(canaryProbes) + len(numericProbes) + 8
 	earlySignalFound := false
 	for idx, p := range probes {
 		if r.cfg.ScanIntensity == "fast" && !r.cfg.FullModuleCoverage() && idx >= fastFailLimit && !earlySignalFound && len(out) == 0 {

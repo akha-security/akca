@@ -4,15 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/akha-security/akca/engine/internal/atomicfile"
+	"github.com/akha-security/akca/engine/internal/config"
 	"github.com/akha-security/akca/engine/internal/modules"
 	"github.com/akha-security/akca/engine/internal/packs"
 	"github.com/akha-security/akca/engine/internal/report"
+	"github.com/akha-security/akca/engine/internal/secrets"
 	"github.com/akha-security/akca/engine/internal/storage"
 )
 
@@ -269,15 +273,37 @@ func (e *Engine) HandleQuery(input CommandInput) error {
 		if id == "" {
 			id = fmt.Sprintf("sched-%d", time.Now().Unix())
 		}
-		cfg, _ := json.Marshal(params["config"])
-		if len(cfg) == 0 || string(cfg) == "null" {
-			cfg = []byte("{}")
+		cron := strParam(params, "cron_expression")
+		if _, err := storage.NextRunAfter(cron, time.Now().UTC()); err != nil {
+			return fmt.Errorf("validation error: invalid cron_expression: %w", err)
 		}
-		err := e.db.SaveScheduledScan(id, strParam(params, "cron_expression"), string(cfg), boolParam(params, "enabled"))
+		rawConfig, err := json.Marshal(params["config"])
+		if err != nil {
+			return fmt.Errorf("validation error: invalid schedule config: %w", err)
+		}
+		if len(rawConfig) == 0 || string(rawConfig) == "null" {
+			rawConfig = []byte("{}")
+		}
+		var cfg config.ScanConfig
+		if err := json.Unmarshal(rawConfig, &cfg); err != nil {
+			return fmt.Errorf("validation error: invalid schedule config: %w", err)
+		}
+		redactedConfig, err := json.Marshal(cfg.RedactedForStorage())
+		if err != nil {
+			return fmt.Errorf("failed to serialize scheduled config: %w", err)
+		}
+		if e.platform == nil || e.platform.secrets == nil {
+			return fmt.Errorf("scheduled scans require an initialized credential store")
+		}
+		ref, err := e.platform.secrets.Put("scheduled-scan:"+id, rawConfig)
+		if err != nil {
+			return fmt.Errorf("failed to encrypt scheduled config: %w", err)
+		}
+		err = e.db.SaveScheduledScan(id, cron, string(redactedConfig), secrets.MarshalRef(ref), boolParam(params, "enabled"))
 		if err != nil {
 			return err
 		}
-		return emit(map[string]interface{}{"id": id, "preview": storage.CronHumanPreview(strParam(params, "cron_expression"))})
+		return emit(map[string]interface{}{"id": id, "preview": storage.CronHumanPreview(cron)})
 	case "delete_scheduled_scan":
 		err := e.db.DeleteScheduledScan(strParam(params, "id"))
 		if err != nil {
@@ -490,6 +516,9 @@ func (e *Engine) exportReportQuery(input CommandInput, params map[string]interfa
 	switch opts.Format {
 	case report.FormatMarkdown:
 		ext = "md"
+	case report.FormatHTML, report.FormatJSON, report.FormatCSV, report.FormatSARIF:
+	default:
+		return fmt.Errorf("unsupported report format: %q", opts.Format)
 	}
 	validScanID := regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 	if !validScanID.MatchString(opts.ScanID) {
@@ -510,16 +539,9 @@ func (e *Engine) exportReportQuery(input CommandInput, params map[string]interfa
 	if relErr != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
 		return fmt.Errorf("invalid export report path: %q", outPath)
 	}
-	f, err := os.Create(outPath)
-	if err != nil {
-		return err
-	}
-	if err := e.generateReportToWriter(context.Background(), f, opts); err != nil {
-		f.Close()
-		_ = os.Remove(outPath)
-		return err
-	}
-	if err := f.Close(); err != nil {
+	if err := atomicfile.Write(outPath, func(w io.Writer) error {
+		return e.generateReportToWriter(context.Background(), w, opts)
+	}); err != nil {
 		return err
 	}
 	st, err := os.Stat(outPath)

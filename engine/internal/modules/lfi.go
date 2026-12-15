@@ -76,8 +76,9 @@ func (r *Runner) runLFI(ctx context.Context, target ScanTarget) []ModuleFinding 
 		if ctx.Err() != nil {
 			break
 		}
-		// Fast-fail: if initial core payloads fail to produce any signal or change, terminate.
-		if r.cfg.ScanIntensity == "fast" && !r.cfg.FullModuleCoverage() && coreTested >= 10 && !coreHadSignal && len(proofs) == 0 {
+		// Fast-fail: if initial core payloads (including wrappers and encodings)
+		// fail to produce any signal or change, terminate.
+		if r.cfg.ScanIntensity == "fast" && !r.cfg.FullModuleCoverage() && coreTested >= 24 && !coreHadSignal && len(proofs) == 0 {
 			break
 		}
 		coreTested++

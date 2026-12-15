@@ -197,7 +197,12 @@ func (e *Exporter) ExportHTMLContext(ctx context.Context, w io.Writer, opts Opti
 			return err
 		}
 	}
-	if opts.Template != TemplateExecutive && len(meta.APIKeyValidations) > 0 {
+	if len(meta.ModuleAssessments) > 0 {
+		if err := renderHTMLSection(w, "module-assessments", "Module assessments", moduleAssessmentsHTML(meta.ModuleAssessments)); err != nil {
+			return err
+		}
+	}
+	if len(meta.APIKeyValidations) > 0 && (opts.Template != TemplateExecutive || opts.shareable()) {
 		e.emit(opts, "api_keys", 83, 0)
 		if err := renderHTMLSection(w, "api_keys", "API Keys / Tokens", apiKeysHTML(meta.APIKeyValidations)); err != nil {
 			return err
@@ -363,26 +368,27 @@ func (e *Exporter) ExportJSONContext(ctx context.Context, w io.Writer, opts Opti
 	e.emit(opts, "header", 10, 0)
 
 	type headerDoc struct {
-		SchemaVersion     string               `json:"schema_version"`
-		EngineVersion     string               `json:"engine_version"`
-		EngineCommit      string               `json:"engine_commit,omitempty"`
-		EngineBuildDate   string               `json:"engine_build_date,omitempty"`
-		GeneratedAt       interface{}          `json:"generated_at"`
-		Template          TemplateKind         `json:"template"`
-		Format            Format               `json:"format"`
-		Partial           bool                 `json:"partial"`
-		Title             string               `json:"title"`
-		Summary           string               `json:"summary"`
-		Scope             ScopeSection         `json:"scope"`
-		Metrics           interface{}          `json:"metrics"`
-		RootCauseGroups   interface{}          `json:"root_cause_groups,omitempty"`
-		APIKeyValidations []APIKeySection      `json:"api_key_validations,omitempty"`
-		TrafficEvidence   []TrafficEntry       `json:"traffic_evidence,omitempty"`
-		PathDiscoveries   []PathDiscoveryEntry `json:"path_discoveries,omitempty"`
-		Coverage          []CoverageEntry      `json:"coverage,omitempty"`
-		ManualLeads       []ManualLeadEntry    `json:"manual_leads,omitempty"`
-		Warnings          []string             `json:"warnings,omitempty"`
-		AppendixNotes     string               `json:"appendix_notes,omitempty"`
+		SchemaVersion     string                     `json:"schema_version"`
+		EngineVersion     string                     `json:"engine_version"`
+		EngineCommit      string                     `json:"engine_commit,omitempty"`
+		EngineBuildDate   string                     `json:"engine_build_date,omitempty"`
+		GeneratedAt       interface{}                `json:"generated_at"`
+		Template          TemplateKind               `json:"template"`
+		Format            Format                     `json:"format"`
+		Partial           bool                       `json:"partial"`
+		Title             string                     `json:"title"`
+		Summary           string                     `json:"summary"`
+		Scope             ScopeSection               `json:"scope"`
+		Metrics           interface{}                `json:"metrics"`
+		RootCauseGroups   interface{}                `json:"root_cause_groups,omitempty"`
+		APIKeyValidations []APIKeySection            `json:"api_key_validations,omitempty"`
+		TrafficEvidence   []TrafficEntry             `json:"traffic_evidence,omitempty"`
+		PathDiscoveries   []PathDiscoveryEntry       `json:"path_discoveries,omitempty"`
+		Coverage          []CoverageEntry            `json:"coverage,omitempty"`
+		ModuleAssessments []storage.ModuleAssessment `json:"module_assessments,omitempty"`
+		ManualLeads       []ManualLeadEntry          `json:"manual_leads,omitempty"`
+		Warnings          []string                   `json:"warnings,omitempty"`
+		AppendixNotes     string                     `json:"appendix_notes,omitempty"`
 	}
 	hdr := headerDoc{
 		SchemaVersion: meta.SchemaVersion,
@@ -391,11 +397,12 @@ func (e *Exporter) ExportJSONContext(ctx context.Context, w io.Writer, opts Opti
 		Partial: meta.Partial, Title: meta.Title, Summary: meta.Summary, Scope: meta.Scope,
 		Metrics: meta.Metrics, RootCauseGroups: meta.RootCauseGroups,
 		APIKeyValidations: meta.APIKeyValidations, AppendixNotes: meta.AppendixNotes,
-		TrafficEvidence: meta.TrafficEvidence,
-		PathDiscoveries: meta.PathDiscoveries,
-		Coverage:        meta.Coverage,
-		ManualLeads:     meta.ManualLeads,
-		Warnings:        meta.Warnings,
+		TrafficEvidence:   meta.TrafficEvidence,
+		PathDiscoveries:   meta.PathDiscoveries,
+		Coverage:          meta.Coverage,
+		ModuleAssessments: meta.ModuleAssessments,
+		ManualLeads:       meta.ManualLeads,
+		Warnings:          meta.Warnings,
 	}
 	hdrBytes, err := json.Marshal(hdr)
 	if err != nil {
@@ -492,17 +499,26 @@ func (e *Exporter) ExportCSVContext(ctx context.Context, w io.Writer, opts Optio
 		written++
 		if written%100 == 0 {
 			cw.Flush()
+			if err := cw.Error(); err != nil {
+				return err
+			}
 			pct := 5 + (written*90)/max(displayTotal, 1)
 			e.emit(opts, "rows", pct, written)
 		}
 		return nil
 	})
-	cw.Flush()
-	e.emit(opts, "footer", 100, written)
-	if errors.Is(err, errFindingLimitReached) {
-		return nil
+	if err != nil && !errors.Is(err, errFindingLimitReached) {
+		return err
 	}
-	return err
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cw.Flush()
+	if err := cw.Error(); err != nil {
+		return err
+	}
+	e.emit(opts, "footer", 100, written)
+	return nil
 }
 
 func (e *Exporter) ExportMarkdown(w io.Writer, opts Options) error {
@@ -563,14 +579,55 @@ func (e *Exporter) ExportMarkdownContext(ctx context.Context, w io.Writer, opts 
 			}
 		}
 	}
+	if len(meta.ModuleAssessments) > 0 {
+		if _, err := io.WriteString(w, "\n## Module assessments\n\n"+moduleAssessmentNote+"\n\n"); err != nil {
+			return err
+		}
+		for _, row := range meta.ModuleAssessments {
+			if _, err := fmt.Fprintf(w, "- **%s**: %s. Tested / received: %s. Eligible: %s. Skipped: %s. Recorded findings: %d.\n",
+				moduleAssessmentName(row.Module), moduleAssessmentState(row), moduleAssessmentFraction(row),
+				moduleAssessmentCount(row, row.InputsEligible), moduleAssessmentCount(row, row.InputsSkipped), row.RecordedFindings); err != nil {
+				return err
+			}
+			for _, item := range row.SkipReasons {
+				if _, err := fmt.Fprintf(w, "  - %s: %d\n", moduleAssessmentReason(item.Reason), item.Count); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	if len(meta.APIKeyValidations) > 0 {
 		e.emit(opts, "api_keys", 20, 0)
 		if _, err := io.WriteString(w, "\n## API Key / Token Validation\n\n"); err != nil {
 			return err
 		}
 		for _, k := range meta.APIKeyValidations {
-			if _, err := fmt.Fprintf(w, "### %s (%s)\n- Risk: %s\n- Remediation: %s\n\n", k.Service, k.Status, k.Risk, k.Remediation); err != nil {
+			if _, err := fmt.Fprintf(w, "### %s (%s)\n- Risk: %s\n- Remediation: %s\n\n", k.Service, credentialStatusLabel(k.Status), k.Risk, k.Remediation); err != nil {
 				return err
+			}
+			if k.MaskedKey != "" {
+				if _, err := fmt.Fprintf(w, "- Masked key: %s\n", k.MaskedKey); err != nil {
+					return err
+				}
+				if k.Line > 0 {
+					if _, err := fmt.Fprintf(w, "- Line: %d\n", k.Line); err != nil {
+						return err
+					}
+				}
+				if k.SourceFile != "" {
+					if _, err := io.WriteString(w, "\nSource file:\n\n"+markdownCodeBlock("text", k.SourceFile)); err != nil {
+						return err
+					}
+				} else if _, err := io.WriteString(w, "\n"); err != nil {
+					return err
+				}
+			}
+			if k.Details != "" {
+				// Indent every line as code so a token cannot terminate a fence
+				// and inject Markdown/HTML into the report.
+				if _, err := fmt.Fprintf(w, "    %s\n\n", strings.ReplaceAll(k.Details, "\n", "\n    ")); err != nil {
+					return err
+				}
 			}
 		}
 	}

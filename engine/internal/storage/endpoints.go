@@ -32,13 +32,23 @@ func (db *DB) SaveDiscoveredEndpoint(scanID string, ep interface{}) error {
 	if fields.NormalizedURL == "" {
 		fields.NormalizedURL = fields.URL
 	}
-	_ = db.EnsureScan(scanID)
+	if err := db.EnsureScan(scanID); err != nil {
+		return fmt.Errorf("ensure scan: %w", err)
+	}
 
 	var existingTrail string
 	_ = db.conn.QueryRow(`SELECT discovery_trail_json FROM endpoints WHERE scan_id = ? AND url = ? AND method = ?`,
 		scanID, fields.URL, fields.Method).Scan(&existingTrail)
 
+	existingTrail, err = db.openDiscoveryTrail(existingTrail)
+	if err != nil {
+		return err
+	}
 	trail := mergeDiscoveryTrail(existingTrail, string(b))
+	trail, err = db.protectDiscoveryTrail(trail)
+	if err != nil {
+		return err
+	}
 	_, err = db.conn.Exec(`
 INSERT OR IGNORE INTO endpoints (scan_id, url, method, normalized_url, discovery_source, discovery_confidence, discovery_trail_json)
 VALUES (?, ?, ?, ?, ?, ?, ?)`,

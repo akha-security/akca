@@ -165,6 +165,25 @@ func payloadsForClass(payloads []payloadgen.Payload, vulnClass string) []payload
 	return out
 }
 
+func mergeUniquePayloads(parts ...[]payloadgen.Payload) []payloadgen.Payload {
+	seen := make(map[string]struct{})
+	var out []payloadgen.Payload
+	for _, list := range parts {
+		for _, p := range list {
+			if p.Value == "" {
+				continue
+			}
+			key := p.Value + "\x00" + p.ExpectedSignal
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func snapshot(rr httpclient.ResponseRecord) verification.ResponseSnapshot {
 	ct := ""
 	for k, v := range rr.Headers {
@@ -263,9 +282,7 @@ func (r *Runner) verifyAndBuildWithCandidate(ctx context.Context, module string,
 	if module == "sqli" && !sqliFindingAllowed(p, signal, baseline.Response, probe.Response, oastURL) {
 		return nil
 	}
-	verifiedDOMExecution := module == "xss" && domExecuted &&
-		(signal == "dom_execution" || signal == "reflected_browser_execution")
-	if !verifiedDOMExecution && !moduleSignalConfirmed(module, p, signal, baseline.Response, probe.Response, domExecuted, oastURL) {
+	if !moduleSignalConfirmed(module, p, signal, baseline.Response, probe.Response, domExecuted, oastURL) {
 		return nil
 	}
 	if isPendingOASTSignal(signal, oastURL) {

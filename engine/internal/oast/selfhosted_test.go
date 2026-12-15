@@ -61,3 +61,32 @@ func TestInteractionStrengthRanksHTTPAboveDNS(t *testing.T) {
 		t.Fatal("HTTP callback must be stronger evidence than DNS-only")
 	}
 }
+
+func TestSelfHostedInteractionQueueIsBounded(t *testing.T) {
+	provider := NewSelfHostedProvider(SelfHostedConfig{
+		Domain: "127.0.0.1", HTTPAddr: "127.0.0.1:0", MaxInteractions: 2,
+	})
+	if err := provider.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer provider.Stop()
+	generated, err := provider.GenerateURL("flood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		response, err := http.Get(generated.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, response.Body)
+		_ = response.Body.Close()
+	}
+	interactions, err := provider.Poll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(interactions) != 2 {
+		t.Fatalf("interaction queue = %d, want cap of 2", len(interactions))
+	}
+}

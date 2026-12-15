@@ -480,3 +480,19 @@ func TestCPDoSRefactoredZeroFP(t *testing.T) {
 		}
 	})
 }
+
+func TestRunSSJSTriesEvalVariantsWhenResEndFails(t *testing.T) {
+	c := &activeDynamicClient{handler: func(method, rawURL string, headers map[string]string) httpclient.ResponseRecord {
+		decoded, _ := url.QueryUnescape(rawURL)
+		if strings.Contains(decoded, "(7777*7777).toString()") && !strings.Contains(decoded, "res.end") {
+			return httpclient.ResponseRecord{StatusCode: 200, Body: "60481729"}
+		}
+		return httpclient.ResponseRecord{StatusCode: 200, Body: "normal"}
+	}}
+	findings := newActiveRunner(t, c).runSSJS(context.Background(), ScanTarget{
+		EndpointURL: "https://example.com/eval?expr=1", Parameter: "expr", Method: "GET", Location: "query",
+	})
+	if len(findings) != 1 || findings[0].Evidence.Signal != "ssjs_eval_arithmetic" {
+		t.Fatalf("expected SSJS to evaluate fallback expression when res.end() fails, got %+v", findings)
+	}
+}

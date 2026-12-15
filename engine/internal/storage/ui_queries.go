@@ -437,6 +437,7 @@ FROM findings WHERE id = ?`, findingID).Scan(
 	if d.EvidenceJSON == "" {
 		d.EvidenceJSON = ExtractEmbeddedEvidence(d.Description)
 	}
+	d.EvidenceJSON = db.openUIEvidence(d.EvidenceJSON)
 	if d.Parameter == "" && d.EvidenceJSON != "" {
 		ev := parseEvidenceBody(d.EvidenceJSON)
 		if ev.Parameter != "" {
@@ -482,7 +483,7 @@ WHERE finding_id = ? ORDER BY id ASC LIMIT 50`, findingID)
 			return nil, err
 		}
 		defer rows.Close()
-		out := scanEvidenceLazyRows(rows)
+		out := db.scanEvidenceLazyRows(rows)
 		if len(out) > 0 {
 			return out, nil
 		}
@@ -490,6 +491,7 @@ WHERE finding_id = ? ORDER BY id ASC LIMIT 50`, findingID)
 		if evidenceJSON == "" {
 			evidenceJSON = ExtractEmbeddedEvidence(description)
 		}
+		evidenceJSON = db.openUIEvidence(evidenceJSON)
 		if evidenceJSON != "" {
 			return []EvidenceLazy{{
 				ID:           -findingID,
@@ -511,10 +513,10 @@ WHERE scan_id = ? ORDER BY id ASC LIMIT 50`, scanID)
 		return nil, err
 	}
 	defer rows.Close()
-	return scanEvidenceLazyRows(rows), rows.Err()
+	return db.scanEvidenceLazyRows(rows), rows.Err()
 }
 
-func scanEvidenceLazyRows(rows *sql.Rows) []EvidenceLazy {
+func (db *DB) scanEvidenceLazyRows(rows *sql.Rows) []EvidenceLazy {
 	var out []EvidenceLazy
 	for rows.Next() {
 		var id int64
@@ -522,6 +524,7 @@ func scanEvidenceLazyRows(rows *sql.Rows) []EvidenceLazy {
 		if err := rows.Scan(&id, &typ, &raw); err != nil {
 			continue
 		}
+		raw = db.openUIEvidence(raw)
 		out = append(out, EvidenceLazy{
 			ID: id, EvidenceType: typ, HasBody: len(raw) > 0, Preview: evidencePreview(raw),
 		})
@@ -536,6 +539,19 @@ func evidencePreview(raw string) string {
 	return raw[:120] + "…"
 }
 
+func (db *DB) openUIEvidence(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	if opened, err := db.openEvidence(raw); err == nil && opened != "" {
+		raw = opened
+	}
+	if replayed, err := db.OpenSecureReplay(raw); err == nil && replayed != "" {
+		raw = replayed
+	}
+	return raw
+}
+
 func (db *DB) LoadEvidenceBody(evidenceID int64) (EvidenceBody, error) {
 	if evidenceID < 0 {
 		return db.loadEvidenceFromFinding(-evidenceID)
@@ -546,7 +562,7 @@ func (db *DB) LoadEvidenceBody(evidenceID int64) (EvidenceBody, error) {
 	if err != nil {
 		return body, err
 	}
-	return parseEvidenceBody(raw), nil
+	return parseEvidenceBody(db.openUIEvidence(raw)), nil
 }
 
 func (db *DB) loadEvidenceFromFinding(findingID int64) (EvidenceBody, error) {
@@ -563,7 +579,7 @@ SELECT COALESCE(evidence_json,''), COALESCE(description,'') FROM findings WHERE 
 	if evidenceJSON == "" {
 		return body, sql.ErrNoRows
 	}
-	return parseEvidenceBody(evidenceJSON), nil
+	return parseEvidenceBody(db.openUIEvidence(evidenceJSON)), nil
 }
 
 func parseEvidenceBody(raw string) EvidenceBody {

@@ -7,12 +7,19 @@ import (
 	"github.com/akha-security/akca/engine/internal/verification"
 )
 
+const maxSecondOrderMarkers = 512
+
 func (r *Runner) trackStoredMarker(endpointURL, parameter, marker string) {
 	if !r.cfg.EnableSecondOrderTracking || marker == "" {
 		return
 	}
+	key := endpointURL + "::" + parameter
 	r.storedMu.Lock()
-	r.stored[endpointURL+"::"+parameter] = marker
+	if _, exists := r.stored[key]; !exists && len(r.stored) >= maxSecondOrderMarkers {
+		r.storedMu.Unlock()
+		return
+	}
+	r.stored[key] = marker
 	r.storedMu.Unlock()
 	if r.db != nil {
 		if err := r.db.SaveSecondOrderMarker(r.scanID, endpointURL, parameter, marker); err != nil {
@@ -62,6 +69,11 @@ func (r *Runner) runSecondOrder(ctx context.Context, target ScanTarget) []Module
 		body := rr.Response.Body
 		if !strings.Contains(body, marker) {
 			continue
+		}
+		injectEndpoint := strings.SplitN(injectKey, "::", 2)[0]
+		if injectEndpoint != "" && injectEndpoint != target.EndpointURL {
+			r.emitDiscovery("second_order", target, "second_order_marker_reflected",
+				"Stored marker submitted at "+injectEndpoint+" was observed on "+target.EndpointURL)
 		}
 
 		domExecuted := false

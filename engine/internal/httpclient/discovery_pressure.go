@@ -11,8 +11,16 @@ var ErrHostDeferred = errors.New("active discovery deferred after WAF/rate-limit
 
 type discoveryPressureKey struct{}
 
+type activeScanKey struct{}
+
 func WithActiveScan(ctx context.Context) context.Context {
-	return context.WithValue(ctx, discoveryPressureKey{}, false)
+	ctx = context.WithValue(ctx, discoveryPressureKey{}, false)
+	return context.WithValue(ctx, activeScanKey{}, true)
+}
+
+func isActiveScan(ctx context.Context) bool {
+	active, _ := ctx.Value(activeScanKey{}).(bool)
+	return active
 }
 
 func WithBackgroundDiscovery(ctx context.Context) context.Context {
@@ -34,7 +42,7 @@ func (c *Client) RecoverHost(ctx context.Context, rawURL string) error {
 	if err != nil {
 		return err
 	}
-	host := u.Hostname()
+	host := originKey(u)
 	c.blockMu.Lock()
 	if c.hostBlocks[host] == 0 {
 		c.blockMu.Unlock()
@@ -90,7 +98,7 @@ func (c *Client) HostUnderPressure(rawURL string) bool {
 	}
 	c.blockMu.Lock()
 	defer c.blockMu.Unlock()
-	return c.hostBlocks[u.Hostname()] > 0
+	return c.hostBlocks[originKey(u)] > 0
 }
 
 // HostCooldownRemaining reports the current server/WAF wait for a URL. The
@@ -98,10 +106,10 @@ func (c *Client) HostUnderPressure(rawURL string) bool {
 // HTTP client is allowed to send the request.
 func (c *Client) HostCooldownRemaining(rawURL string) time.Duration {
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Hostname() == "" {
+	if err != nil || originKey(u) == "" {
 		return 0
 	}
-	until, blocked := c.circuitOpen(u.Hostname())
+	until, blocked := c.circuitOpen(originKey(u))
 	if !blocked {
 		return 0
 	}

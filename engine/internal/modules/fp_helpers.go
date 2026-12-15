@@ -151,25 +151,40 @@ func raceConditionConfirmed(successBodies []string) bool {
 }
 
 func sqliFindingAllowed(p payloadgen.Payload, signal string, baseline, probe httpclient.ResponseRecord, oastURL string) bool {
-	// A 4xx status alone cannot establish response/timing SQLi proof.
-	// Runtime SQL sink traces and OAST callbacks use independent proof paths.
-	if isSQLiClientError(baseline.StatusCode) || isSQLiClientError(probe.StatusCode) {
-		// A validation status is not proof. A new vendor-specific SQL exception
-		// may still be evaluated by the independent replay/control verifier.
-		if signal != "error_based" || !sqlErrorStatus(baseline.StatusCode) || !sqlErrorStatus(probe.StatusCode) ||
-			!sqliVendorErrorRe.MatchString(probe.Body) || sqliVendorErrorRe.MatchString(baseline.Body) {
-			return false
-		}
+	// Reject access denials, rate limits, method rejections, and CDN/infra errors.
+	if probe.StatusCode == http.StatusForbidden || baseline.StatusCode == http.StatusForbidden ||
+		probe.StatusCode == http.StatusMethodNotAllowed || baseline.StatusCode == http.StatusMethodNotAllowed ||
+		probe.StatusCode == http.StatusTooManyRequests || baseline.StatusCode == http.StatusTooManyRequests {
+		return false
 	}
 	// CDN / reverse-proxy errors are never valid SQLi evidence.
 	if isInfrastructureError(probe.StatusCode) {
 		return false
 	}
-	// A method-rejection page proves that the selected request shape was not
-	// accepted by the endpoint. Its latency and body are not SQL execution
-	// evidence, even when they happen to match a timing or differential probe.
-	if probe.StatusCode == http.StatusMethodNotAllowed || baseline.StatusCode == http.StatusMethodNotAllowed {
-		return false
+	if isSQLiClientError(baseline.StatusCode) || isSQLiClientError(probe.StatusCode) {
+		switch signal {
+		case "boolean_pair_confirmed":
+			// Allow 401 (login auth bypass: 401 -> 200/302) and 404 (lookup miss -> hit),
+			// while continuing to reject validation errors such as 400 Bad Request and 422.
+			baseOK := !isSQLiClientError(baseline.StatusCode) || sqliAuthOrLookupStatus(baseline.StatusCode)
+			probeOK := !isSQLiClientError(probe.StatusCode) || sqliAuthOrLookupStatus(probe.StatusCode)
+			if !baseOK || !probeOK || (baseline.StatusCode >= 400 && probe.StatusCode >= 400) {
+				return false
+			}
+		case "timing_differential", "delayed_timing_confirmed":
+			// POST/API login endpoints routinely return 401 on normal failed attempts
+			// even while SQL SLEEP/PG_SLEEP executed server-side.
+			baseOK := !isSQLiClientError(baseline.StatusCode) || baseline.StatusCode == http.StatusUnauthorized
+			probeOK := !isSQLiClientError(probe.StatusCode) || probe.StatusCode == http.StatusUnauthorized
+			if !baseOK || !probeOK {
+				return false
+			}
+		default:
+			if signal != "error_based" || !sqlErrorStatus(baseline.StatusCode) || !sqlErrorStatus(probe.StatusCode) ||
+				!sqliVendorErrorRe.MatchString(probe.Body) || sqliVendorErrorRe.MatchString(baseline.Body) {
+				return false
+			}
+		}
 	}
 	if signal == "union_signal" {
 		if statusOnlyDifferential(probe.StatusCode, baseline.StatusCode) {
@@ -183,7 +198,11 @@ func sqliFindingAllowed(p payloadgen.Payload, signal string, baseline, probe htt
 }
 
 func sqlErrorStatus(status int) bool {
-	return (status >= 200 && status < 400) || status == 400 || status == 422 || status == 500 || status == 501
+	return (status >= 200 && status < 400) || status == 400 || status == 401 || status == 422 || status == 500 || status == 501
+}
+
+func sqliAuthOrLookupStatus(status int) bool {
+	return status == http.StatusUnauthorized || status == http.StatusNotFound
 }
 
 func isSQLiClientError(status int) bool {

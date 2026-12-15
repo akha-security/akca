@@ -62,6 +62,8 @@ func New(engine Engine, bearerToken string) (*Server, error) {
 	return &Server{engine: engine, token: bearerToken, state: state{Status: "idle"}}, nil
 }
 
+const maxJSONBodyBytes = 8 << 20
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", s.health)
@@ -77,7 +79,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/jobs/{id}/complete", s.completeJob)
 	mux.HandleFunc("POST /v1/jobs/{id}/fail", s.failJob)
 	mux.HandleFunc("POST /v1/jobs/{id}/cancel", s.cancelJob)
-	return securityHeaders(s.authenticate(mux))
+	root := http.NewServeMux()
+	// Liveness probes must not require a bearer token; the authenticated
+	// /v1/health endpoint remains for API clients that already send one.
+	root.HandleFunc("GET /healthz", s.health)
+	root.Handle("/", s.authenticate(mux))
+	return securityHeaders(root)
 }
 
 func (s *Server) enqueueJob(w http.ResponseWriter, r *http.Request) {
@@ -224,9 +231,14 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, destination any) bool {
 		writeError(w, http.StatusUnsupportedMediaType, "Content-Type application/json required")
 		return false
 	}
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(destination); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "request body exceeds 8 MiB")
+			return false
+		}
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return false
 	}

@@ -24,6 +24,12 @@ func TestIsPlausibleEndpointURL(t *testing.T) {
 		"https://example.com/odata/Products(1)",
 		"https://example.com/scripts/module.exports.js",
 		"https://example.com/search?q=a%26%26b",
+		"http://lab.test/ssrf/fetch?url=http://example.com",
+		"http://lab.test/ssrf/img?src=http://example.com/img.png",
+		"http://lab.test/ssrf/proxy?target=http://example.com",
+		"http://lab.test/ssrf/scheme?url=http://example.com",
+		"http://lab.test/xss/url?link=http://example.com",
+		"https://example.com/oauth/authorize?redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb",
 	}
 	for _, u := range ok {
 		if !IsPlausibleEndpointURL(u) {

@@ -111,6 +111,15 @@ func DefaultScenarios() []Scenario {
 		{ID: "account_enumeration_vulnerable", VulnClass: "account_enum", Fixture: "interleaved known/unknown stable response fixture", EndpointPath: "/parity/auth/forgot", TargetMode: "full", Vulnerable: true, Capability: "auth_parity"},
 		{ID: "rate_limit_missing_vulnerable", VulnClass: "rate_limit", Fixture: "configured account threshold fixture", EndpointPath: "/parity/auth/login", TargetMode: "full", Vulnerable: true, Capability: "auth_parity"},
 		{ID: "mass_assignment_state_vulnerable", VulnClass: "mass_assignment", Fixture: "persisted role mutation with cleanup fixture", EndpointPath: "/parity/api/profile", TargetMode: "full", Vulnerable: true, Capability: "auth_parity"},
+		{ID: "dom_taint_postmessage_vulnerable", VulnClass: "dom_taint", Fixture: "postMessage listener missing origin verification fixture", EndpointPath: "/static/client.js", TargetMode: "full", Vulnerable: true},
+		{ID: "saml_metadata_weak_vulnerable", VulnClass: "saml_security", Fixture: "unsigned SAML assertion and HTTP ACS metadata fixture", EndpointPath: "/saml/metadata", TargetMode: "full", Vulnerable: true},
+		{ID: "account_recovery_headers_vulnerable", VulnClass: "account_recovery", Fixture: "recovery token URL missing no-store and Referrer-Policy fixture", EndpointPath: "/reset-password", TargetMode: "full", Vulnerable: true},
+		{ID: "grpc_reflection_surface_vulnerable", VulnClass: "grpc_scan", Fixture: "gRPC-Web and reflection enabled fixture", EndpointPath: "/grpc.service/Get", TargetMode: "full", Vulnerable: true},
+		{ID: "cors_origin_reflection_vulnerable", VulnClass: "cors", Fixture: "credentialed untrusted Origin reflection fixture", EndpointPath: "/api/cors-data", TargetMode: "full", Vulnerable: true},
+		{ID: "cookie_missing_flags_vulnerable", VulnClass: "cookie_security", Fixture: "session cookie missing HttpOnly and SameSite fixture", EndpointPath: "/session/login", TargetMode: "full", Vulnerable: true},
+		{ID: "host_header_reflection_vulnerable", VulnClass: "host_header", Fixture: "untrusted Host/X-Forwarded-Host link reflection fixture", EndpointPath: "/host-check", TargetMode: "full", Vulnerable: true},
+		{ID: "swagger_spec_exposed_vulnerable", VulnClass: "swagger_exposure", Fixture: "public Swagger 2.0 specification JSON fixture", EndpointPath: "/swagger-check", TargetMode: "full", Vulnerable: true},
+		{ID: "security_headers_missing_vulnerable", VulnClass: "security_headers", Fixture: "HTML root missing critical security headers fixture", EndpointPath: "/", TargetMode: "full", Vulnerable: true},
 
 		{ID: "constant_framework_error_safe", VulnClass: "sqli", Fixture: "constant SQL-looking framework error", EndpointPath: "/api/users", TargetMode: "patched"},
 		{ID: "ssrf_payload_echo_safe", VulnClass: "ssrf", Fixture: "escaped URL payload echo", EndpointPath: "/api/fetch", TargetMode: "patched"},
@@ -132,6 +141,15 @@ func DefaultScenarios() []Scenario {
 		{ID: "account_enumeration_generic_safe", VulnClass: "account_enum", Fixture: "uniform known/unknown recovery response", EndpointPath: "/parity/auth/forgot", TargetMode: "patched", Capability: "auth_parity"},
 		{ID: "rate_limit_enforced_safe", VulnClass: "rate_limit", Fixture: "configured threshold block response", EndpointPath: "/parity/auth/login", TargetMode: "patched", Capability: "auth_parity"},
 		{ID: "mass_assignment_ignored_safe", VulnClass: "mass_assignment", Fixture: "server-side privilege-field allowlist", EndpointPath: "/parity/api/profile", TargetMode: "patched", Capability: "auth_parity"},
+		{ID: "dom_taint_postmessage_safe", VulnClass: "dom_taint", Fixture: "postMessage listener with strict origin verification", EndpointPath: "/static/client.js", TargetMode: "patched"},
+		{ID: "saml_metadata_hardened_safe", VulnClass: "saml_security", Fixture: "signed SAML assertions with HTTPS ACS metadata", EndpointPath: "/saml/metadata", TargetMode: "patched"},
+		{ID: "account_recovery_headers_safe", VulnClass: "account_recovery", Fixture: "recovery token URL with Cache-Control no-store and Referrer-Policy no-referrer", EndpointPath: "/reset-password", TargetMode: "patched"},
+		{ID: "grpc_reflection_disabled_safe", VulnClass: "grpc_scan", Fixture: "gRPC-Web and reflection disabled control", EndpointPath: "/grpc.service/Get", TargetMode: "patched"},
+		{ID: "cors_strict_origin_safe", VulnClass: "cors", Fixture: "strict CORS absent untrusted origin reflection control", EndpointPath: "/api/cors-data", TargetMode: "patched"},
+		{ID: "cookie_hardened_flags_safe", VulnClass: "cookie_security", Fixture: "HttpOnly and SameSite=Strict session cookie control", EndpointPath: "/session/login", TargetMode: "patched"},
+		{ID: "host_header_canonical_safe", VulnClass: "host_header", Fixture: "canonical host link control", EndpointPath: "/host-check", TargetMode: "patched"},
+		{ID: "swagger_spec_disabled_safe", VulnClass: "swagger_exposure", Fixture: "disabled Swagger/OpenAPI endpoint control", EndpointPath: "/swagger-check", TargetMode: "patched"},
+		{ID: "security_headers_hardened_safe", VulnClass: "security_headers", Fixture: "HTML root with full hardened security headers control", EndpointPath: "/", TargetMode: "patched"},
 	}
 	classes := []struct {
 		class, path, fixture string
@@ -703,6 +721,9 @@ func findingPath(raw string) string {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return ""
+	}
+	if parsed.Path == "" && parsed.Host != "" {
+		return "/"
 	}
 	return strings.ToLower(parsed.Path)
 }

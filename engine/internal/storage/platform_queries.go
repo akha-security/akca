@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"runtime"
 	"time"
+
+	"github.com/akha-security/akca/engine/internal/cronexpr"
 )
 
 type HealthMetrics struct {
 	EngineStatus     string             `json:"engine_status"`
 	EventBacklog     int                `json:"event_backlog"`
-	DBWriteLatencyMs float64            `json:"db_write_latency_ms"`
+	DBPingLatencyMs  *float64           `json:"db_ping_latency_ms"`
+	DBWriteLatencyMs *float64           `json:"db_write_latency_ms"`
+	DBSizeMB         float64            `json:"db_size_mb"`
 	MemoryMB         float64            `json:"memory_mb"`
 	Goroutines       int                `json:"goroutines"`
 	ThroughputRPS    float64            `json:"throughput_rps"`
@@ -53,6 +57,7 @@ type ScheduledScanRow struct {
 	ID             string `json:"id"`
 	CronExpression string `json:"cron_expression"`
 	ConfigJSON     string `json:"config_json"`
+	ConfigSecret   string `json:"-"`
 	Enabled        bool   `json:"enabled"`
 	NextRunAt      string `json:"next_run_at,omitempty"`
 	CreatedAt      string `json:"created_at"`
@@ -86,49 +91,61 @@ type CommandCenterRow struct {
 }
 
 func (db *DB) HealthMetricsUI(scanID string) (HealthMetrics, error) {
-	m := HealthMetrics{
-		EngineStatus:    "healthy",
-		ModuleBreakdown: make(map[string]float64),
-	}
+	m := HealthMetrics{EngineStatus: "unknown"}
 	var memStats runtime.MemStats
 	runtime.ReadMemStats(&memStats)
 	m.Goroutines = runtime.NumGoroutine()
-	currentMemMB := float64(memStats.Alloc) / (1024 * 1024)
+	m.MemoryMB = float64(memStats.Alloc) / (1024 * 1024)
 
-	startPing := time.Now()
-	var pingCheck int
-	if err := db.conn.QueryRow(`SELECT 1`).Scan(&pingCheck); err == nil {
-		m.DBWriteLatencyMs = float64(time.Since(startPing).Microseconds()) / 1000.0
+	start := time.Now()
+	if err := db.Ping(); err != nil {
+		m.EngineStatus = "degraded"
+		return m, err
+	}
+	pingMs := float64(time.Since(start)) / float64(time.Millisecond)
+	m.DBPingLatencyMs = &pingMs
+	m.EngineStatus = "healthy"
+	if size, err := db.DatabaseSizeBytes(); err == nil {
+		m.DBSizeMB = float64(size) / (1024 * 1024)
 	}
 
-	_ = db.conn.QueryRow(`SELECT COUNT(*) FROM timeline_events WHERE scan_id = ?`, scanID).Scan(&m.EventBacklog)
-	snaps, _ := db.ListHealthSnapshotRecords(scanID, 20)
-	for _, s := range snaps {
-		var parsed map[string]interface{}
-		_ = json.Unmarshal([]byte(s.MetricsJSON), &parsed)
-		m.History = append(m.History, HealthSnapshot{
-			TS:            s.CreatedAt,
-			MemoryMB:      floatOr(parsed, "memory_mb", currentMemMB),
-			ThroughputRPS: floatOr(parsed, "throughput_rps", 0),
-			EventBacklog:  int(floatOr(parsed, "event_backlog", 0)),
-		})
+	snaps, err := db.ListHealthSnapshotRecords(scanID, 20)
+	if err != nil {
+		m.EngineStatus = "degraded"
+		return m, err
 	}
-	if len(m.History) > 0 {
-		last := m.History[len(m.History)-1]
-		m.MemoryMB = last.MemoryMB
-		m.ThroughputRPS = last.ThroughputRPS
-	} else {
-		m.MemoryMB = currentMemMB
-		m.ThroughputRPS = 0.0
+	for i := len(snaps) - 1; i >= 0; i-- {
+		s := snaps[i]
+		var parsed struct {
+			MemoryMB         float64            `json:"memory_mb"`
+			LegacyRate       float64            `json:"throughput_rps"`
+			RequestRate      *float64           `json:"request_rate"`
+			EventBacklog     int                `json:"event_backlog"`
+			MetricsVersion   int                `json:"metrics_version"`
+			DBWriteLatencyMs *float64           `json:"db_write_latency_ms"`
+			ModuleRuntime    map[string]float64 `json:"module_runtime"`
+		}
+		if err := json.Unmarshal([]byte(s.MetricsJSON), &parsed); err != nil {
+			continue
+		}
+		rate := parsed.LegacyRate
+		if parsed.RequestRate != nil {
+			rate = *parsed.RequestRate
+		}
+		m.History = append(m.History, HealthSnapshot{TS: s.CreatedAt, MemoryMB: parsed.MemoryMB,
+			ThroughputRPS: rate, EventBacklog: parsed.EventBacklog})
+		m.ThroughputRPS = rate
+		m.EventBacklog = parsed.EventBacklog
+		// Older rows label ping as a write and may contain synthetic times.
+		if parsed.MetricsVersion >= 2 {
+			m.DBWriteLatencyMs = parsed.DBWriteLatencyMs
+			m.ModuleBreakdown = parsed.ModuleRuntime
+		} else {
+			m.DBWriteLatencyMs = nil
+			m.ModuleBreakdown = nil
+		}
 	}
 	return m, nil
-}
-
-func floatOr(m map[string]interface{}, key string, def float64) float64 {
-	if v, ok := m[key].(float64); ok {
-		return v
-	}
-	return def
 }
 
 func (db *DB) ListPackVersions(packType string) ([]PackVersion, error) {
@@ -197,7 +214,7 @@ func (db *DB) ListBenchmarkResults(limit int) ([]BenchmarkRow, error) {
 }
 
 func (db *DB) ListScheduledScans() ([]ScheduledScanRow, error) {
-	rows, err := db.conn.Query(`SELECT id, cron_expression, config_json, enabled, COALESCE(next_run_at,''), created_at FROM scheduled_scans ORDER BY created_at DESC`)
+	rows, err := db.conn.Query(`SELECT id, cron_expression, config_json, COALESCE(config_secret,''), enabled, COALESCE(next_run_at,''), created_at FROM scheduled_scans ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -206,7 +223,7 @@ func (db *DB) ListScheduledScans() ([]ScheduledScanRow, error) {
 	for rows.Next() {
 		var r ScheduledScanRow
 		var enabled int
-		if err := rows.Scan(&r.ID, &r.CronExpression, &r.ConfigJSON, &enabled, &r.NextRunAt, &r.CreatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.CronExpression, &r.ConfigJSON, &r.ConfigSecret, &enabled, &r.NextRunAt, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		r.Enabled = enabled == 1
@@ -215,16 +232,22 @@ func (db *DB) ListScheduledScans() ([]ScheduledScanRow, error) {
 	return out, rows.Err()
 }
 
-func (db *DB) SaveScheduledScan(id, cron, configJSON string, enabled bool) error {
+func (db *DB) SaveScheduledScan(id, cron, configJSON, configSecret string, enabled bool) error {
+	nextRun, err := NextRunAfter(cron, time.Now().UTC())
+	if err != nil {
+		return err
+	}
 	en := 0
 	if enabled {
 		en = 1
 	}
-	_, err := db.conn.Exec(`
-INSERT INTO scheduled_scans (id, cron_expression, config_json, enabled, next_run_at)
-VALUES (?, ?, ?, ?, datetime('now', '+1 day'))
-ON CONFLICT(id) DO UPDATE SET cron_expression=excluded.cron_expression, config_json=excluded.config_json, enabled=excluded.enabled`,
-		id, cron, configJSON, en)
+	_, err = db.conn.Exec(`
+INSERT INTO scheduled_scans (id, cron_expression, config_json, config_secret, enabled, next_run_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET cron_expression=excluded.cron_expression, config_json=excluded.config_json,
+  config_secret=excluded.config_secret, enabled=excluded.enabled, next_run_at=excluded.next_run_at,
+  lease_owner=NULL, lease_until=NULL`,
+		id, cron, configJSON, configSecret, en, nextRun.UTC().Format(time.RFC3339))
 	return err
 }
 
@@ -253,40 +276,6 @@ FROM scheduled_scan_runs WHERE schedule_id = ? ORDER BY id DESC LIMIT ?`, schedu
 		out = append(out, r)
 	}
 	return out, rows.Err()
-}
-
-func (db *DB) CompareScansUI(prevScanID, currScanID string) (ComparisonDiff, error) {
-	diff := ComparisonDiff{PreviousScanID: prevScanID, CurrentScanID: currScanID, Summary: map[string]interface{}{}}
-	row := db.conn.QueryRow(`SELECT diff_json FROM comparison_scan_diffs WHERE previous_scan_id = ? AND current_scan_id = ? ORDER BY id DESC LIMIT 1`,
-		prevScanID, currScanID)
-	var raw string
-	if row.Scan(&raw) == nil && raw != "" {
-		_ = json.Unmarshal([]byte(raw), &diff)
-		return diff, nil
-	}
-	prevFindings, _ := db.ListFindings(prevScanID, 500, 0)
-	currFindings, _ := db.ListFindings(currScanID, 500, 0)
-	prevSet := map[string]bool{}
-	currSet := map[string]bool{}
-	for _, f := range prevFindings {
-		key := f.Title + "|" + f.EndpointURL
-		prevSet[key] = true
-	}
-	for _, f := range currFindings {
-		key := f.Title + "|" + f.EndpointURL
-		currSet[key] = true
-		if !prevSet[key] {
-			diff.NewFindings = append(diff.NewFindings, f.Title)
-		}
-	}
-	for key := range prevSet {
-		if !currSet[key] {
-			diff.ResolvedFindings = append(diff.ResolvedFindings, key)
-		}
-	}
-	diff.Summary["new_count"] = len(diff.NewFindings)
-	diff.Summary["resolved_count"] = len(diff.ResolvedFindings)
-	return diff, nil
 }
 
 func (db *DB) SaveCommandCenterRequest(scanID, reqJSON, respJSON string) (int64, error) {
@@ -364,11 +353,28 @@ func CronHumanPreview(expr string) string {
 	case "0 9 * * 1":
 		return "Every Monday at 09:00"
 	default:
-		return fmt.Sprintf("Cron: %s (next run estimated)", expr)
+		return fmt.Sprintf("Cron: %s", expr)
 	}
 }
 
+// NextRunAfter computes the first scheduled run strictly after the provided
+// time using the same parser that validates newly created schedules.
+func NextRunAfter(expr string, after time.Time) (time.Time, error) {
+	schedule, err := cronexpr.Parse(expr)
+	if err != nil {
+		return time.Time{}, err
+	}
+	next := schedule.Next(after)
+	if next.IsZero() {
+		return time.Time{}, fmt.Errorf("cron expression %q never matches", expr)
+	}
+	return next, nil
+}
+
 func NextRunEstimate(expr string) string {
-	_ = expr
-	return time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	next, err := NextRunAfter(expr, time.Now().UTC())
+	if err != nil {
+		return ""
+	}
+	return next.UTC().Format(time.RFC3339)
 }

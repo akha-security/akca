@@ -38,6 +38,8 @@ const (
 // externally received callback. RequestID identifies the actual exchange;
 // role/attempt IDs alone do not establish independent execution.
 type Observation struct {
+	// BrowserRendered records a separate renderer invocation, not an HTTP replay.
+	BrowserRendered bool            `json:"browser_rendered,omitempty"`
 	BrowserRead     bool            `json:"browser_read,omitempty"`
 	BrowserData     string          `json:"browser_data,omitempty"`
 	ID              string          `json:"id"`
@@ -136,6 +138,10 @@ func (o Observation) Valid() bool {
 		strings.TrimSpace(string(o.Role)) == "" || o.Attempt <= 0 || o.CreatedAt.IsZero() {
 		return false
 	}
+	if o.BrowserRendered {
+		return strings.HasPrefix(o.RequestID, "browser-") && o.RequestMethod == "GET" && o.RequestURL != "" &&
+			o.RequestHash != "" && o.ResponseHash != "" && o.NormalizedHash != "" && o.StatusCode == 0
+	}
 	if o.BrowserRead {
 		return (o.Role == RoleCrossOriginRead || o.Role == RoleNegativeControl) && o.ResponseHash == hashParts(o.BrowserData)
 	}
@@ -149,6 +155,16 @@ func (o Observation) Valid() bool {
 	return strings.TrimSpace(o.RequestMethod) != "" && strings.TrimSpace(o.RequestURL) != "" &&
 		strings.TrimSpace(o.RequestHash) != "" && strings.TrimSpace(o.ResponseHash) != "" &&
 		strings.TrimSpace(o.NormalizedHash) != "" && o.StatusCode > 0
+}
+
+// NewBrowserObservation must be called only after Render returned successfully.
+// Render does not expose HTTP status; never invent one from an earlier exchange.
+func NewBrowserObservation(scanID, module, endpoint, parameter, location string, role ObservationRole, attempt int, requestURL, markup string) Observation {
+	o := NewHTTPObservation(scanID, module, endpoint, parameter, location, role, attempt, "", "GET", requestURL, "", nil, ResponseSnapshot{Body: markup})
+	o.BrowserRendered = true
+	o.RequestID = "browser-" + uuid.NewString()
+	o.ID = hashParts(o.ID, o.RequestID)
+	return o
 }
 
 func ValidateObservations(items []Observation) bool {

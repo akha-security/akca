@@ -51,12 +51,21 @@ func (r *Runner) runXPathInjection(ctx context.Context, target ScanTarget) []Mod
 
 	probes := []xpathProbe{
 		{value: "' or '1'='1", variant: "quoted_boolean_or"},
+		{value: "\" or \"1\"=\"1", variant: "dquoted_boolean_or"},
 		{value: "' or ''='", variant: "empty_quote_or"},
+		{value: "\" or \"\"=\"", variant: "empty_dquote_or"},
+		{value: "') or ('1'='1", variant: "paren_quoted_or"},
+		{value: "\") or (\"1\"=\"1", variant: "paren_dquoted_or"},
+		{value: "' or true() or 'a'='b", variant: "xpath_true_func"},
 		{value: "'] | //user/*[1]", variant: "node_union_injection"},
+		{value: "\"] | //user/*[1]", variant: "dquote_node_union"},
+		{value: "'] | //* | //*[1='", variant: "wildcard_union_injection"},
 		{value: "1' or count(/child::node())>0 or '1'='1", variant: "count_predicate_injection"},
 		{value: "1 and count(//*)>0", variant: "count_all_nodes"},
+		{value: "1 or 1=1", variant: "numeric_boolean_or"},
 		{value: "admin' or '1'='1' or 'a'='a", variant: "admin_or_true"},
 		{value: "' or string-length(name(/*[1]))>0 or 'a'='a", variant: "string_length_boolean"},
+		{value: "' or substring(name(/*[1]),1,1)='a", variant: "substring_syntax_probe"},
 	}
 
 	var out []ModuleFinding

@@ -238,50 +238,61 @@ func php2ShellExplicitRootOrigin(configured []string, target ScanTarget) (string
 // worker's memory, so it is restricted to explicitly configured scan origins.
 func (r *Runner) runPHP2ShellActive(ctx context.Context, target ScanTarget, assessment *php2shell.Assessment) (httpclient.RequestResponse, bool) {
 	for _, probe := range []struct{ sizeMiB, parts int }{{1, 4000}, {8, 1020}, {20, 1020}} {
-		if ctx.Err() != nil {
-			r.emitPHP2ShellExchange("probe", target, httpclient.RequestResponse{}, ctx.Err(), map[string]interface{}{
-				"size_mib": probe.sizeMiB, "parts": probe.parts, "continue": false,
-				"stop_reason": "context cancelled", "request_attempted": false,
+		// A single generic 5xx may be a transient server fault. Retry the same
+		// probe size once before treating it as target pressure; never increase
+		// the body after a server error.
+		retried := false
+		for {
+			if ctx.Err() != nil {
+				r.emitPHP2ShellExchange("probe", target, httpclient.RequestResponse{}, ctx.Err(), map[string]interface{}{
+					"size_mib": probe.sizeMiB, "parts": probe.parts, "continue": false,
+					"stop_reason": "context cancelled", "request_attempted": false,
+				})
+				return httpclient.RequestResponse{}, false
+			}
+			body := php2ShellProbeBody(probe.sizeMiB, probe.parts)
+			rr, err := observedHTTP{r.client}.Do(httpclient.WithoutRedirects(ctx), "POST", target.EndpointURL, body, map[string]string{
+				"Content-Type": "multipart/form-data; boundary=",
+				"Connection":   "close",
 			})
-			return httpclient.RequestResponse{}, false
-		}
-		body := php2ShellProbeBody(probe.sizeMiB, probe.parts)
-		rr, err := observedHTTP{r.client}.Do(httpclient.WithoutRedirects(ctx), "POST", target.EndpointURL, body, map[string]string{
-			"Content-Type": "multipart/form-data; boundary=",
-			"Connection":   "close",
-		})
-		if err != nil {
-			r.emitPHP2ShellExchange("probe", target, rr, err, map[string]interface{}{
+			if err != nil {
+				r.emitPHP2ShellExchange("probe", target, rr, err, map[string]interface{}{
+					"size_mib": probe.sizeMiB, "parts": probe.parts,
+					"request_body_bytes": len(body), "continue": false,
+					"stop_reason": "transport error", "request_attempted": true,
+				})
+				return httpclient.RequestResponse{}, false
+			}
+			lower := strings.ToLower(rr.Response.Body)
+			memoryError := strings.Contains(lower, "allowed memory size of") &&
+				strings.Contains(lower, "bytes exhausted") && strings.Contains(lower, "unknown")
+			assessment.RecordActiveSignal(rr.Response.StatusCode, probe.sizeMiB, memoryError)
+			stopReason := php2ShellProbeStopReason(rr.Response.StatusCode, memoryError)
+			retry := !memoryError && rr.Response.StatusCode >= 500 && rr.Response.StatusCode < 600 && !retried
+			stop := stopReason != "" && !retry
+			r.emitPHP2ShellExchange("probe", target, rr, nil, map[string]interface{}{
 				"size_mib": probe.sizeMiB, "parts": probe.parts,
-				"request_body_bytes": len(body), "continue": false,
-				"stop_reason": "transport error", "request_attempted": true,
+				"request_body_bytes": len(body), "memory_error": memoryError,
+				"continue":          !stop,
+				"retrying":          retry,
+				"request_attempted": true,
+				"stop_reason":       stopReason,
 			})
-			return httpclient.RequestResponse{}, false
-		}
-		lower := strings.ToLower(rr.Response.Body)
-		memoryError := strings.Contains(lower, "allowed memory size of") &&
-			strings.Contains(lower, "bytes exhausted") && strings.Contains(lower, "unknown")
-		assessment.RecordActiveSignal(rr.Response.StatusCode, probe.sizeMiB, memoryError)
-		// A server-side error leaves the target's health uncertain.
-		// Never increase the work imposed on it after that response.
-		stopReason := php2ShellProbeStopReason(rr.Response.StatusCode, memoryError)
-		stop := stopReason != ""
-		r.emitPHP2ShellExchange("probe", target, rr, nil, map[string]interface{}{
-			"size_mib": probe.sizeMiB, "parts": probe.parts,
-			"request_body_bytes": len(body), "memory_error": memoryError,
-			"continue":          !stop,
-			"request_attempted": true,
-			"stop_reason":       stopReason,
-		})
-		if stop {
-			if memoryError {
-				return php2ShellCompactEvidence(probe, rr), true
+			if retry {
+				retried = true
+				continue
 			}
-			if rr.Response.StatusCode >= 500 && rr.Response.StatusCode < 600 && target.coverage != nil {
-				target.coverage.inconclusive.Store(true)
-				target.coverage.skipped(stopReason)
+			if stop {
+				if memoryError {
+					return php2ShellCompactEvidence(probe, rr), true
+				}
+				if rr.Response.StatusCode >= 500 && rr.Response.StatusCode < 600 && target.coverage != nil {
+					target.coverage.inconclusive.Store(true)
+					target.coverage.skipped(stopReason)
+				}
+				return httpclient.RequestResponse{}, false
 			}
-			return httpclient.RequestResponse{}, false
+			break
 		}
 	}
 	return httpclient.RequestResponse{}, false

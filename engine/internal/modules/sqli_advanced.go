@@ -833,7 +833,7 @@ func (r *Runner) booleanBlindSQLiProbe(ctx context.Context, target ScanTarget, b
 			controlValue = "1"
 		}
 		controlRR, err := r.probeForModule(ctx, "sqli", trueAttempt.Target, controlValue)
-		if err != nil || !usableBooleanSQLiResponse(controlRR.Response) {
+		if err != nil || !usableBooleanSQLiResponseForBaseline(controlRR.Response, baseline.Response.StatusCode) {
 			continue
 		}
 		matchesBase := bodyDiffRatio(normalizeVolatileFields(baseline.Response.Body),
@@ -845,7 +845,7 @@ func (r *Runner) booleanBlindSQLiProbe(ctx context.Context, target ScanTarget, b
 		}
 
 		proofRR := trueAttempt.RR
-		if orientation < 0 {
+		if orientation < 0 && falseRR.StatusCode < 400 {
 			p.Value = pair.falseVal
 			proofRR.Response = falseRR
 			proofRR.Request = falseAttempt.RR.Request

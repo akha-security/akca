@@ -2,6 +2,8 @@ package modules
 
 import (
 	"context"
+	"net/http"
+	"net/url"
 
 	"github.com/akha-security/akca/engine/internal/graphqlattack"
 	"github.com/akha-security/akca/engine/internal/httpclient"
@@ -30,11 +32,24 @@ func (r *Runner) runGraphQL(ctx context.Context, target ScanTarget) []ModuleFind
 	}
 	introspection, err := r.probeWithBody(ctx, target, graphQLIntrospectionQuery, "application/json", nil)
 	probes := graphqlattack.DiscoveryProbes()
+	if (err != nil || !graphqlattack.HasSchema(introspection.Response.Body)) && target.EndpointURL != "" {
+		// Fallback to GET query introspection when POST introspection is filtered.
+		if parsed, pErr := url.Parse(target.EndpointURL); pErr == nil {
+			q := parsed.Query()
+			q.Set("query", `{ __schema { queryType { name } types { kind name fields { name args { name defaultValue type { kind name ofType { kind name } } } type { kind name ofType { kind name } } } } } }`)
+			parsed.RawQuery = q.Encode()
+			if getRR, getErr := r.client.Do(ctx, http.MethodGet, parsed.String(), nil, r.wafHeadersForModule("graphql", parsed.String())); getErr == nil && graphqlattack.HasSchema(getRR.Response.Body) {
+				introspection = getRR
+				err = nil
+			}
+		}
+	}
 	if err == nil && graphqlattack.HasSchema(introspection.Response.Body) {
-		probes = append(probes, graphqlattack.SchemaProbes(introspection.Response.Body)...)
+		schemaProbes := graphqlattack.SchemaProbes(introspection.Response.Body)
+		probes = append(probes, schemaProbes...)
 		if r.emit != nil {
 			_ = r.emit("graphql_inventory", "GraphQL schema discovered; introspection alone is not a vulnerability", map[string]interface{}{
-				"endpoint": target.EndpointURL, "schema_queries": len(probes) - len(graphqlattack.DiscoveryProbes()),
+				"endpoint": target.EndpointURL, "schema_queries": len(schemaProbes),
 			})
 		}
 	}
@@ -52,6 +67,13 @@ func (r *Runner) runGraphQL(ctx context.Context, target ScanTarget) []ModuleFind
 		rr, err := r.probeWithBody(ctx, target, probe.Body, "application/json", nil)
 		if err != nil {
 			continue
+		}
+		if probe.Name == "field_suggestions" && r.emit != nil {
+			if suggestions := graphqlattack.ExtractFieldSuggestions(rr.Response.Body); len(suggestions) > 0 {
+				_ = r.emit("graphql_field_suggestions", "GraphQL validation error suggested schema field names", map[string]interface{}{
+					"endpoint": target.EndpointURL, "suggestions": suggestions,
+				})
+			}
 		}
 		r.graphqlFindings(ctx, target, baseline, rr, probe, seen, &out)
 	}
@@ -85,6 +107,10 @@ func (r *Runner) graphqlFindings(ctx context.Context, target ScanTarget, baselin
 			f.Title = "GraphQL Server Credential Material Exposure"
 			f.Severity = "high"
 			f.Description = "GraphQL response data contains recognizable server credential material. Credential validity and unauthorized access have not been established."
+		case "graphql_federation_sdl_exposure":
+			f.Title = "GraphQL Federation SDL Schema Exposure"
+			f.Severity = "medium"
+			f.Description = "The GraphQL endpoint exposes its full Apollo Federation SDL via _service { sdl }, revealing internal schema types and directives even when standard introspection may be restricted."
 		}
 		if r.recordFinding(ctx, out, f, "graphql", signal) {
 			seen[signal] = true
@@ -106,9 +132,14 @@ func (r *Runner) runWebSocket(ctx context.Context, target ScanTarget) []ModuleFi
 	}
 	probes := []struct{ payload, signal string }{
 		{`'`, "ws_database_error_disclosure"},
+		{`"`, "ws_database_error_disclosure"},
 		{`{"action":"akca_probe","value":"'"}`, "ws_database_error_disclosure"},
+		{`{"action":"akca_probe","id":"1 OR 1=1"}`, "ws_database_error_disclosure"},
 		{`{"action":`, "ws_stack_trace_disclosure"},
+		{`{"query":"{ akca_nonexistent }"}`, "ws_stack_trace_disclosure"},
 		{`{"action":"akca_probe"}`, "ws_server_secret_exposure"},
+		{`{"action":"akca_probe","msg":"{{11*13}}"}`, "ws_server_secret_exposure"},
+		{`{"action":"akca_probe","__proto__":{"polluted":"akca"}}`, "ws_stack_trace_disclosure"},
 	}
 	var out []ModuleFinding
 	for _, pr := range probes {

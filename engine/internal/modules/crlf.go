@@ -30,9 +30,18 @@ func (r *Runner) runCRLF(ctx context.Context, target ScanTarget) []ModuleFinding
 	token := "akca-crlf-" + tokenSeed
 	probes := []payloadgen.Payload{
 		defaultPayload("crlf", "raw_header_split", "\r\nX-Akca-CRLF: "+token, "crlf_header_injection"),
+		defaultPayload("crlf", "lf_only_header_split", "\nX-Akca-CRLF: "+token, "crlf_header_injection"),
+		defaultPayload("crlf", "cr_only_header_split", "\rX-Akca-CRLF: "+token, "crlf_header_injection"),
 		defaultPayload("crlf", "raw_set_cookie_split", "\r\nSet-Cookie: akca_crlf="+token+"; Path=/", "crlf_header_injection"),
+		defaultPayload("crlf", "lf_set_cookie_split", "\nSet-Cookie: akca_crlf="+token+"; Path=/", "crlf_header_injection"),
 		defaultPayload("crlf", "response_splitting_body", "\r\n\r\nAKCA_CRLF_BODY_"+token, "crlf_body_injection"),
 		defaultPayload("crlf", "double_decoded_header_split", "%0d%0aX-Akca-CRLF:%20"+token, "crlf_header_injection"),
+		defaultPayload("crlf", "double_decoded_lf_split", "%0aX-Akca-CRLF:%20"+token, "crlf_header_injection"),
+		defaultPayload("crlf", "double_encoded_crlf", "%250d%250aX-Akca-CRLF:%20"+token, "crlf_header_injection"),
+		defaultPayload("crlf", "space_prefix_header_split", " \r\nX-Akca-CRLF: "+token, "crlf_header_injection"),
+		defaultPayload("crlf", "tab_prefix_header_split", "\r\n\tX-Akca-CRLF: "+token, "crlf_header_injection"),
+		defaultPayload("crlf", "unicode_utf8_header_split", "\u560d\u560aX-Akca-CRLF: "+token, "crlf_header_injection"),
+		defaultPayload("crlf", "unicode_utf8_header_space_split", "\u560d\u560a\u5620X-Akca-CRLF: "+token, "crlf_header_injection"),
 	}
 	var out []ModuleFinding
 	for _, p := range probes {

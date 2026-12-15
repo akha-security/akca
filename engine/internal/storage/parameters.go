@@ -46,6 +46,10 @@ WHERE scan_id = ?
 		if err := rows.Scan(&ep.ID, &ep.URL, &ep.Method, &trailJSON); err != nil {
 			return nil, err
 		}
+		trailJSON, err = db.openDiscoveryTrail(trailJSON)
+		if err != nil {
+			return nil, err
+		}
 		var trail struct {
 			RequestTemplate *DiscoveryRequestTemplate `json:"request_template"`
 		}

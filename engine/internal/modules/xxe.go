@@ -15,7 +15,7 @@ func (r *Runner) runXXE(ctx context.Context, target ScanTarget) []ModuleFinding 
 	}
 	carriers := xxeCarriers(target)
 	if !xxeParserTarget(target, carriers) {
-		r.emitSkip("xxe", target, "XXE requires a captured parser request; invalid methods or non-upload multipart targets are not authorized")
+		r.emitSkip("xxe", target, "XXE requires a captured parser request; multipart uploads and unknown methods are not authorized")
 		return nil
 	}
 	var out []ModuleFinding

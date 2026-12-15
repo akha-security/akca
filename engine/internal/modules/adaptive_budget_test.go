@@ -50,11 +50,7 @@ func TestNormalSQLReachesLaterClassicPayloads(t *testing.T) {
 
 func TestRealHTTPAllocationIsChargedOnce(t *testing.T) {
 	var hits atomic.Int64
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte("<html><body>stable safe page</body></html>"))
-	}))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); w.Write([]byte("stable safe page")) }))
 	defer srv.Close()
 	cfg := config.DefaultScanConfig()
 	cfg.RequestBudget = 12
@@ -75,7 +71,7 @@ func TestRealHTTPAllocationIsChargedOnce(t *testing.T) {
 		return nil
 	}, cfg)
 	if _, err := r.RunModule(context.Background(), "xss", []ScanTarget{{EndpointURL: srv.URL + "?q=x", Method: "GET", Parameter: "q", Location: "query"}}); err == nil {
-		t.Fatal("budget-limited module must report incomplete coverage")
+		t.Fatalf("budget-limited module must report incomplete coverage: hits=%d event=%v", hits.Load(), finished)
 	}
 	if hits.Load() != 12 || finished["requests_used"] != int64(12) || finished["targets_budget_exhausted"] != 1 {
 		t.Fatalf("double-charge or lost coverage: hits=%d event=%v", hits.Load(), finished)

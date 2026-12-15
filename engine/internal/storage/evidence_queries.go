@@ -171,7 +171,36 @@ FROM findings WHERE scan_id = ? ORDER BY id DESC LIMIT ? OFFSET ?`, scanID, limi
 		return nil, err
 	}
 	defer rows.Close()
-	return scanFindings(rows)
+	return db.readPrivateFindings(rows)
+}
+
+func (db *DB) ListFindingScanIDs() ([]string, error) {
+	rows, err := db.conn.Query(`SELECT DISTINCT scan_id FROM findings WHERE scan_id IS NOT NULL ORDER BY scan_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (db *DB) ListFindingBatch(scanID string, beforeID int64, limit int) ([]FindingRecord, error) {
+	rows, err := db.conn.Query(`
+SELECT id, title, COALESCE(summary,''), COALESCE(description,''), severity, confidence, COALESCE(confidence_score,0), vuln_class,
+       COALESCE(endpoint_url,''), COALESCE(parameter,''), COALESCE(evidence_json,''), created_at
+FROM findings WHERE scan_id = ? AND id < ? ORDER BY id DESC LIMIT ?`, scanID, beforeID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return db.readPrivateFindings(rows)
 }
 
 func (db *DB) IterateFindings(scanID string, fn func(FindingRecord) error) error {
@@ -185,6 +214,10 @@ FROM findings WHERE scan_id = ? ORDER BY id ASC`, scanID)
 	defer rows.Close()
 	for rows.Next() {
 		rec, err := scanFindingRow(rows)
+		if err != nil {
+			return err
+		}
+		rec.EvidenceJSON, err = db.openEvidence(rec.EvidenceJSON)
 		if err != nil {
 			return err
 		}
@@ -549,9 +582,39 @@ WHERE scan_id = ? OR scan_id IS NULL ORDER BY id DESC LIMIT ?`, scanID, limit)
 		if err := rows.Scan(&rec.Service, &rec.Status, &rec.ResultJSON, &rec.CreatedAt); err != nil {
 			return nil, err
 		}
+		rec.ResultJSON, err = db.openEvidence(rec.ResultJSON)
+		if err != nil {
+			return nil, err
+		}
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+// IterateScanAPIKeyValidationRecords streams validation results for this scan
+// only. Unscoped results cannot establish the status of a detected key.
+func (db *DB) IterateScanAPIKeyValidationRecords(scanID string, fn func(APIKeyValidationRecord) error) error {
+	rows, err := db.conn.Query(`
+SELECT service, status, result_json, created_at FROM api_key_validation_results
+WHERE scan_id = ? ORDER BY id DESC`, scanID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rec APIKeyValidationRecord
+		if err := rows.Scan(&rec.Service, &rec.Status, &rec.ResultJSON, &rec.CreatedAt); err != nil {
+			return err
+		}
+		rec.ResultJSON, err = db.openEvidence(rec.ResultJSON)
+		if err != nil {
+			return err
+		}
+		if err := fn(rec); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 func (db *DB) SaveReportRecord(scanID, template, format, path, reportJSON string) error {
@@ -581,10 +644,17 @@ func (db *DB) SaveRootCauseCluster(scanID, key string, cluster interface{}) erro
 }
 
 func (db *DB) SaveAPIKeyValidation(scanID, service, status string, result interface{}) error {
-	raw, _ := json.Marshal(result)
-	_, err := db.conn.Exec(`
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	protected, err := db.protectAPIKeyResult(raw)
+	if err != nil {
+		return err
+	}
+	_, err = db.conn.Exec(`
 INSERT INTO api_key_validation_results (scan_id, service, status, result_json) VALUES (?, ?, ?, ?)`,
-		scanID, service, status, string(raw))
+		scanID, service, status, protected)
 	return err
 }
 
@@ -621,7 +691,7 @@ func (db *DB) ListFindingsFiltered(f FindingsFilter) ([]FindingRecord, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanFindings(rows)
+	return db.readPrivateFindings(rows)
 }
 
 func (db *DB) IterateFindingsFiltered(f FindingsFilter, fn func(FindingRecord) error) error {
@@ -635,6 +705,10 @@ func (db *DB) IterateFindingsFiltered(f FindingsFilter, fn func(FindingRecord) e
 	defer rows.Close()
 	for rows.Next() {
 		rec, err := scanFindingRow(rows)
+		if err != nil {
+			return err
+		}
+		rec.EvidenceJSON, err = db.openEvidence(rec.EvidenceJSON)
 		if err != nil {
 			return err
 		}
@@ -764,7 +838,10 @@ func (db *DB) DashboardMetrics(scanID string) (DashboardMetrics, error) {
 		}
 	}
 	_ = db.conn.QueryRow(`SELECT COUNT(*) FROM evidence WHERE scan_id = ?`, scanID).Scan(&m.EvidenceCount)
-	_ = db.conn.QueryRow(`SELECT COUNT(*) FROM oast_callbacks WHERE scan_id = ?`, scanID).Scan(&m.OASTCallbacks)
+	m.OASTCallbacks, err = db.countReportOASTCallbacks(scanID)
+	if err != nil {
+		return m, fmt.Errorf("count report OAST callbacks: %w", err)
+	}
 	_ = db.conn.QueryRow(`SELECT COUNT(*) FROM endpoints WHERE scan_id = ?`, scanID).Scan(&m.EndpointCount)
 
 	// Total Requests computation:

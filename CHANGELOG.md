@@ -7,36 +7,38 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [v0.3.5] - 2026-12-14
+## [v0.3.5] - 2026-12-16
 
-### Fixed
+### Added
 
-- Remove the `--guest` flag from headless `--dump-dom` invocations in `browserpool.HeadlessRenderer` so Chromium returns post-execution DOM output reliably for browser-backed XSS verification, and honor `AKCA_BROWSER_DISABLE_SANDBOX=1`.
-- Increase browser smoke-test and Windows crawler startup deadlines and configure `AKCA_BROWSER_DISABLE_SANDBOX=1` in CI/quality workflows.
-- Publish synchronized `engine/v0.3.5` Go submodule tags so `go install github.com/akha-security/akca/engine/cmd/akca@latest` installs the current release.
-
-## [v0.3.4] - 2026-12-13
+- Add `akca diff <scan1> <scan2>`, `akca history` (`list`), `akca init`, `akca completion <bash|zsh|powershell>`, `akca report --integration <jira|github_issues|defectdojo|slack|teams|waf>`, and scan-completion webhook alerts (`--notify-webhook`, `--notify-type`, `--notify-min-severity`).
+- Add multi-stage `Dockerfile` and `.dockerignore` bundling `akca`, `akca-api`, `akca-policy`, and Chromium under a non-root user.
+- Add `dom_taint` module wiring `internal/domtaint` static client-side analysis (`postMessage` listeners missing `event.origin` checks and direct DOM source-to-sink flows, skipping minified vendor bundles) into `full`, `xss`, and `passive` modes.
+- Add `saml_security` module auditing SAML 2.0 metadata for `WantAssertionsSigned="false"`, plaintext `http://` AssertionConsumerService endpoints, and deprecated SHA-1 signature/digest algorithms (`full`, `auth`, and `passive` modes).
+- Add read-only unauthenticated MCP (Model Context Protocol) JSON-RPC `tools/list` exposure detection in `llm_injection`.
+- Deepen `account_recovery` (token-in-query transport header checks for missing `Cache-Control: no-store` and `Referrer-Policy`), `grpc_scan` (`application/grpc-web-text` fallback and `grpc.health.v1.Health/Check` discovery), `graphql` (Apollo Federation `_service { sdl }` exposure and field-suggestion extraction), `ws_cswsh` (`Origin: null` fallback), `webhook_security` (expanded SaaS/payment/CI webhook route keywords), and `second_order` (bounded marker storage cap and cross-endpoint reflection discovery events).
+- Expand observed benchmark positive/negative fixture pairs from 13 to 22 (`dom_taint`, `saml_security`, `account_recovery`, `grpc_scan`, `cors`, `cookie_security`, `host_header`, `swagger_exposure`, and `security_headers`), plus unit tests in `internal/modules/new_modules_test.go`.
+- Unit tests for `internal/queue`, `internal/evidencestore`, `cmd/akca-policy`, Markdown code-fence escaping, and active WAF `403` vs. IP ban recovery.
 
 ### Changed
 
-- Preserve unmasked API keys, secrets, tokens, and full request/response evidence across findings storage, reports, CLI exports, workflows, and sensors.
+- Consolidate overlapping default `full`-scan module passes by folding `host_poisoning` forwarding-header checks into `host_header` and `oauth_flow_audit` query-token checks into `oauth`, and removing redundant duplicate catalog passes (`race_condition_sync`, `client_ssti`, `host_poisoning`, `oauth_flow_audit`, `ldap_xpath_injection`) from `fullScanModuleOrder` while retaining direct CLI/module compatibility.
+- Automatically throttle default scan pacing to 5 req/s per host (10 req/s global, 4 per-host workers) whenever a WAF is fingerprinted, while respecting explicit operator rate/concurrency flags.
+- Split `engine/cmd/akca/main.go` into focused files (`main.go`, `ui.go`, `console_writer.go`, `commands.go`).
+- Gate `release.yml` behind a `verify` job (`gofmt`, `go vet`, `go test`), add `govulncheck` and `go mod tidy -diff` to `quality.yml`, add Dependabot and CodeQL workflows, and avoid duplicating Linux CI runs in `ci.yml`.
+- Consolidate repository review documentation under `engine/docs/`, sanitize local filesystem paths in historical review notes, and update `SECURITY.md` supported versions to `0.3.x`.
 
 ### Fixed
 
-- Expand SSRF detection to probe URL-like parameters across GET, POST, PUT, and PATCH (JSON and form) surfaces, broaden AWS/internal markers, and detect structured internal responses.
-- Fix single-role IDOR confirmation, NoSQL delayed timing flush and JSON timing probes, and XSS handling for non-HTML baselines, 400/404 HTML responses, and `<script>` contexts.
-- Isolate per-module probe budgets in Group C and Group D checks so one module cannot starve sibling modules.
-- Broaden Open Redirect, LFI, and Command Injection native-value/route heuristics, add PUT/PATCH/multipart XXE carriers, and expand Mass Assignment (`POST` JSON) and Broken Auth coverage.
-
-## [v0.3.3] - 2026-12-06
-
-### Fixed
-
-- Keep blocked and inconclusive work distinct from completed assessments, and save module progress atomically when a stage exits.
-- Reject incomplete or mismatched proof, including unsupported XSS confirmations and interrupted SQLi baselines.
-- Isolate browser cookies and omit raw credentials from new module findings and callback evidence.
-- Skip unsafe writes and proxy-incompatible raw transports instead of reporting unverified success.
-- Count declared benchmark fixtures separately from measured outcomes.
+- Count `RolePositiveReplay` observations alongside `RolePositiveProbe` in `ProofConfiguration` verification (`internal/verification/proof_policy.go`), fixing silent suppression of multi-replay configuration findings in `ws_cswsh` and `cors`, and attach negative-control observations on cookie-authenticated `ws_cswsh` checks.
+- Normalize empty root URL paths to `/` in benchmark `findingPath` matching so origin-level modules (`security_headers`) match `EndpointPath: "/"` consistently.
+- Reject inert XSS markers and DOM evidence without a successful required negative control. At finding admission, reject observations that are invalid or not bound to the finding and its scan.
+- Keep blocked or inconclusive module coverage visible even when findings are present, and separate saved assessment outcomes from the work ledger. Reject incomplete benchmark records and report declared fixtures, observed coverage, and metric sample sizes separately.
+- Distinguish per-payload active WAF `403` rule blocks from real host-level IP bans / `429` rate limits using a clean `GET` verification probe, preventing active scans from stalling for 30 seconds on every blocked payload while still waiting out real bans and resetting pacing upon recovery.
+- Acquire the host-wide `sqliTimingGate` exclusive lock only after a scout probe shows plausible delay instead of serializing all SQLi workers on every timing check.
+- Escape untrusted Markdown report evidence with dynamic-length code fences so captured responses containing triple backticks cannot break report formatting.
+- Verify TLS certificates on third-party OSINT subdomain lookups while keeping self-signed tolerance scoped to port liveness probes.
+- Harden local data directory (`0700`) and report/config file (`0600`) permissions, and surface previously ignored persistence/checkpoint errors as events or returned errors.
 
 ## [v0.3.2] - 2026-11-13
 
@@ -522,10 +524,7 @@ and the project follows [Semantic Versioning](https://semver.org/).
 - HTML, JSON, Markdown, CSV and SARIF reporting.
 - CWE and OWASP Top 10:2025 report classification.
 
-[Unreleased]: https://github.com/akha-security/akca/compare/v0.3.5...HEAD
-[v0.3.5]: https://github.com/akha-security/akca/compare/v0.3.4...v0.3.5
-[v0.3.4]: https://github.com/akha-security/akca/compare/v0.3.3...v0.3.4
-[v0.3.3]: https://github.com/akha-security/akca/compare/v0.3.2...v0.3.3
+[Unreleased]: https://github.com/akha-security/akca/compare/v0.3.2...HEAD
 [v0.3.2]: https://github.com/akha-security/akca/compare/v0.3.1...v0.3.2
 [v0.3.1]: https://github.com/akha-security/akca/compare/v0.3.0...v0.3.1
 [v0.3.0]: https://github.com/akha-security/akca/compare/v0.2.9...v0.3.0

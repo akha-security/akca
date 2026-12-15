@@ -33,7 +33,7 @@ var AvailableModes = []ScanModeInfo{
 		Name:        "xss",
 		Aliases:     []string{"cross-site-scripting"},
 		Description: "Reflected, Stored, DOM, and Blind XSS scanning, prototype pollution, and client-side SSTI",
-		Modules:     []string{"xss", "blind_xss", "client_ssti", "prototype_pollution"},
+		Modules:     []string{"xss", "blind_xss", "client_ssti", "csti_detection", "dom_taint", "prototype_pollution"},
 	},
 	{
 		Name:        "api",
@@ -77,7 +77,7 @@ var AvailableModes = []ScanModeInfo{
 		Aliases:     []string{"privesc", "access_control", "authorization"},
 		Description: "Authentication bypass, privilege escalation, BFLA, IDOR, session & cookie security",
 		Modules: []string{
-			"broken_auth", "improper_auth", "idor", "bfla", "jwt", "oauth",
+			"broken_auth", "improper_auth", "idor", "bfla", "jwt", "oauth", "saml_security",
 			"csrf", "cookie_security", "security_headers",
 		},
 	},
@@ -87,7 +87,7 @@ var AvailableModes = []ScanModeInfo{
 		Description: "Zero-attack non-invasive inspection: secret leaks, API keys, cookies, TLS, and metadata",
 		Modules: []string{
 			"security_headers", "cookie_security", "sensitive_data", "secret_exposure",
-			"tls_misconfig", "vulnerable_components", "known_cve",
+			"tls_misconfig", "vulnerable_components", "known_cve", "dom_taint", "saml_security",
 		},
 		IsPassive: true,
 	},
@@ -212,6 +212,7 @@ func ApplyScanModes(cfg *ScanConfig, modeStr string) error {
 	if isPassive {
 		cfg.WAFPayloadMode = WAFPayloadOff
 		cfg.EnableWAFBypassHeaders = false
+		cfg.EnableSSTISandboxBypass = false
 		cfg.EnableFuzzing = false
 		cfg.EnableOAST = false
 		cfg.EnableWAFDetection = false

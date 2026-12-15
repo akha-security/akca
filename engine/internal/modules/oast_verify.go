@@ -168,18 +168,18 @@ func FinalizeOASTFindings(db *storage.DB, scanID string, emit EventSink) ([]Modu
 		if !findingProofEligibleForScan(f, scanID) {
 			continue
 		}
-		f = findingForStorage(f)
+		stored := findingForStorage(f)
 		if exists, err := db.HasFindingForOAST(scanID, f.Endpoint, cor.VulnClass, rec.PayloadID); err != nil {
 			return out, err
 		} else if exists {
 			continue
 		}
-		ev, err := json.Marshal(f.Evidence)
+		ev, err := json.Marshal(stored.Evidence)
 		if err != nil {
 			return out, err
 		}
 		conf := confidenceScore(f.Confidence)
-		findingID, err := db.SaveFindingWithProof(scanID, f.Title, f.Severity, f.VulnClass, f.Description, f.Endpoint, f.Parameter, conf, f.VulnClass+"_signal", string(ev), storedVerificationObservations(f))
+		findingID, err := db.SaveFindingWithProof(scanID, f.Title, f.Severity, f.VulnClass, f.Description, f.Endpoint, f.Parameter, conf, f.VulnClass+"_signal", string(ev), storedVerificationObservations(stored))
 		if err != nil {
 			return out, err
 		}
@@ -192,7 +192,7 @@ func FinalizeOASTFindings(db *storage.DB, scanID string, emit EventSink) ([]Modu
 				"vuln_class": f.VulnClass, "confidence": string(f.Confidence),
 				"score": conf, "oast_confirmed": true,
 				"method":               f.Evidence.Request.Method,
-				"payload_str":          f.Evidence.Payload.Value,
+				"payload_str":          stored.Evidence.Payload.Value,
 				"parameter":            f.Parameter,
 				"location":             f.Location,
 				"response_status":      f.Evidence.Response.StatusCode,

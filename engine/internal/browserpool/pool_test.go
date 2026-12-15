@@ -86,3 +86,36 @@ func TestPoolFailsUnsupportedWorkInsteadOfSimulatingSuccess(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func TestPoolWakesIdleWorkersImmediately(t *testing.T) {
+	p := NewPool(nil, 4)
+	done := make(chan string, 4)
+	p.SetTaskHandler(TaskSPACrawl, func(_ context.Context, task Task) error {
+		done <- task.ID
+		return nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.Start(ctx)
+	defer p.Stop()
+
+	// Let workers settle into their idle wait before enqueueing tasks.
+	time.Sleep(15 * time.Millisecond)
+
+	start := time.Now()
+	for _, id := range []string{"t1", "t2", "t3", "t4"} {
+		p.Enqueue(Task{ID: id, Type: TaskSPACrawl, URL: "https://example.test/" + id})
+	}
+	seen := map[string]bool{}
+	for len(seen) < 4 {
+		select {
+		case id := <-done:
+			seen[id] = true
+		case <-time.After(500 * time.Millisecond):
+			t.Fatalf("timed out waiting for idle workers to wake; completed=%d", len(seen))
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+		t.Fatalf("expected immediate event-driven worker wakeup, took %v", elapsed)
+	}
+}

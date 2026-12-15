@@ -16,6 +16,10 @@ type CrawlerBrowser struct {
 	renderer *HeadlessRenderer
 }
 
+func (b *CrawlerBrowser) SetCredentialGuard(guard func(string) bool) {
+	b.renderer.SetCredentialGuard(guard)
+}
+
 func NewCrawlerBrowser(pool *Pool, do PageFetcher) *CrawlerBrowser {
 	return NewCrawlerBrowserWithProxy(pool, do, "", false)
 }
@@ -80,7 +84,13 @@ func (b *CrawlerBrowser) FetchInstrumented(ctx context.Context, url string) (cra
 		if captureErr == nil {
 			return snapshot, nil
 		}
-		body, err = b.renderer.Render(ctx, url)
+		if b.renderer.usesCDP() {
+			// Render() delegates straight back to Capture() when CDP is active,
+			// so calling it after a failed Capture() only repeats the same wait.
+			err = captureErr
+		} else {
+			body, err = b.renderer.Render(ctx, url)
+		}
 		if err != nil && b.do != nil {
 			// A locally installed browser can still fail at runtime because of
 			// sandbox, profile, policy, or startup issues. Preserve crawl

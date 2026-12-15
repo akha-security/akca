@@ -60,11 +60,9 @@ func TestAllCatalogModulesHaveProofPolicy(t *testing.T) {
 type mockClient struct {
 	responses map[string]string
 	delays    map[string]time.Duration
-	calls     int
 }
 
 func (m *mockClient) Do(_ context.Context, method, rawURL string, _ []byte, _ map[string]string) (httpclient.RequestResponse, error) {
-	m.calls++
 	u, _ := url.Parse(rawURL)
 	key := u.Query().Get("q")
 	if key == "" {
@@ -79,9 +77,8 @@ func (m *mockClient) Do(_ context.Context, method, rawURL string, _ []byte, _ ma
 		time.Sleep(delay)
 	}
 	return httpclient.RequestResponse{
-		ExchangeID: fmt.Sprintf("mock-exchange-%d", m.calls),
-		Request:    httpclient.RequestRecord{Method: method, URL: rawURL},
-		Response:   httpclient.ResponseRecord{StatusCode: 200, Body: body, Duration: delay, Headers: map[string]string{"Content-Type": "text/html"}},
+		Request:  httpclient.RequestRecord{Method: method, URL: rawURL},
+		Response: httpclient.ResponseRecord{StatusCode: 200, Body: body, Duration: delay, Headers: map[string]string{"Content-Type": "text/html"}},
 	}, nil
 }
 
@@ -824,6 +821,72 @@ func TestPerModuleBudgetInitializesEveryCatalogModule(t *testing.T) {
 		}
 		if runner.moduleUsage[module] == nil {
 			t.Fatalf("module %q usage counter was not initialized", module)
+		}
+	}
+}
+
+func TestRunXSSFallsThroughToDefaultProbesAfterSingleContextPayload(t *testing.T) {
+	singleContext := []payloadgen.Payload{
+		{Value: `</style><svg/onload=alert(1)>`, VulnClass: "xss", Variant: "css_breakout_svg", ExpectedSignal: "style_breakout"},
+	}
+	fallbackPayload := `"><svg/onload=alert(1)>`
+	client := &mockClient{responses: map[string]string{
+		"akca-xss-base": "<html><body>safe</body></html>",
+		fallbackPayload: "<html><body>" + fallbackPayload + "</body></html>",
+		"__default__":   "<html><body>neutral</body></html>",
+	}}
+	cfg := config.DefaultScanConfig()
+	runner := NewRunner("scan-xss-fallthrough", client, scope.NewEngine(cfg), nil, verification.NewEngine(nil, nil), nil,
+		func(string, string, map[string]interface{}) error { return nil }, cfg)
+	findings := runner.runXSS(context.Background(), testTarget(singleContext))
+	if len(findings) != 1 {
+		t.Fatalf("expected fallback default XSS probes to confirm XSS when context payload failed, got %d findings", len(findings))
+	}
+	if findings[0].Evidence.Payload.Value != fallbackPayload {
+		t.Fatalf("unexpected winning payload: %q", findings[0].Evidence.Payload.Value)
+	}
+}
+
+func TestFastCommandInjectionReachesUnixPayloadsBeyondCanaryPrefix(t *testing.T) {
+	target := ScanTarget{
+		EndpointURL: "http://example.com/run?q=1", Method: "GET", Parameter: "q", Location: "query",
+		Payloads: payloadgen.GenerationResult{Payloads: []payloadgen.Payload{
+			{Value: ";id", VulnClass: "command_injection", Variant: "unix_semicolon_id", ExpectedSignal: "command_output"},
+		}},
+	}
+	_, verificationSeed := commandCanarySeeds("scan-fast-cmd", target)
+	verificationProbe := commandCanaryProbe(target.Payloads.Payloads[0], false, verificationSeed, "verification")
+	client := &mockClient{responses: map[string]string{
+		"akca-cmd-base":         "ok",
+		";id":                   "uid=1000(app) gid=1000(app) groups=1000(app)",
+		verificationProbe.Value: commandExpectedMarker(verificationProbe),
+		"__default__":           "ok",
+	}}
+	cfg := config.DefaultScanConfig()
+	cfg.ScanIntensity = "fast"
+	cfg.AllowedVulnerabilityClasses = []string{"command_injection"}
+	runner := NewRunner("scan-fast-cmd", client, scope.NewEngine(cfg), nil, verification.NewEngine(nil, nil), nil,
+		func(string, string, map[string]interface{}) error { return nil }, cfg)
+	findings := runner.runCommandInjection(context.Background(), target)
+	if len(findings) == 0 {
+		t.Fatal("fast command_injection stopped inside canary prefix instead of reaching ;id")
+	}
+}
+
+func TestSSTIMalformedControlsStripClosingDelimiters(t *testing.T) {
+	cases := map[string]string{
+		"*{11*13}":     "*{11*13",
+		"#{11*13}":     "#{11*13",
+		"${{11*13}}":   "${{11*13",
+		"[[${11*13}]]": "[[${11*13}",
+		"[(13*17)]":    "[(13*17",
+		"[= 11*13]":    "[= 11*13",
+		"{{11*13}}":    "{{11*13",
+		"<%= 11*13 %>": "<%= 11*13 ",
+	}
+	for input, want := range cases {
+		if got := malformedSSTIPayload(input); got != want {
+			t.Fatalf("malformedSSTIPayload(%q) = %q, want %q", input, got, want)
 		}
 	}
 }

@@ -27,7 +27,7 @@ func (c *Client) ReserveBrowserResource(ctx context.Context, rawURL, transport s
 	_, allowed := c.browserDomains[host]
 	c.browserDomainMu.RUnlock()
 	if allowed {
-		if err := c.waitForHostCircuit(ctx, u.Hostname()); err != nil {
+		if err := c.waitForHostCircuit(ctx, originKey(u)); err != nil {
 			return err
 		}
 		return reserveNetwork(ctx, u, c.limiter, &c.networkAttempts, c.cfg.RequestBudget, nil)
@@ -110,7 +110,7 @@ func (w *WireTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
 	var recheck func() error
 	if w.hostGate != nil {
-		recheck = func() error { return w.hostGate(ctx, req.URL.Hostname()) }
+		recheck = func() error { return w.hostGate(ctx, originKey(req.URL)) }
 		if err := recheck(); err != nil {
 			return nil, err
 		}
@@ -118,7 +118,7 @@ func (w *WireTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	release := func() {}
 	if w.admit != nil {
 		var err error
-		release, err = w.admit(ctx, req.URL.Hostname())
+		release, err = w.admit(ctx, originKey(req.URL))
 		if err != nil {
 			return nil, err
 		}
@@ -211,10 +211,10 @@ func (c *Client) ReserveExternal(ctx context.Context, rawURL, transport string) 
 	if c.scope != nil && !c.scope.IsInScope(u.String()) {
 		return fmt.Errorf("%s: %w", transport, ErrOutsideScope)
 	}
-	if err := c.waitForHostCircuit(ctx, u.Hostname()); err != nil {
+	if err := c.waitForHostCircuit(ctx, originKey(u)); err != nil {
 		return err
 	}
 	return reserveNetwork(ctx, u, c.limiter, &c.networkAttempts, c.cfg.RequestBudget, func() error {
-		return c.waitForHostCircuit(ctx, u.Hostname())
+		return c.waitForHostCircuit(ctx, originKey(u))
 	})
 }

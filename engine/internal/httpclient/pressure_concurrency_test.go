@@ -78,7 +78,7 @@ func TestWAFDeferralAndRecoveryUseKnownHealthyURL(t *testing.T) {
 		t.Fatal("deferred work made another network attempt")
 	}
 	c.blockMu.Lock()
-	c.blockedUntil["example.test"] = time.Now().Add(-time.Second)
+	c.blockedUntil["https://example.test:443"] = time.Now().Add(-time.Second)
 	c.blockMu.Unlock()
 	for i := 0; i < 3; i++ {
 		if _, err := c.Do(context.Background(), "GET", "https://example.test/unrelated", nil, nil); err != nil {
@@ -104,8 +104,8 @@ func TestActiveScanWaitsForWAFCooldownInsteadOfBeingDeferred(t *testing.T) {
 	}))
 
 	c.blockMu.Lock()
-	c.hostBlocks["example.test"] = 2
-	c.blockedUntil["example.test"] = time.Now().Add(40 * time.Millisecond)
+	c.hostBlocks["https://example.test:443"] = 2
+	c.blockedUntil["https://example.test:443"] = time.Now().Add(40 * time.Millisecond)
 	c.blockMu.Unlock()
 
 	activeCtx := WithActiveScan(WithBackgroundDiscovery(context.Background()))

@@ -22,7 +22,9 @@ type moduleAuthResolver struct {
 
 func (e *Engine) moduleRunnerOpts() []modules.RunnerOption {
 	var opts []modules.RunnerOption
-	if e.session.Config.EnableBrowserWorkerPool {
+	// Chromium cannot use a custom Go RoundTripper. Attaching a real-network
+	// renderer here would bypass the explicitly supplied fixture transport.
+	if e.session.Config.EnableBrowserWorkerPool && e.session.Config.TestRoundTripper == nil {
 		renderer := browserpool.NewHeadlessRendererWithProxy(
 			e.session.Config.ProxyURL,
 			e.session.Config.InsecureSkipVerify,
@@ -35,6 +37,7 @@ func (e *Engine) moduleRunnerOpts() []modules.RunnerOption {
 		renderer.SetPersistent(true)
 		renderer.SetConcurrency(1)
 		if e.client != nil {
+			renderer.SetCredentialGuard(e.client.CredentialsAllowed)
 			renderer.SetRequestGuard(e.client.ReserveExternal)
 		}
 		if renderer.Available() {

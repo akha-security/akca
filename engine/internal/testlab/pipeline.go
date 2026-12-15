@@ -138,12 +138,15 @@ func runPipeline(ctx context.Context, db *storage.DB, opts Options, collector *E
 	var runnerOpts []modules.RunnerOption
 	if realBrowserCapabilityAllowed(opts.EnableBrowser) {
 		renderer := browserpool.NewHeadlessRenderer()
+		renderer.SetPersistent(true)
+		defer renderer.Close()
 		if renderer.Available() {
-			smokeCtx, smokeCancel := context.WithTimeout(runCtx, 15*time.Second)
+			smokeCtx, smokeCancel := context.WithTimeout(runCtx, 5*time.Second)
 			rendered, smokeErr := renderer.Render(smokeCtx,
 				"data:text/html,<script>document.documentElement.setAttribute('data-akca-xss','executed')</script>")
 			smokeCancel()
 			if smokeErr == nil && verification.CheckDOMExecution(rendered) {
+				renderer.SetRequestGuard(client.ReserveExternal)
 				runnerOpts = append(runnerOpts, modules.WithBrowserRenderer(renderer))
 				capabilities["browser"] = true
 			}
@@ -389,7 +392,7 @@ func (p *pipeline) seedLabParameters() {
 		{"/coupon/claim", "GET", "claim", "query"},
 		{"/api/fetch", "GET", "url", "query"},
 		{"/download", "GET", "file", "query"},
-		{"/xml", "GET", "body", "body"},
+		{"/xml", "POST", "body", "body"},
 		{"/waf-probe", "GET", "x", "query"},
 	}
 	for _, s := range seeds {

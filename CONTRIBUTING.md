@@ -24,7 +24,7 @@ go vet ./...
 go build -buildvcs=false ./cmd/akca
 ```
 
-Go `1.25` or newer is required.
+Go `1.25` or newer is required for CLI/engine development.
 
 ## Pull-request checklist
 

@@ -63,11 +63,8 @@ func (r *HeadlessRenderer) EvaluatePage(ctx context.Context, rawURL, expression 
 			return "", err
 		}
 	}
-	for name, value := range r.cookies {
-		if err = client.call(evalCtx, "Network.setCookie",
-			map[string]interface{}{"name": name, "value": value, "url": rawURL}, nil); err != nil {
-			return "", err
-		}
+	if err = r.seedBrowserCookies(evalCtx, session, rawURL); err != nil {
+		return "", err
 	}
 	if err = r.guardBrowserRequests(evalCtx, client); err != nil {
 		return "", err

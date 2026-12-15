@@ -55,9 +55,15 @@ func (r *Runner) runLDAPInjection(ctx context.Context, target ScanTarget) []Modu
 		{value: "*)(uid=*))(|(uid=*", variant: "filter_breakout", errorPattern: "ldap_filter_breakout"},
 		{value: "admin*)(|(password=*))", variant: "admin_filter_bypass", errorPattern: "ldap_admin_bypass"},
 		{value: "*(|(mail=*))", variant: "attribute_enumeration", errorPattern: "ldap_attribute_enum"},
+		{value: "*)(|(objectClass=*))", variant: "objectclass_wildcard", errorPattern: "ldap_filter_breakout"},
+		{value: "*)(userPassword=*)", variant: "userpassword_wildcard", errorPattern: "ldap_attribute_enum"},
+		{value: `*)(|(cn=*))`, variant: "cn_wildcard", errorPattern: "ldap_attribute_enum"},
 		{value: "x' || '1'='1", variant: "quote_breakout", errorPattern: "ldap_quote_breakout"},
+		{value: `x" || "1"="1`, variant: "dquote_breakout", errorPattern: "ldap_quote_breakout"},
 		{value: "*)(cn=*))%00", variant: "null_byte_filter", errorPattern: "ldap_filter_breakout"},
 		{value: ")(cn=*))(|(cn=*", variant: "boolean_true_filter", errorPattern: "ldap_boolean_true"},
+		{value: `admin\2a`, variant: "hex_wildcard_escape", errorPattern: "ldap_syntax_error"},
+		{value: `a))(|(objectClass=*`, variant: "double_paren_breakout", errorPattern: "ldap_filter_breakout"},
 	}
 
 	var out []ModuleFinding
@@ -97,15 +103,21 @@ func (r *Runner) runLDAPInjection(ctx context.Context, target ScanTarget) []Modu
 		}
 	}
 
-	// Blind Boolean Differential Check
+	// Blind Boolean Differential Check across filter closure boundaries
 	if len(out) == 0 && baseline.Response.StatusCode >= 200 && baseline.Response.StatusCode < 400 {
-		truePayload := "*)(objectClass=*"
-		falsePayload := "*)(&(objectClass=akca_nonexistent_xyz))"
+		booleanPairs := [][2]string{
+			{"*)(objectClass=*", "*)(&(objectClass=akca_nonexistent_xyz))"},
+			{")(objectClass=*", ")(&(objectClass=akca_nonexistent_xyz))"},
+			{"*", "akca_nonexistent_xyz_ldap"},
+		}
+		for _, pair := range booleanPairs {
+			truePayload, falsePayload := pair[0], pair[1]
+			trueRR, errTrue := r.probe(ctx, target, truePayload)
+			falseRR, errFalse := r.probe(ctx, target, falsePayload)
 
-		trueRR, errTrue := r.probe(ctx, target, truePayload)
-		falseRR, errFalse := r.probe(ctx, target, falsePayload)
-
-		if errTrue == nil && errFalse == nil && !isInfrastructureError(trueRR.Response.StatusCode) && !isInfrastructureError(falseRR.Response.StatusCode) {
+			if errTrue != nil || errFalse != nil || isInfrastructureError(trueRR.Response.StatusCode) || isInfrastructureError(falseRR.Response.StatusCode) {
+				continue
+			}
 			trueLen := len(trueRR.Response.Body)
 			falseLen := len(falseRR.Response.Body)
 			diff := trueLen - falseLen
@@ -127,6 +139,7 @@ func (r *Runner) runLDAPInjection(ctx context.Context, target ScanTarget) []Modu
 						f.Severity = "high"
 						f.Description = fmt.Sprintf("Target parameter '%s' exhibits differential behavior between boolean LDAP filter conditions ('%s' vs '%s').", target.Parameter, truePayload, falsePayload)
 						r.recordFinding(ctx, &out, f, "ldap", signal)
+						break
 					}
 				}
 			}

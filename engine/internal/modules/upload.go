@@ -49,11 +49,14 @@ func (r *Runner) runFileUpload(ctx context.Context, target ScanTarget) []ModuleF
 		{extension: ".jsp", contentType: "text/plain", prefix: "<% out.print(\"AKCA_JSP\"); %>", signal: "jsp_upload"},
 		{extension: ".jspx", contentType: "text/xml", prefix: "<jsp:root xmlns:jsp=\"http://java.sun.com/JSP/Page\" version=\"2.0\"><jsp:text>AKCA_JSPX</jsp:text></jsp:root>", signal: "jspx_upload"},
 		{extension: ".aspx", contentType: "text/plain", prefix: "<%@ Page Language=\"C#\" %><% Response.Write(\"AKCA_ASPX\"); %>", signal: "aspx_upload"},
+		{extension: ".asp", contentType: "text/plain", prefix: "<% ' ", signal: "asp_upload"},
+		{extension: ".ashx", contentType: "text/plain", prefix: "<%@ WebHandler Language=\"C#\" Class=\"AkcaCheck\" %>", signal: "ashx_upload"},
 		{extension: ".shtml", contentType: "text/html", prefix: "<!--#echo var=\"DOCUMENT_ROOT\" -->", signal: "ssi_upload"},
 		{extension: ".jpg", contentType: "application/x-php", prefix: "", signal: "content_type_mismatch"},
 		{extension: ".gif", contentType: "image/gif", prefix: "GIF89a<?php //", signal: "polyglot_gif_php"},
 		{extension: ".jpg", contentType: "image/jpeg", prefix: "\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x01\x00", signal: "polyglot_jpeg_php"},
 		{extension: ".svg", contentType: "image/svg+xml", prefix: "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script>", signal: "svg_stored_xss"},
+		{extension: ".xhtml", contentType: "application/xhtml+xml", prefix: "<!-- akca -->", signal: "xhtml_stored_xss"},
 		{extension: ".html", contentType: "text/html", prefix: "<iframe src=\"http://169.254.169.254/latest/meta-data/\"></iframe>", signal: "html_pdf_ssrf"},
 	} {
 		if ctx.Err() != nil {

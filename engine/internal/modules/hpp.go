@@ -121,80 +121,108 @@ func (r *Runner) hppPolicy(target ScanTarget) (config.HPPProofPolicy, bool) {
 }
 
 func (r *Runner) runHPPQueryCoverage(ctx context.Context, target ScanTarget) []ModuleFinding {
-	if !strings.EqualFold(target.Method, "GET") || strings.TrimSpace(target.Parameter) == "" {
+	method := strings.ToUpper(strings.TrimSpace(target.Method))
+	if method == "" {
+		method = "GET"
+	}
+	if strings.TrimSpace(target.Parameter) == "" {
 		return nil
 	}
 	parsed, err := url.Parse(target.EndpointURL)
 	if err != nil || !r.scope.IsInScope(parsed.String()) {
 		return nil
 	}
-	query := parsed.Query()
-	nativeValues, ok := query[target.Parameter]
-	if !ok || len(nativeValues) == 0 || strings.TrimSpace(nativeValues[0]) == "" {
+	var native string
+	var isFormBody bool
+	if method == "GET" {
+		query := parsed.Query()
+		nativeValues, ok := query[target.Parameter]
+		if !ok || len(nativeValues) == 0 || strings.TrimSpace(nativeValues[0]) == "" {
+			return nil
+		}
+		native = nativeValues[0]
+	} else if method == "POST" && strings.Contains(strings.ToLower(target.Profile.ContentType+target.RequestTemplate.ContentType), "x-www-form-urlencoded") {
+		formVals, fErr := url.ParseQuery(target.BodyTemplate)
+		if fErr != nil || len(formVals[target.Parameter]) == 0 {
+			return nil
+		}
+		native = formVals[target.Parameter][0]
+		isFormBody = true
+	} else {
 		return nil
 	}
-	native := nativeValues[0]
-	baseline, err := r.client.Do(ctx, "GET", parsed.String(), nil, r.wafHeadersForModule("hpp", parsed.String()))
+
+	baseline, err := r.doHPPQuery(ctx, target, []string{native})
 	if err != nil {
 		return nil
 	}
-	adminControl, err := r.doHPPQuery(ctx, target, []string{"admin"})
-	if err != nil || hppSignal(adminControl.Response.Body, baseline.Response.Body) {
-		return nil
-	}
 
-	orders := [][]string{{native, "admin"}, {"admin", native}}
-	for orderIndex, values := range orders {
-		probe, probeErr := r.doHPPQuery(ctx, target, values)
-		if probeErr != nil || !hppSignal(probe.Response.Body, baseline.Response.Body) {
+	for _, elevated := range []string{"admin", "administrator", "true", "1", "elevated"} {
+		if strings.EqualFold(native, elevated) {
 			continue
 		}
-		reverse, reverseErr := r.doHPPQuery(ctx, target, orders[1-orderIndex])
-		if reverseErr != nil || hppSignal(reverse.Response.Body, baseline.Response.Body) {
+		singleControl, err := r.doHPPQuery(ctx, target, []string{elevated})
+		if err != nil || hppSignal(singleControl.Response.Body, baseline.Response.Body) {
 			continue
 		}
-		var replays []httpclient.RequestResponse
-		for attempt := 0; attempt < 2; attempt++ {
-			replay, replayErr := r.doHPPQuery(ctx, target, values)
-			if replayErr != nil || !hppSignal(replay.Response.Body, baseline.Response.Body) {
-				replays = nil
-				break
+
+		orders := [][]string{{native, elevated}, {elevated, native}}
+		for orderIndex, values := range orders {
+			probe, probeErr := r.doHPPQuery(ctx, target, values)
+			if probeErr != nil || !hppSignal(probe.Response.Body, baseline.Response.Body) {
+				continue
 			}
-			replays = append(replays, replay)
-		}
-		if len(replays) != 2 {
-			continue
-		}
+			reverse, reverseErr := r.doHPPQuery(ctx, target, orders[1-orderIndex])
+			if reverseErr != nil || hppSignal(reverse.Response.Body, baseline.Response.Body) {
+				continue
+			}
+			var replays []httpclient.RequestResponse
+			for attempt := 0; attempt < 2; attempt++ {
+				replay, replayErr := r.doHPPQuery(ctx, target, values)
+				if replayErr != nil || !hppSignal(replay.Response.Body, baseline.Response.Body) {
+					replays = nil
+					break
+				}
+				replays = append(replays, replay)
+			}
+			if len(replays) != 2 {
+				continue
+			}
 
-		payloadValue := strings.Join(values, ",")
-		payload := defaultPayload("hpp", "duplicate_parameter_privilege_differential", payloadValue,
-			"privilege_response_differential")
-		finding := r.verifyAndBuildWithCandidate(ctx, "hpp", target, payload, baseline, probe,
-			"privilege_response_differential", false, false, "", "", func(candidate *verification.Candidate) {
-				candidate.RequestedProofType = verification.ProofDifferentialReplay
-				candidate.NegativeControlSet, candidate.NegativeControlOK = true, true
-				candidate.TypedReplayHits = []bool{true, true, true}
-				candidate.Observations = append(candidate.Observations,
-					r.observation("hpp", target, verification.RoleNegativeControl, 1, adminControl),
-					r.observation("hpp", target, verification.RoleNegativeControl, 2, reverse),
-					r.observation("hpp", target, verification.RolePositiveReplay, 2, replays[0]),
-					r.observation("hpp", target, verification.RolePositiveReplay, 3, replays[1]))
-			})
-		if finding != nil {
-			finding.Title = "HTTP Parameter Pollution privilege differential"
-			finding.Severity = "high"
-			finding.Description = "A duplicated query parameter reproducibly produced an elevated server response. The native request, a single privileged value, and the reverse duplicate order did not; no persistent state mutation is claimed."
-			var out []ModuleFinding
-			r.recordFinding(ctx, &out, finding, "hpp", "privilege_response_differential")
-			return out
+			payloadValue := strings.Join(values, ",")
+			payload := defaultPayload("hpp", "duplicate_parameter_privilege_differential", payloadValue,
+				"privilege_response_differential")
+			finding := r.verifyAndBuildWithCandidate(ctx, "hpp", target, payload, baseline, probe,
+				"privilege_response_differential", false, false, "", "", func(candidate *verification.Candidate) {
+					candidate.RequestedProofType = verification.ProofDifferentialReplay
+					candidate.NegativeControlSet, candidate.NegativeControlOK = true, true
+					candidate.TypedReplayHits = []bool{true, true, true}
+					candidate.Observations = append(candidate.Observations,
+						r.observation("hpp", target, verification.RoleNegativeControl, 1, singleControl),
+						r.observation("hpp", target, verification.RoleNegativeControl, 2, reverse),
+						r.observation("hpp", target, verification.RolePositiveReplay, 2, replays[0]),
+						r.observation("hpp", target, verification.RolePositiveReplay, 3, replays[1]))
+				})
+			if finding != nil {
+				finding.Title = "HTTP Parameter Pollution privilege differential"
+				finding.Severity = "high"
+				finding.Description = "A duplicated parameter reproducibly produced an elevated server response. The native request, a single privileged value, and the reverse duplicate order did not; no persistent state mutation is claimed."
+				var out []ModuleFinding
+				r.recordFinding(ctx, &out, finding, "hpp", "privilege_response_differential")
+				return out
+			}
 		}
+	}
+	if !isFormBody {
+		// Also probe bracket-array notation (param[]=native&param[]=admin) once.
+		_, _ = r.doHPPParamKey(ctx, target, target.Parameter+"[]", []string{native, "admin"})
 	}
 
 	_ = r.emit("hpp_probe_coverage", "HPP duplicate-parameter coverage probe delivered", map[string]interface{}{
 		"module":                    "hpp",
 		"endpoint":                  target.EndpointURL,
 		"parameter":                 target.Parameter,
-		"method":                    "GET",
+		"method":                    method,
 		"status":                    baseline.Response.StatusCode,
 		"content_signal_observed":   false,
 		"finding_requires_stateful": true,
@@ -203,14 +231,35 @@ func (r *Runner) runHPPQueryCoverage(ctx context.Context, target ScanTarget) []M
 }
 
 func (r *Runner) doHPPQuery(ctx context.Context, target ScanTarget, values []string) (httpclient.RequestResponse, error) {
+	return r.doHPPParamKey(ctx, target, target.Parameter, values)
+}
+
+func (r *Runner) doHPPParamKey(ctx context.Context, target ScanTarget, paramKey string, values []string) (httpclient.RequestResponse, error) {
+	method := strings.ToUpper(strings.TrimSpace(target.Method))
+	if method == "POST" && strings.Contains(strings.ToLower(target.Profile.ContentType+target.RequestTemplate.ContentType), "x-www-form-urlencoded") {
+		formVals, err := url.ParseQuery(target.BodyTemplate)
+		if err != nil {
+			formVals = url.Values{}
+		}
+		formVals.Del(paramKey)
+		for _, value := range values {
+			formVals.Add(paramKey, value)
+		}
+		headers := r.wafHeadersForModule("hpp", target.EndpointURL)
+		if headers == nil {
+			headers = map[string]string{}
+		}
+		headers["Content-Type"] = "application/x-www-form-urlencoded"
+		return r.client.Do(ctx, "POST", target.EndpointURL, []byte(formVals.Encode()), headers)
+	}
 	parsed, err := url.Parse(target.EndpointURL)
 	if err != nil {
 		return httpclient.RequestResponse{}, err
 	}
 	query := parsed.Query()
-	query.Del(target.Parameter)
+	query.Del(paramKey)
 	for _, value := range values {
-		query.Add(target.Parameter, value)
+		query.Add(paramKey, value)
 	}
 	parsed.RawQuery = query.Encode()
 	headers := r.wafHeadersForModule("hpp", parsed.String())

@@ -31,7 +31,7 @@ Normal rota 404, noktalı virgülle değiştirilen alternatif rota herkese açı
 
 **Düzeltme:** Yetkili referans yanıtı veya tanımlı kaynak/izin sözleşmesiyle aynı özel kaynağa erişimi kanıtla. Kaynak eşleşmesi yoksa rota davranışını keşif kaydı olarak sakla. Severity'yi URL kelimesine değil doğrulanan etkiye bağla.
 
-**Kod:** [modules/route_auth_bypass.go:63](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/route_auth_bypass.go:63>), [modules/route_auth_bypass.go:165](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/route_auth_bypass.go:165>), [modules/route_auth_bypass.go:154](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/route_auth_bypass.go:154>).
+**Kod:** [modules/route_auth_bypass.go:63](../../../internal/modules/route_auth_bypass.go:63), [modules/route_auth_bypass.go:165](../../../internal/modules/route_auth_bypass.go:165), [modules/route_auth_bypass.go:154](../../../internal/modules/route_auth_bypass.go:154).
 
 ### 2. P1 — llm_injection: sistem talimatını açıklamayı reddeden yanıt sızıntı sayılıyor
 
@@ -45,7 +45,7 @@ Sonuç: **High / HighConfidence — LLM System Prompt Extraction / Disclosure**.
 
 **Düzeltme:** Kullanıcının tanımladığı yasak işlem/korunan bilgi için test sözleşmesi kullan. Güvenli ret, sıradan metin üretimi ve gerçek sınır ihlalini ayrı sonuçlandır. Kontrollü lab'da gizli, test sorgusunda bulunmayan canary kullan; gerçek hedefte doğrulanamayan çıktıyı aday olarak tut.
 
-**Kod:** [modules/llm_injection.go:174](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/llm_injection.go:174>), [modules/llm_injection.go:196](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/llm_injection.go:196>), [modules/llm_injection.go:216](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/llm_injection.go:216>).
+**Kod:** [modules/llm_injection.go:174](../../../internal/modules/llm_injection.go:174), [modules/llm_injection.go:196](../../../internal/modules/llm_injection.go:196), [modules/llm_injection.go:216](../../../internal/modules/llm_injection.go:216).
 
 ### 3. P1 — ws_cswsh: herhangi bir custom header kimlik bilgisi sayılıyor
 
@@ -61,7 +61,7 @@ Sonuç: **High / HighConfidence — CSWSH with Ambient Credentials**.
 
 **Sınır:** Bu test gerçek browser handshake'i değil, modülün 101 yanıtını ve header yapılandırmasını nasıl sınıflandırdığını doğrular.
 
-**Kod:** [modules/ws_cswsh.go:46](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/ws_cswsh.go:46>), [modules/ws_cswsh.go:52](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/ws_cswsh.go:52>).
+**Kod:** [modules/ws_cswsh.go:46](../../../internal/modules/ws_cswsh.go:46), [modules/ws_cswsh.go:52](../../../internal/modules/ws_cswsh.go:52).
 
 ### 4. P1 — jsonp_callback: normal JSONP özelliği ve public user_id High oluyor
 
@@ -73,7 +73,7 @@ Callback adını kabul etmek JSONP'nin normal davranışı. `user_id`, `email` v
 
 **Düzeltme:** JSONP keşfini envanter bilgisi olarak sakla. Güvenlik bulgusu için kimliğe özgü özel verinin browser üzerinden başka origin tarafından okunmasını veya callback sözdizimi kırılarak gerçek kod çalışmasını kanıtla.
 
-**Kod:** [modules/jsonp_callback.go:45](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/jsonp_callback.go:45>), [modules/jsonp_callback.go:56](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/jsonp_callback.go:56>).
+**Kod:** [modules/jsonp_callback.go:45](../../../internal/modules/jsonp_callback.go:45), [modules/jsonp_callback.go:56](../../../internal/modules/jsonp_callback.go:56).
 
 ### 5. P2 — parser_differential: normal ayrıştırma davranışından güvenlik ihlali çıkarılıyor
 
@@ -85,7 +85,7 @@ Kod duplicate-key isteğinin 200 ve farklı body üretmesini kabul ediyor; tek a
 
 **Düzeltme:** İlk-değer, son-değer ve tek-anahtar kontrolleri ekle; hangi iki katmanın farklı yorumladığını ve bunun hangi güvenlik kuralını ihlal ettiğini kanıtla. Yalnızca parser davranışı keşif kaydı olmalı.
 
-**Kod:** [modules/parser_differential.go:57](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/parser_differential.go:57>), [modules/parser_differential.go:68](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/parser_differential.go:68>).
+**Kod:** [modules/parser_differential.go:57](../../../internal/modules/parser_differential.go:57), [modules/parser_differential.go:68](../../../internal/modules/parser_differential.go:68).
 
 ## Gerçek sinyali kaçıran yollar
 
@@ -99,7 +99,7 @@ Fixture her HTTP(S) Origin değerini yansıtıyor, credentials'a izin veriyor, `
 
 **Düzeltme:** Native/no-Origin baseline ile iki ayrı saldırgan origin'ini ayır. Null origin'in reddedilmesi arbitrary-origin açıklığını kapatmamalı. Replay/negatif kontrol istekleri de geçerli origin biçimini ve doğru referansı korumalı.
 
-**Kod:** [modules/cors.go:107](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/cors.go:107>), [modules/fp_guard.go:481](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/fp_guard.go:481>).
+**Kod:** [modules/cors.go:107](../../../internal/modules/cors.go:107), [modules/fp_guard.go:481](../../../internal/modules/fp_guard.go:481).
 
 ### 7. P1 — second_order: kanıt gözlemleri geçersiz, çalıştırma sinyali de düşüyor
 
@@ -113,7 +113,7 @@ Native baseline yalnızca sentetik response içeriyor; geçerli request bilgisi 
 
 **Sınır:** Browser execution sinyali kontrollü renderer ile verildi; gerçek browser exploit zinciri bu testte yürütülmedi.
 
-**Kod:** [modules/secondorder.go:50](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/secondorder.go:50>), [modules/secondorder.go:76](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/secondorder.go:76>), [modules/secondorder.go:90](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/secondorder.go:90>), [verification/observation.go:122](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/verification/observation.go:122>).
+**Kod:** [modules/secondorder.go:50](../../../internal/modules/secondorder.go:50), [modules/secondorder.go:76](../../../internal/modules/secondorder.go:76), [modules/secondorder.go:90](../../../internal/modules/secondorder.go:90), [verification/observation.go:122](../../../internal/verification/observation.go:122).
 
 ### 8. P1 — http_smuggling: ham TCP kanıtı sıradan HTTP isteğiyle tekrar doğrulanıyor
 
@@ -127,7 +127,7 @@ Modülün iki ham TCP doğrulamasından sonra oluşturduğu evidence şekli, ger
 
 **Sınır:** Ham TCP üzerinden çalışan bir proxy exploit'i kurulmadı; doğrulanmış raw-protocol kanıtının merkezi doğrulamaya aktarımındaki kayıp gösterildi.
 
-**Kod:** [modules/http_smuggling.go:234](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/http_smuggling.go:234>), [modules/verification_probe.go:120](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/verification_probe.go:120>), [modules/verification_probe.go:167](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/verification_probe.go:167>).
+**Kod:** [modules/http_smuggling.go:234](../../../internal/modules/http_smuggling.go:234), [modules/verification_probe.go:120](../../../internal/modules/verification_probe.go:120), [modules/verification_probe.go:167](../../../internal/modules/verification_probe.go:167).
 
 ## Sonuçların güvenilirliğini bozan destek mantıkları
 
@@ -143,7 +143,7 @@ Replay akışı eşleşme için yalnızca bu hash'i kullanıyor; status/header f
 
 **Sınır:** Hash çakışması testle, bunun `still_vulnerable` kararına taşınması kod akışıyla doğrulandı; ReplayFinding'in tam DB/HTTP uçtan uca testi bu turda yazılmadı.
 
-**Kod:** [verification/observation.go:72](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/verification/observation.go:72>), [app/finding_replay.go:169](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/app/finding_replay.go:169>), [app/finding_replay.go:195](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/app/finding_replay.go:195>).
+**Kod:** [verification/observation.go:72](../../../internal/verification/observation.go:72), [app/finding_replay.go:169](../../../internal/app/finding_replay.go:169), [app/finding_replay.go:195](../../../internal/app/finding_replay.go:195).
 
 ### 10. P2 — bodiesSimilar içeriği karşılaştırmıyor
 
@@ -155,7 +155,7 @@ Fonksiyon eşitlik kontrolünden sonra yalnızca uzunluk farkının %8 altında 
 
 **Düzeltme:** Mevcut volatile-field normalizasyonundan sonra içerik/token/DOM ya da JSON yapı karşılaştırması uygula. Uzunluk oranını tek başına karar vermeyen ucuz ön filtre olarak tut.
 
-**Kod:** [modules/nginx_alias.go:152](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/nginx_alias.go:152>).
+**Kod:** [modules/nginx_alias.go:152](../../../internal/modules/nginx_alias.go:152).
 
 ### 11. P2 — CPDoS cache kanıtı aynı saniyedeki sıradan cevapları kabul ediyor
 
@@ -169,7 +169,7 @@ Date/body eşitliği tek başına aradaki cache katmanını kanıtlamıyor. CPDo
 
 **Sınır:** Helper'ın yanlış kanıt kabulü gösterildi; tam CPDoS bulgusu bu testte üretilmedi.
 
-**Kod:** [modules/cpdos.go:184](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/cpdos.go:184>), [modules/cpdos.go:215](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/cpdos.go:215>).
+**Kod:** [modules/cpdos.go:184](../../../internal/modules/cpdos.go:184), [modules/cpdos.go:215](../../../internal/modules/cpdos.go:215).
 
 ### 12. P2 — learning false-positive oranı gerçek bir oran değil
 
@@ -181,7 +181,7 @@ FP olayları benzersiz isim listesinde saklanıyor; toplam deneme sayısı olara
 
 **Düzeltme:** Aile/endpoint/modül sürümü bazında gerçek sayaçlar, örnek sayısı ve zaman ağırlığı tut. “Kanıt yetersiz”, “test çalışmadı” ve kullanıcı tarafından doğrulanmış false-positive ayrı etiketler olmalı. Kalibrasyon skora bağlanmadan önce ölçülmeli.
 
-**Kod:** [learning/profile.go:55](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/learning/profile.go:55>), [learning/profile.go:85](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/learning/profile.go:85>), [modules/common.go:347](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/common.go:347>), [modules/verification_probe.go:305](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/verification_probe.go:305>).
+**Kod:** [learning/profile.go:55](../../../internal/learning/profile.go:55), [learning/profile.go:85](../../../internal/learning/profile.go:85), [modules/common.go:347](../../../internal/modules/common.go:347), [modules/verification_probe.go:305](../../../internal/modules/verification_probe.go:305).
 
 ### 13. P1 — coverage %100 denirken sıfır istek yapılabiliyor
 
@@ -195,7 +195,7 @@ Sonuç: **0 ağ isteği, targets_tested=1, coverage_percentage=100.0%**.
 
 **Düzeltme:** `eligible`, `attempted`, `completed`, `verified`, `skipped_policy`, `skipped_capability`, `budget_exhausted`, `error` durumlarını ayrı say. Pasif analizler ağ isteği olmadan tamamlanabilir; metrik modülün gerçek terminal durumuna dayanmalı. Aktif kontrollerde “istek gönderildi” ile “kanıt sözleşmesi tamamlandı” da ayrılmalı.
 
-**Kod:** [modules/module_runner.go:63](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/module_runner.go:63>), [modules/module_runner.go:90](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/module_runner.go:90>).
+**Kod:** [modules/module_runner.go:63](../../../internal/modules/module_runner.go:63), [modules/module_runner.go:90](../../../internal/modules/module_runner.go:90).
 
 ## İlave statik tespitler ve geliştirme alanları
 
@@ -205,7 +205,7 @@ HTTP WireTransport bütçe kontrolü var. Ancak `http_smuggling` doğrudan `net.
 
 Ortak budget/rate-limit hesabı ve protokole uygun tüketim API'si gerekiyor. Browser, normal HTTP ve raw TCP için ayrı görünür sayaçlar tutulmalı. Bu nokta kod akışıyla saptandı; bütçe aşımı için canlı ağ testi yapılmadı.
 
-Kod: [httpclient/transport.go:31](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/httpclient/transport.go:31>), [modules/http_smuggling.go:190](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/http_smuggling.go:190>), [browserpool/renderer.go:91](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/browserpool/renderer.go:91>).
+Kod: [httpclient/transport.go:31](../../../internal/httpclient/transport.go:31), [modules/http_smuggling.go:190](../../../internal/modules/http_smuggling.go:190), [browserpool/renderer.go:91](../../../internal/browserpool/renderer.go:91).
 
 ### Bazı negatif testler adlarındaki senaryoyu gerçekleştirmiyor
 
@@ -213,7 +213,7 @@ Kod: [httpclient/transport.go:31](<C:/Users/caner/OneDrive/Masaüstü/Akca/engin
 
 Güvenli-negatif testlerde beklenen probe/control isteğinin gerçekten geldiğini de doğrulamak gerekir. Basit sıfır-bulgu assertion'ı, testin hiç çalışmadığı durumlarda da geçebilir.
 
-Kod: [modules/new_active_modules_test.go:78](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/new_active_modules_test.go:78>), [modules/nginx_alias.go:46](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/modules/nginx_alias.go:46>).
+Kod: [modules/new_active_modules_test.go:78](../../../internal/modules/new_active_modules_test.go:78), [modules/nginx_alias.go:46](../../../internal/modules/nginx_alias.go:46).
 
 ### Benchmark mevcut; tüm modüllerin doğruluğunu temsil etmiyor
 
@@ -223,7 +223,7 @@ Benchmark'ın genişletilmiş negatif varyasyon döngüsü XSS, SQLi, SSRF ve LF
 
 Modül bazında precision/recall, yanlış pozitif sayısı, kaçırılan pozitif sayısı, tamamlanan proof oranı, request/kanıt maliyeti ve capability eksikliği raporlanmalı. Ortak toplam puanın zayıf modülü gizlemesine izin verilmemeli.
 
-Kod: [benchmark/lab.go:77](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/benchmark/lab.go:77>), [benchmark/lab.go:115](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/internal/benchmark/lab.go:115>).
+Kod: [benchmark/lab.go:77](../../../internal/benchmark/lab.go:77), [benchmark/lab.go:115](../../../internal/benchmark/lab.go:115).
 
 ## Projeyi bir üst seviyeye taşıyacak sıralama
 
@@ -239,11 +239,11 @@ Kod: [benchmark/lab.go:77](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/inter
 
 ## Doğrulama ve dosyalar
 
-- `go test ./...`: başarılı; paketlerin çoğu Go test cache'inden geldi. Tam çıktı [go-test.log](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/docs/reviews/2026-09-09/go-test.log>).
+- `go test ./...`: başarılı; paketlerin çoğu Go test cache'inden geldi. Tam çıktı [go-test.log](./go-test.log).
 - `go vet ./...`: başarılı.
-- `go test ./internal/modules -run '^TestAudit' -v -count=1`: 13 yeniden üretim testi başarılı. Çıktı [reproductions.log](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/docs/reviews/2026-09-09/reproductions.log>).
+- `go test ./internal/modules -run '^TestAudit' -v -count=1`: 13 yeniden üretim testi başarılı. Çıktı [reproductions.log](./reproductions.log).
 - İlk yeniden üretim derlemesi varsayılan GOCACHE konumundaki erişim engeline takıldı; geçici klasörde ayrı GOCACHE ile tekrar çalıştırıldı ve tamamlandı.
 - Race detector bu incelemede yeniden koşturulmadı; mevcut CI tanımı incelendi.
-- Çalıştırılan testlerin kaynak kopyası [reproductions_test.go.txt](<C:/Users/caner/OneDrive/Masaüstü/Akca/engine/docs/reviews/2026-09-09/reproductions_test.go.txt>). Gofmt sonrası arşivlendiği için logdaki satır numaraları kaynak kopyasıyla birebir aynı olmayabilir.
+- Çalıştırılan testlerin kaynak kopyası [reproductions_test.go.txt](./reproductions_test.go.txt). Gofmt sonrası arşivlendiği için logdaki satır numaraları kaynak kopyasıyla birebir aynı olmayabilir.
 - Yeniden çalıştırmak için kaynak kopyası geçici olarak `engine/internal/modules/z_audit_temp_test.go` adıyla yerleştirilip yukarıdaki test komutu çalıştırılabilir. Mevcut davranışı doğrulayan bu testler düzeltme sonrası beklenen güvenli davranışı assert eden kalıcı regresyon testlerine çevrilmelidir.
 - Üretim kodu değiştirilmedi. İnceleme için eklenen geçici Go test dosyası kaldırıldı; sadece bu rapor ve kanıt dosyaları eklendi.

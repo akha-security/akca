@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -215,6 +216,9 @@ type HPPProofPolicy struct {
 }
 
 type ScanConfig struct {
+	// CredentialOrigins explicitly authorizes sharing configured credentials.
+	// Without it, credentials are restricted to the first target origin.
+	CredentialOrigins             []string                      `json:"credential_origins,omitempty"`
 	ScanID                        string                        `json:"scan_id"`
 	AppName                       string                        `json:"app_name"`
 	Targets                       []string                      `json:"targets"`
@@ -297,8 +301,8 @@ type ScanConfig struct {
 	BrowserResourceDomains       []string              `json:"browser_resource_domains,omitempty"`
 	RedactReports                bool                  `json:"redact_reports"`
 	EnableHealthMonitoring       bool                  `json:"enable_health_monitoring"`
-	EnableRulePackUpdates        bool                  `json:"enable_rule_pack_updates"`
-	RulePackChannels             []string              `json:"rule_pack_channels,omitempty"`
+	DataRetentionDays            int                   `json:"data_retention_days"`
+	MaxStoredScans               int                   `json:"max_stored_scans"`
 	ReportTemplate               string                `json:"report_template"`
 	OutputDirectory              string                `json:"output_directory,omitempty"`
 	ReportFormats                []string              `json:"report_formats,omitempty"`
@@ -312,6 +316,7 @@ type ScanConfig struct {
 	EnableSecondOrderTracking    bool                  `json:"enable_second_order_tracking"`
 	WAFPayloadMode               WAFPayloadMode        `json:"waf_payload_mode,omitempty"`
 	EnableWAFBypassHeaders       bool                  `json:"enable_waf_bypass_headers"`
+	EnableSSTISandboxBypass      bool                  `json:"enable_ssti_sandbox_bypass,omitempty"`
 	EnableRuntimeSensor          bool                  `json:"enable_runtime_sensor"`
 	EnableInformationalChecks    bool                  `json:"enable_informational_checks"`
 	RuntimeSensorListenAddr      string                `json:"runtime_sensor_listen_addr,omitempty"`
@@ -347,6 +352,7 @@ type ExplicitScanOptions struct {
 	MaxConcurrency             bool
 	PerHostConcurrency         bool
 	EnableWAFBypassHeaders     bool
+	EnableSSTISandboxBypass    bool
 	RequestBudget              bool
 	RequestsPerTarget          bool
 	CrawlerRequestBudget       bool
@@ -405,6 +411,7 @@ func DefaultScanConfig() ScanConfig {
 		Enable403BypassChecks:        true,
 		WAFPayloadMode:               WAFPayloadAuto,
 		EnableWAFBypassHeaders:       false,
+		EnableSSTISandboxBypass:      false,
 		EnableOAST:                   true,
 		OASTServerURL:                DefaultOASTServers,
 		OASTPollInterval:             2 * time.Second,
@@ -416,6 +423,8 @@ func DefaultScanConfig() ScanConfig {
 		BrowserWorkerPoolSize:        3,
 		RedactReports:                false,
 		EnableHealthMonitoring:       true,
+		DataRetentionDays:            90,
+		MaxStoredScans:               500,
 		SmartScanProfile:             "Full Scan",
 		ReportTemplate:               "HackerOne",
 		UserAgentMode:                UserAgentReal,
@@ -433,6 +442,12 @@ func DefaultScanConfig() ScanConfig {
 }
 
 func (c *ScanConfig) Validate() error {
+	for _, raw := range c.CredentialOrigins {
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("credential_origins must contain exact HTTP(S) origins")
+		}
+	}
 	if err := c.ValidatePHP2ShellOptions(); err != nil {
 		return err
 	}
@@ -562,6 +577,12 @@ func (c *ScanConfig) Validate() error {
 	}
 	if c.TimeBudget < 0 {
 		return fmt.Errorf("time_budget cannot be negative: %v", c.TimeBudget)
+	}
+	if c.DataRetentionDays < 0 {
+		return fmt.Errorf("data_retention_days cannot be negative: %d", c.DataRetentionDays)
+	}
+	if c.MaxStoredScans < 0 {
+		return fmt.Errorf("max_stored_scans cannot be negative: %d", c.MaxStoredScans)
 	}
 
 	if c.GlobalRateLimit <= 0 {
@@ -855,7 +876,9 @@ func (c *ScanConfig) UnmarshalJSON(data []byte) error {
 	}{
 		Alias: (*Alias)(c),
 	}
-	if err := json.Unmarshal(data, &aux); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&aux); err != nil {
 		return err
 	}
 	if aux.TimeBudget != "" {

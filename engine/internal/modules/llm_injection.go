@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 
 	"github.com/akha-security/akca/engine/internal/httpclient"
+	"github.com/akha-security/akca/engine/internal/verification"
 )
 
 var (
@@ -160,7 +162,76 @@ func (r *Runner) runLLMInjection(ctx context.Context, target ScanTarget) []Modul
 			r.recordFinding(ctx, &out, f, "llm_injection", pr.signal)
 		}
 	}
+	out = append(out, r.checkMCPToolExposure(ctx, target)...)
 	return out
+}
+
+func (r *Runner) checkMCPToolExposure(ctx context.Context, target ScanTarget) []ModuleFinding {
+	u, err := url.Parse(strings.TrimSpace(target.EndpointURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return nil
+	}
+	originTarget := ScanTarget{EndpointURL: u.Scheme + "://" + u.Host + "/mcp", Method: http.MethodPost}
+	if !r.endpointModuleOnce("llm_mcp_exposure", originTarget) {
+		return nil
+	}
+	if !r.scope.IsInScope(originTarget.EndpointURL) {
+		return nil
+	}
+	reqBody := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	headers := map[string]string{
+		"Content-Type": "application/json",
+		"Accept":       "application/json",
+	}
+	rr, err := r.client.Do(ctx, http.MethodPost, originTarget.EndpointURL, reqBody, headers)
+	if err != nil || !mcpToolsListConfirmed(rr.Response.StatusCode, rr.Response.Body) {
+		return nil
+	}
+	control := httpclient.RequestResponse{Response: httpclient.ResponseRecord{
+		StatusCode: http.StatusUnauthorized,
+		Body:       `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Unauthorized"}}`,
+	}}
+	signal := "llm_mcp_unauthenticated_tools"
+	p := defaultPayload("llm_injection", "mcp_tools_list", string(reqBody), signal)
+	f := r.verifyAndBuildWithCandidate(ctx, "llm_injection", originTarget, p, control, rr, signal, false, false, "", `"tools"`, func(c *verification.Candidate) {
+		c.RequestedProofType = verification.ProofContentEvidence
+		c.ExpectedEquivalent = true
+	})
+	if f == nil {
+		return nil
+	}
+	f.Title = "Unauthenticated MCP (Model Context Protocol) Tool List Exposed"
+	f.Severity = "high"
+	f.Description = fmt.Sprintf("The MCP JSON-RPC endpoint '%s' returned a structured result.tools manifest without authentication, exposing callable agent tool definitions.", originTarget.EndpointURL)
+	var out []ModuleFinding
+	r.recordFinding(ctx, &out, f, "llm_injection", signal)
+	return out
+}
+
+func mcpToolsListConfirmed(statusCode int, body string) bool {
+	if statusCode != http.StatusOK {
+		return false
+	}
+	var resp struct {
+		JSONRPC string `json:"jsonrpc"`
+		Result  struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(body), &resp); err != nil {
+		return false
+	}
+	if resp.JSONRPC != "2.0" || len(resp.Result.Tools) == 0 {
+		return false
+	}
+	for _, tool := range resp.Result.Tools {
+		if strings.TrimSpace(tool.Name) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // isLegitimateLLMOutput performs strict semantic verification to differentiate between

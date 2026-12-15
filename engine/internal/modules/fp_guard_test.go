@@ -131,6 +131,24 @@ func TestSSRFSignalsAreProviderSpecific(t *testing.T) {
 		httpclient.ResponseRecord{Body: `{"ApiVersion":"1.43","GitCommit":"abcd","GoVersion":"go1.22"}`, StatusCode: 200}, "docker_api") {
 		t.Fatal("expected Docker API version body to prove internal service SSRF")
 	}
+
+	openstack := payloadgen.Payload{Value: "http://169.254.169.254/openstack/latest/meta_data.json", ExpectedSignal: "openstack_metadata"}
+	if !ssrfSignalConfirmed(openstack, httpclient.ResponseRecord{Body: "ok"},
+		httpclient.ResponseRecord{Body: `{"uuid":"123","availability_zone":"nova","hostname":"vm1"}`, StatusCode: 200}, "openstack_metadata") {
+		t.Fatal("expected OpenStack metadata markers to prove SSRF")
+	}
+
+	awsIPv6 := payloadgen.Payload{Value: "http://[fd00:ec2::254]/latest/meta-data/", ExpectedSignal: "aws_metadata"}
+	if !ssrfSignalConfirmed(awsIPv6, httpclient.ResponseRecord{Body: "ok"},
+		httpclient.ResponseRecord{Body: "ami-id\ninstance-id\n", StatusCode: 200}, "aws_metadata") {
+		t.Fatal("expected IPv6 AWS IMDS markers to prove SSRF")
+	}
+
+	winFile := payloadgen.Payload{Value: "file:///c:/windows/win.ini", ExpectedSignal: "internal_ip"}
+	if !ssrfSignalConfirmed(winFile, httpclient.ResponseRecord{Body: "ok"},
+		httpclient.ResponseRecord{Body: "[extensions]\nfor 16-bit app support", StatusCode: 200}, "internal_ip") {
+		t.Fatal("expected win.ini via file:// SSRF to prove internal_ip")
+	}
 }
 
 func TestSSTIGenericSignalsAreNotExecutionProof(t *testing.T) {

@@ -503,3 +503,26 @@ func TestTypedContentSignalAloneCannotBecomeConfirmed(t *testing.T) {
 		t.Fatalf("single typed signal must remain a potential lead: level=%s score=%f", level, score)
 	}
 }
+
+func TestBlindTimingWithMatchedZeroControlReachesConfirmed(t *testing.T) {
+	r := NewEngine(nil, nil).Verify(Candidate{
+		ScanID:               "s-time",
+		Module:               "sqli",
+		VulnClass:            "sqli",
+		Signal:               "delayed_timing_confirmed",
+		EndpointURL:          "http://x.test/sqli/time?id=1",
+		Parameter:            "id",
+		Location:             "query",
+		Baseline:             ResponseSnapshot{StatusCode: 200, Body: "User: admin"},
+		Probe:                ResponseSnapshot{StatusCode: 200, Body: "User: admin"},
+		TimingSamples:        []int64{4070, 4065, 4072},
+		TimingControl:        []int64{65, 68, 66},
+		TimingMatchedControl: []int64{65, 68, 66},
+	})
+	if r.Suppressed || r.Confidence != Confirmed || r.Score < 0.9 {
+		t.Fatalf("expected Confirmed timing result without baseline_match penalty, got %+v", r)
+	}
+	if hasReason(r, ReasonBaselineMatch) {
+		t.Fatalf("blind timing candidate should not receive baseline_match downgrade: %+v", r.DowngradeReasons)
+	}
+}

@@ -73,6 +73,13 @@ altındadır.
 - Crawler linked API/service subdomainlerini varsayılan scope'a otomatik
   eklemiyor; bu geniş kapsam artık explicit opt-in davranışıdır.
 
+## Modül kabulü ve XSS bağlamı
+
+- HTML yorumu, düz metin, atıl şablon ve bilinen JSON veri blokları tek başına çalışma kanıtı değildir. Render çıktısındaki işaret tarayıcı kontrolüyle karşılaştırılır; ham yanıtta zaten bulunan işaret bağımsız kanıt sayılmaz.
+- DOM dalı politikada negatif kontrol zorunluysa eksik veya başarısız kontrolle bulgu doğrulamaz.
+- Kayıt öncesi gözlemler kanıt türüne, tarama/modül ve hedef bağlamına göre yeniden kontrol edilir.
+- Çevrimdışı regresyonlar bu kabul davranışını ölçer; aktif benchmark, yeni TP/FP oranı veya uçtan uca recall ölçümü değildir. Modül envanteri için [FP analizi](../../docs/FP_ANALYSIS.md).
+
 ## Korunan sınırlar
 
 Bu sınırlar özellik kapatma değildir; gerçek hedefi bozmamak ve raporun exploit

@@ -101,6 +101,7 @@ func (e *Engine) runCrawlerStage(ctx context.Context, targets []string, initial 
 			})
 		}
 		if e.client != nil {
+			browser.SetCredentialGuard(e.client.CredentialsAllowed)
 			browser.SetRequestGuard(e.client.ReserveExternal)
 			browser.SetResourceGuard(e.client.ReserveBrowserResource)
 		}

@@ -38,7 +38,10 @@ func New() *Engine {
 		client: &http.Client{
 			Timeout: 12 * time.Second,
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+				// OSINT sources are third-party services whose answers become scan
+				// input, so their certificates must always be verified. Only the
+				// liveness probe below tolerates self-signed targets.
+				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 				DialContext: (&net.Dialer{
 					Timeout: 5 * time.Second,
 				}).DialContext,
@@ -503,6 +506,8 @@ func probeHostPorts(ctx context.Context, host string) []string {
 
 	var live []string
 	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	// Liveness probing only checks that a port answers; no response data from
+	// it is trusted, so self-signed or expired certificates are tolerated here.
 	tr := &http.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		DialContext:     dialer.DialContext,

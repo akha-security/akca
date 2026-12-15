@@ -622,3 +622,87 @@ func TestCrawlerWAF200DoesNotCountAsUsableDocument(t *testing.T) {
 		t.Fatalf("block reason = %q", reason)
 	}
 }
+
+type availabilityBrowser struct {
+	available bool
+	calls     int
+}
+
+func (b *availabilityBrowser) Available() bool { return b.available }
+
+func (b *availabilityBrowser) Fetch(_ context.Context, _ string) (string, []DiscoveredEndpoint, error) {
+	b.calls++
+	return "", nil, nil
+}
+
+func (b *availabilityBrowser) FetchInstrumented(_ context.Context, rawURL string) (BrowserSnapshot, error) {
+	b.calls++
+	return BrowserSnapshot{URL: rawURL, DocumentStatus: 200, DOM: `<a href="/browser-only">browser</a>`}, nil
+}
+
+func TestUnavailableBrowserSkipsRedundantFetchInstrumented(t *testing.T) {
+	cfg := config.DefaultScanConfig()
+	cfg.IncludeDomains = []string{"example.test"}
+	cfg.EnableHeadlessCrawler = true
+	db, err := storage.Open(t.TempDir() + "/crawl.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	fake := &discoveryClient{
+		responses: map[string]httpclient.ResponseRecord{
+			"https://example.test/":       {StatusCode: 200, Headers: map[string]string{"Content-Type": "text/html"}, Body: `<html><script>console.log(1)</script><a href="/child">Child</a><a href="/denied">Denied</a></html>`},
+			"https://example.test/child":  {StatusCode: 200, Headers: map[string]string{"Content-Type": "text/html"}, Body: `<html>ok</html>`},
+			"https://example.test/denied": {StatusCode: 403, Body: "forbidden"},
+		},
+		visited: map[string]bool{},
+	}
+	browser := &availabilityBrowser{available: false}
+	c := New("unavailable-browser", cfg, fake, scope.NewEngine(cfg), db, nil)
+	c.SetBrowser(browser)
+	if err := c.Crawl(context.Background(), []string{"https://example.test/"}); err != nil {
+		t.Fatal(err)
+	}
+	if browser.calls != 0 || c.browserAttempts != 0 {
+		t.Fatalf("expected unavailable browser to skip FetchInstrumented: calls=%d attempts=%d", browser.calls, c.browserAttempts)
+	}
+	if !fake.visited["https://example.test/child"] {
+		t.Fatal("static HTML discovery should still run when browser binary is unavailable")
+	}
+}
+
+func TestWAFBlocked403AllowsBrowserRecoveryWhenAvailable(t *testing.T) {
+	cfg := config.DefaultScanConfig()
+	cfg.IncludeDomains = []string{"example.test"}
+	cfg.EnableHeadlessCrawler = true
+	db, err := storage.Open(t.TempDir() + "/crawl-waf.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	fake := &discoveryClient{
+		responses: map[string]httpclient.ResponseRecord{
+			"https://example.test/":             {StatusCode: 403, WAFBlocked: true, Body: `<html>checking your browser</html>`},
+			"https://example.test/browser-only": {StatusCode: 200, Headers: map[string]string{"Content-Type": "text/html"}, Body: `<html>recovered</html>`},
+		},
+		visited: map[string]bool{},
+	}
+	browser := &availabilityBrowser{available: true}
+	c := New("waf-recovery", cfg, fake, scope.NewEngine(cfg), db, nil)
+	c.SetBrowser(browser)
+	if err := c.Crawl(context.Background(), []string{"https://example.test/"}); err != nil {
+		t.Fatalf("expected browser recovery for 403 challenge, got %v", err)
+	}
+	if browser.calls != 1 || c.browserRecovered != 1 {
+		t.Fatalf("expected 1 browser recovery attempt/success: calls=%d recovered=%d", browser.calls, c.browserRecovered)
+	}
+	if !fake.visited["https://example.test/browser-only"] {
+		t.Fatal("expected recovered browser links to be crawled")
+	}
+}

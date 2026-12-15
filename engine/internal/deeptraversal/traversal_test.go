@@ -62,3 +62,21 @@ func TestDetectSignalRejectsEchoedProcPath(t *testing.T) {
 		t.Fatal("echoed traversal path is not file-content evidence")
 	}
 }
+
+func TestDetectLinuxHostsAndProcStatus(t *testing.T) {
+	hosts := "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n"
+	if !DetectSignal(hosts, "welcome", "linux_hosts") {
+		t.Fatal("expected linux_hosts detection")
+	}
+	if DetectSignal("127.0.0.1 localhost", "welcome", "linux_hosts") {
+		t.Fatal("single loopback line without IPv6 hosts entry should not match linux_hosts")
+	}
+
+	status := "Name:\tnginx\nState:\tS (sleeping)\nTgid:\t42\nPid:\t42\nUid:\t33\t33\t33\t33\nGid:\t33\t33\t33\t33\n"
+	if !DetectSignal(status, "welcome", "linux_proc_status") {
+		t.Fatal("expected linux_proc_status detection")
+	}
+	if DetectSignal("Name: example", "welcome", "linux_proc_status") {
+		t.Fatal("single Name line must not match linux_proc_status")
+	}
+}

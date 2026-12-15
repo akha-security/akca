@@ -54,7 +54,7 @@ var proofPolicies = map[string]ModuleProofPolicy{
 	"improper_auth":          anonymousPolicy("improper_auth"),
 	"route_auth_bypass":      replayPolicy("route_auth_bypass", ProofDifferentialReplay),
 	"tenant_isolation":       identityPolicy("tenant_isolation"),
-	"account_recovery":       statePolicy("account_recovery", ProofStateMutation),
+	"account_recovery":       accountRecoveryPolicy("account_recovery"),
 	"webhook_security":       statePolicy("webhook_security", ProofStateMutation),
 	"session_lifecycle":      requestPolicy("session_lifecycle"),
 	"parser_differential":    contentPolicy("parser_differential"),
@@ -111,6 +111,8 @@ var proofPolicies = map[string]ModuleProofPolicy{
 	"oauth_flow_audit":         contentPolicy("oauth_flow_audit"),
 	"cloud_native_exposure":    activeContentPolicy("cloud_native_exposure", ProofContentEvidence),
 	"grpc_scan":                contentPolicy("grpc_scan"),
+	"dom_taint":                contentPolicy("dom_taint"),
+	"saml_security":            contentPolicy("saml_security"),
 	"cloud_takeover":           activeContentPolicy("cloud_takeover", ProofContentEvidence),
 	"devops_exposure":          activeContentPolicy("devops_exposure", ProofContentEvidence),
 	"host_poisoning":           headerPolicy("host_poisoning"),
@@ -148,6 +150,15 @@ func statefulReplayPolicy(module string, allowed ...ProofType) ModuleProofPolicy
 		Module: module, Version: CurrentProofPolicyVersion, MinimumIndependentRuns: 2,
 		RequiresNativeBaseline: true, RequiresNegativeControl: true, AllowedProofTypes: allowed,
 		EvidenceClass: "active_differential", RequiresTypedSignal: true,
+	}
+}
+
+func accountRecoveryPolicy(module string) ModuleProofPolicy {
+	return ModuleProofPolicy{
+		Module: module, Version: CurrentProofPolicyVersion, MinimumIndependentRuns: 1,
+		RequiresNativeBaseline: true, RequiresNegativeControl: true,
+		AllowedProofTypes: []ProofType{ProofStateMutation, ProofConfiguration},
+		EvidenceClass:     "state_mutation_or_configuration", RequiresTypedSignal: true,
 	}
 }
 
@@ -447,7 +458,7 @@ func evaluateProofPolicy(candidate Candidate, result Result) (ProofType, bool) {
 		controlsOK := !policy.RequiresNegativeControl || negativeControlSatisfied(candidate, result, roles, false)
 		return proofType, controlsOK && roles[RolePositiveProbe]+roles[RolePositiveReplay] >= policy.MinimumIndependentRuns
 	case ProofConfiguration:
-		return proofType, roles[RolePositiveProbe] >= policy.MinimumIndependentRuns
+		return proofType, roles[RolePositiveProbe]+roles[RolePositiveReplay] >= policy.MinimumIndependentRuns
 	case ProofSchemaExposure:
 		return proofType, roles[RolePositiveProbe]+roles[RolePositiveReplay] >= policy.MinimumIndependentRuns
 	case ProofProtocolDesync:

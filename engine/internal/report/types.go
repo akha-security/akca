@@ -140,7 +140,11 @@ type APIKeySection struct {
 	Status      string `json:"status"`
 	Risk        string `json:"risk_assessment"`
 	Remediation string `json:"remediation"`
-	Details     string `json:"details_redacted"`
+	Details     string `json:"details_redacted,omitempty"`
+	FindingID   int64  `json:"finding_id,omitempty"`
+	MaskedKey   string `json:"masked_key,omitempty"`
+	SourceFile  string `json:"source_file,omitempty"`
+	Line        int    `json:"line,omitempty"`
 }
 
 type TrafficEntry struct {
@@ -196,6 +200,7 @@ type Document struct {
 	TrafficEvidence   []TrafficEntry               `json:"traffic_evidence,omitempty"`
 	PathDiscoveries   []PathDiscoveryEntry         `json:"path_discoveries,omitempty"`
 	Coverage          []CoverageEntry              `json:"coverage,omitempty"`
+	ModuleAssessments []storage.ModuleAssessment   `json:"module_assessments,omitempty"`
 	Warnings          []string                     `json:"warnings,omitempty"`
 	AppendixNotes     string                       `json:"appendix_notes,omitempty"`
 }

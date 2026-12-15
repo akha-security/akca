@@ -53,6 +53,12 @@ type InstrumentedBrowserFetcher interface {
 	FetchInstrumented(ctx context.Context, url string) (BrowserSnapshot, error)
 }
 
+// BrowserAvailability is optionally implemented by browser bridges that can
+// distinguish real headless Chromium navigation from an HTTP-only fallback.
+type BrowserAvailability interface {
+	Available() bool
+}
+
 // HTTPBrowserStub is retained only as a deterministic unit-test fallback.
 // Production crawling is wired through browserpool.CrawlerBrowser, which uses
 // Chromium instrumentation when available and an authenticated HTTP fallback

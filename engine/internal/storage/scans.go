@@ -67,3 +67,50 @@ func (db *DB) LatestScanID() (string, error) {
 	err := db.conn.QueryRow(`SELECT id FROM scans ORDER BY created_at DESC LIMIT 1`).Scan(&id)
 	return id, err
 }
+
+// ScanSummary describes a persisted scan record for CLI history listings.
+type ScanSummary struct {
+	ID           string `json:"id"`
+	Status       string `json:"status"`
+	StartedAt    string `json:"started_at,omitempty"`
+	CompletedAt  string `json:"completed_at,omitempty"`
+	RequestsSent int64  `json:"requests_sent"`
+	Findings     int64  `json:"findings"`
+}
+
+// ListScans returns the most recent scans in descending creation order.
+func (db *DB) ListScans(limit int) ([]ScanSummary, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := db.conn.Query(`
+		SELECT s.id, COALESCE(s.status, ''), COALESCE(s.started_at, ''), COALESCE(s.completed_at, ''),
+		       COALESCE(s.requests_sent, 0),
+		       (SELECT COUNT(*) FROM findings f WHERE f.scan_id = s.id)
+		FROM scans s
+		ORDER BY s.created_at DESC
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ScanSummary
+	for rows.Next() {
+		var item ScanSummary
+		if err := rows.Scan(&item.ID, &item.Status, &item.StartedAt, &item.CompletedAt, &item.RequestsSent, &item.Findings); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// ScanStatus returns the persisted lifecycle status for a scan.
+func (db *DB) ScanStatus(scanID string) (string, error) {
+	var status string
+	err := db.conn.QueryRow(`SELECT status FROM scans WHERE id = ?`, scanID).Scan(&status)
+	return status, err
+}

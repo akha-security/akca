@@ -110,6 +110,9 @@ func (c *cdpClient) readLoop() {
 }
 
 func (c *cdpClient) call(ctx context.Context, method string, params interface{}, out interface{}) error {
+	if c == nil || c.conn == nil {
+		return fmt.Errorf("CDP %s: connection closed", method)
+	}
 	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
@@ -327,22 +330,29 @@ func (c *cdpCapture) addConsole(entry crawler.BrowserConsoleEntry) {
 }
 
 type browserSession struct {
-	client      *cdpClient
-	cmd         *exec.Cmd
-	profile     string
-	initialized bool
+	client          *cdpClient
+	cmd             *exec.Cmd
+	profile         string
+	initialized     bool
+	credentialSeeds map[string]bool
 }
 
 func (s *browserSession) close() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	_ = s.client.call(ctx, "Browser.close", map[string]interface{}{}, nil)
-	cancel()
-	s.client.close()
-	if s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
+	if s.client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.client.call(ctx, "Browser.close", map[string]interface{}{}, nil)
+		cancel()
+		s.client.close()
 	}
-	_ = s.cmd.Wait()
-	_ = os.RemoveAll(s.profile)
+	if s.cmd != nil {
+		if s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+		}
+		_ = s.cmd.Wait()
+	}
+	if s.profile != "" {
+		_ = os.RemoveAll(s.profile)
+	}
 }
 
 func (r *HeadlessRenderer) Close() {
@@ -420,6 +430,16 @@ func (r *HeadlessRenderer) Capture(ctx context.Context, rawURL string) (crawler.
 			defer session.close()
 		}
 	}
+	captured := false
+	if r.persistent {
+		// Reset dead/timed-out persistent browser sessions so subsequent pages can recover.
+		defer func() {
+			if !captured && r.session == session {
+				session.close()
+				r.session = nil
+			}
+		}()
+	}
 	client := session.client
 
 	for _, domain := range []string{"Page.enable", "Network.enable", "Runtime.enable"} {
@@ -434,11 +454,10 @@ func (r *HeadlessRenderer) Capture(ctx context.Context, rawURL string) (crawler.
 		_ = client.call(captureCtx, "Network.setExtraHTTPHeaders",
 			map[string]interface{}{"headers": redactOutboundHeaders(r.headers)}, nil)
 	}
+	if err := r.seedBrowserCookies(captureCtx, session, rawURL); err != nil {
+		return crawler.BrowserSnapshot{}, err
+	}
 	if !session.initialized {
-		for name, value := range r.cookies {
-			_ = client.call(captureCtx, "Network.setCookie",
-				map[string]interface{}{"name": name, "value": value, "url": rawURL}, nil)
-		}
 		_ = client.call(captureCtx, "Page.addScriptToEvaluateOnNewDocument",
 			map[string]interface{}{"source": domInstrumentationScript}, nil)
 	}
@@ -496,6 +515,9 @@ collect:
 		}
 	}
 	snapshot, err := r.buildCDPSnapshot(captureCtx, client, rawURL, state)
+	if err == nil {
+		captured = true
+	}
 	r.blockedMu.Lock()
 	snapshot.BlockedResources = append([]string(nil), r.blockedResources...)
 	r.blockedMu.Unlock()
@@ -814,10 +836,12 @@ const domInstrumentationScript = `(() => {
   else document.addEventListener("DOMContentLoaded", install, {once: true});
 })();`
 
-const pageStateExpression = `(() => ({
+const pageStateExpression = `(() => {
+  const storage = name => { try { const s = window[name]; return Object.fromEntries(Object.keys(s).map(k => [k, s.getItem(k)])); } catch (_) { return {}; } };
+  return ({
 	url: location.href,
   dom: document.documentElement ? document.documentElement.outerHTML : "",
-  localStorage: Object.fromEntries(Object.keys(localStorage).map(k => [k, localStorage.getItem(k)])),
-  sessionStorage: Object.fromEntries(Object.keys(sessionStorage).map(k => [k, sessionStorage.getItem(k)])),
+  localStorage: storage("localStorage"),
+  sessionStorage: storage("sessionStorage"),
   domSinkEvents: Array.isArray(window.__akcaDOMSinkEvents) ? window.__akcaDOMSinkEvents : []
-}))()`
+}); })()`

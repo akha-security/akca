@@ -66,6 +66,13 @@ func (l *Limiter) DecayWAFSlowDown(amount float64) {
 	}
 }
 
+// ResetWAFSlowDown restores normal pacing immediately after a host ban clears.
+func (l *Limiter) ResetWAFSlowDown() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.wafMultiplier = 1.0
+}
+
 func (l *Limiter) Wait(host string) {
 	_ = l.WaitContext(context.Background(), host)
 }

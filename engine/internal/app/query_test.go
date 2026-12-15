@@ -156,3 +156,51 @@ func TestScanPipeline_PhaseCompletionMark(t *testing.T) {
 		t.Fatalf("expected fingerprint status to be success, got %s", st.PhaseStatus["fingerprint"])
 	}
 }
+
+type capturingEventsWriter struct {
+	events []events.Event
+}
+
+func (c *capturingEventsWriter) WriteEvent(e events.Event) error {
+	if e.Type == "event_batch" {
+		if rawEvents, ok := e.Payload["events"].([]events.Event); ok {
+			c.events = append(c.events, rawEvents...)
+			return nil
+		}
+	}
+	c.events = append(c.events, e)
+	return nil
+}
+
+func TestEmitPreservesSecretPayloadUnredacted(t *testing.T) {
+	db, err := storage.Open(t.TempDir() + "/emit_secret.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	writer := &capturingEventsWriter{}
+	eng, err := NewWithDB(writer, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw := testfixtures.GitHubToken()
+	if err := eng.Emit("finding_detected", "Secret exposed", map[string]interface{}{
+		"vuln_class":  "secret_exposure",
+		"payload_str": raw,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eng.batcher.Flush()
+
+	var got string
+	for _, ev := range writer.events {
+		if ev.Type == "finding_detected" {
+			got, _ = ev.Payload["payload_str"].(string)
+		}
+	}
+	if got != raw {
+		t.Fatalf("Emit modified secret payload_str: got %q, want %q", got, raw)
+	}
+}

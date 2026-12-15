@@ -55,6 +55,45 @@ func EsotericPayloads(tech payloadgen.TechHints) []payloadgen.Payload {
 	return out
 }
 
+// SafePayloads returns non-destructive arithmetic/string-transform SSTI probes
+// tailored to detected stack hints without invoking OS command execution.
+func SafePayloads(tech payloadgen.TechHints) []payloadgen.Payload {
+	fw := strings.ToLower(tech.Framework)
+	lang := strings.ToLower(tech.BackendLanguage)
+	var out []payloadgen.Payload
+	add := func(variant, value, signal string) {
+		out = append(out, payloadgen.Payload{
+			Value: value, VulnClass: "ssti", Variant: variant, Family: "ssti",
+			ExpectedSignal: signal,
+		})
+	}
+
+	switch {
+	case strings.Contains(fw, "django") || strings.Contains(fw, "jinja") || strings.Contains(fw, "flask") ||
+		strings.Contains(fw, "mako") || strings.Contains(fw, "tornado") || strings.Contains(lang, "python"):
+		add("jinja2_parenthesized", `{{(11*13)}}`, "math_evaluation")
+		add("mako_math", `<% x=11*13 %>${x}`, "math_evaluation")
+		add("tornado_jinja_set", `{% set x = 11*13 %}{{x}}`, "math_evaluation")
+	case strings.Contains(fw, "twig") || strings.Contains(fw, "symfony") || strings.Contains(lang, "php"):
+		add("twig_set", `{% set x = 11*13 %}{{x}}`, "math_evaluation")
+	case strings.Contains(fw, "rails") || strings.Contains(lang, "ruby"):
+		add("liquid_upcase", `{{ "akca_ssti_marker" | upcase }}`, "string_transform_eval")
+	case strings.Contains(fw, "freemarker"):
+		add("freemarker_assign", `<#assign x=11*13>${x}`, "math_evaluation")
+	case strings.Contains(fw, "velocity"):
+		add("velocity_set", `#set($x=11*13)$x`, "math_evaluation")
+	case strings.Contains(fw, "spring") || strings.Contains(fw, "spel") || strings.Contains(fw, "pebble") || strings.Contains(lang, "java"):
+		add("spring_spel_math", `*{11*13}`, "math_evaluation")
+		add("pebble_set", `{% set x = 11*13 %}{{x}}`, "math_evaluation")
+	case strings.Contains(fw, "smarty"):
+		add("smarty_tag", `{11*13}`, "math_evaluation")
+	case strings.Contains(fw, "pug") || strings.Contains(fw, "jade") || strings.Contains(fw, "express") || strings.Contains(lang, "javascript") || strings.Contains(lang, "node"):
+		add("pug_interpolation", `#{11*13}`, "math_evaluation")
+		add("ejs_scriptlet", `<%= 11*13 %>`, "math_evaluation")
+	}
+	return out
+}
+
 var (
 	mathProductRe = regexp.MustCompile(`\b(\d{2,5})\b`)
 	cmdOutputRe   = regexp.MustCompile(`(?i)(uid=\d+|gid=\d+|root:|/bin/bash|www-data|nt authority)`)

@@ -89,12 +89,16 @@ func (b *Builder) BuildMeta(opts Options) (Document, error) {
 		}
 	}
 
-	apiKeys, err := b.buildAPIKeySection(opts.ScanID, opts.Redact)
-	if err != nil {
-		doc.Partial = true
-		doc.Warnings = append(doc.Warnings, fmt.Sprintf("api key section warning: %v", err))
+	var apiErr error
+	if opts.Redact {
+		doc.APIKeyValidations, apiErr = b.sharedCredentials(opts)
+	} else {
+		doc.APIKeyValidations, apiErr = b.buildAPIKeySection(opts.ScanID, false)
 	}
-	doc.APIKeyValidations = apiKeys
+	if apiErr != nil {
+		doc.Partial = true
+		doc.Warnings = append(doc.Warnings, "API key section could not load all stored records.")
+	}
 
 	traffic, err := b.buildTrafficSection(opts.ScanID, opts.Redact)
 	if err != nil {
@@ -122,6 +126,14 @@ func (b *Builder) BuildMeta(opts Options) (Document, error) {
 	}
 
 	if opts.Template == TemplateInternal || opts.Template == TemplateAppendix {
+		if !opts.FastPartial {
+			assessments, err := b.db.ListModuleAssessments(opts.ScanID)
+			if err != nil {
+				doc.Warnings = append(doc.Warnings, "Module assessment counts could not be loaded.")
+			} else {
+				doc.ModuleAssessments = assessments
+			}
+		}
 		leads, err := b.buildManualLeads(opts)
 		if err != nil {
 			doc.Partial = true
@@ -136,21 +148,25 @@ func (b *Builder) BuildMeta(opts Options) (Document, error) {
 }
 
 func (b *Builder) buildCoverageSection(scanID string, redact bool) ([]CoverageEntry, bool, error) {
-	rows, err := b.db.ListTimelineByTypes(scanID, 5000, "module_readiness", "coverage_gap", "resource_limit_reached",
-		"scan_error", "verification_suppressed", "php2shell_assessment", "php2shell_probe")
+	const displayLimit = 5000
+	counts, err := b.db.CoverageEventCounts(scanID)
 	if err != nil {
 		return nil, false, err
 	}
-	out := make([]CoverageEntry, 0)
-	incomplete := false
-	// Routine skips can be numerous. Keep their display bounded separately so
-	// they never use up the report's allowance for coverage gaps and errors.
-	skips, err := b.db.ListTimelineUI(scanID, "plugin_skipped", 5000)
+	incomplete := counts.Gaps > 0
+	rows, err := b.db.ListCoverageDiagnostics(scanID, displayLimit)
 	if err != nil {
-		return nil, false, err
+		return nil, incomplete, err
 	}
+	// Routine skips have their own quota, so they cannot displace gaps.
+	skips, err := b.db.ListTimelineUI(scanID, "plugin_skipped", displayLimit)
+	if err != nil {
+		return nil, incomplete, err
+	}
+	omitted := max(0, counts.Diagnostics-len(rows)) + max(0, counts.RoutineSkips-len(skips))
 	rows = append(rows, skips...)
 	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
+	out := make([]CoverageEntry, 0, len(rows))
 	for _, row := range rows {
 		var payload struct {
 			Module     string   `json:"module"`
@@ -178,15 +194,13 @@ func (b *Builder) buildCoverageSection(scanID string, redact bool) ([]CoverageEn
 				entry.Reasons[i] = RedactString(entry.Reasons[i])
 			}
 		}
-		switch row.EventType {
-		case "coverage_gap", "resource_limit_reached", "scan_error":
-			incomplete = true
-		case "module_readiness":
-			if payload.Configured == nil || !*payload.Configured {
-				incomplete = true
-			}
-		}
 		out = append(out, entry)
+	}
+	if omitted > 0 {
+		out = append(out, CoverageEntry{
+			EventType: "coverage_display_truncated",
+			Summary:   fmt.Sprintf("%d diagnostic events were omitted from this view; completeness uses all persisted events.", omitted),
+		})
 	}
 	return out, incomplete, nil
 }
@@ -203,7 +217,12 @@ func (b *Builder) buildManualLeads(opts Options) ([]ManualLeadEntry, error) {
 	}
 	var out []ManualLeadEntry
 	appendLead := func(rec storage.FindingRecord) error {
-		entry := FindingFromRecord(rec, opts.Redact)
+		if opts.Redact && !opts.FastPartial {
+			if _, credential := findingCredential(rec); credential {
+				return nil // displayed in the masked credential section
+			}
+		}
+		entry := FindingFromRecord(b.recordForOutput(rec, opts.Redact), opts.Redact)
 		if reportableFinding(entry, opts.Template) {
 			return nil
 		}
@@ -325,7 +344,7 @@ func (b *Builder) buildAPIKeySection(scanID string, redact bool) ([]APIKeySectio
 	}
 	out := make([]APIKeySection, 0, len(recs))
 	for _, rec := range recs {
-		details := rec.ResultJSON
+		details := localAPIKeyDetails(rec.ResultJSON)
 		out = append(out, APIKeySection{
 			Service:     rec.Service,
 			Status:      rec.Status,
@@ -363,7 +382,7 @@ func FindingFromRecord(rec storage.FindingRecord, redact bool) FindingEntry {
 		Impact:            defaultImpact(rec),
 		Remediation:       defaultRemediation(rec),
 		HTTPEvidence:      httpEv,
-		ReplayCommand:     fmt.Sprintf("akca replay --finding %d", rec.ID),
+		ReplayCommand:     replayCommandForRecord(rec),
 	}
 	if httpEv.ProofType != "" {
 		entry.EvidenceSummary = fmt.Sprintf("%s proof under policy %s (%d observations)",
@@ -378,9 +397,6 @@ func FindingFromRecord(rec storage.FindingRecord, redact bool) FindingEntry {
 	if rec.EndpointURL != "" {
 		entry.AffectedInstances = []string{rec.EndpointURL}
 	}
-	if redact {
-		RedactFinding(&entry)
-	}
 	return entry
 }
 
@@ -388,7 +404,8 @@ func FindingFromRecord(rec storage.FindingRecord, redact bool) FindingEntry {
 // Confidence labels are presentation metadata, not proof: a finding can only
 // enter the primary report when its stored evidence satisfies the proof policy.
 func (b *Builder) ReportFinding(rec storage.FindingRecord, opts Options) (FindingEntry, bool) {
-	entry := FindingFromRecord(rec, opts.Redact)
+	redact := false
+	entry := FindingFromRecord(b.recordForOutput(rec, redact), redact)
 	return entry, reportableFinding(entry, opts.Template)
 }
 

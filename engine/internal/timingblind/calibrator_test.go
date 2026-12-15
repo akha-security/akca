@@ -69,3 +69,26 @@ func TestVerifyProbeWithControl(t *testing.T) {
 		t.Fatal("expected timing with zero control to match")
 	}
 }
+
+func TestMatchedZeroDelayCoversAllNumericEngines(t *testing.T) {
+	cases := []struct {
+		payload string
+		db      string
+		want    string
+	}{
+		{"1 AND SLEEP(4)-- -", "mysql", "1 AND SLEEP(0)-- -"},
+		{"1 AND (SELECT pg_sleep(4)) IS NULL-- -", "postgres", "1 AND (SELECT pg_sleep(0)) IS NULL-- -"},
+		{"1; WAITFOR DELAY '0:0:4'--", "mssql", "1; WAITFOR DELAY '0:0:0'--"},
+		{"1 AND 1=DBMS_PIPE.RECEIVE_MESSAGE('a',5)", "oracle", "1 AND 1=DBMS_PIPE.RECEIVE_MESSAGE('a',0)"},
+		{"1 AND 1=randomblob(100000000)", "sqlite", "1 AND 1=randomblob(1)"},
+	}
+	for _, tc := range cases {
+		if !IsTimeDelayPayload(tc.payload, "") {
+			t.Fatalf("expected IsTimeDelayPayload=true for %q", tc.payload)
+		}
+		ctrl := SQLiMatchedZeroDelayPayload(tc.payload, tc.db)
+		if ctrl.Value != tc.want || !ctrl.IsControl || !ctrl.IsNegativeControl {
+			t.Fatalf("db=%s payload=%q got=%+v want=%q", tc.db, tc.payload, ctrl, tc.want)
+		}
+	}
+}

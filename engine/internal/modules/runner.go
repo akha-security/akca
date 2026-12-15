@@ -22,6 +22,7 @@ import (
 	"github.com/akha-security/akca/engine/internal/reflection"
 	"github.com/akha-security/akca/engine/internal/safemutation"
 	"github.com/akha-security/akca/engine/internal/scope"
+	"github.com/akha-security/akca/engine/internal/secrets"
 	"github.com/akha-security/akca/engine/internal/secretscan"
 	"github.com/akha-security/akca/engine/internal/sensor"
 	"github.com/akha-security/akca/engine/internal/storage"
@@ -82,6 +83,7 @@ type ScanTarget struct {
 }
 
 type Evidence struct {
+	SecureReplay *secrets.Ref `json:"secure_replay,omitempty"`
 	// EndpointIdentity deduplicates the original endpoint without retaining query values.
 	EndpointIdentity  string                     `json:"endpoint_identity,omitempty"`
 	Module            string                     `json:"module"`
@@ -947,7 +949,14 @@ func (r *Runner) persistFinding(f ModuleFinding, eventContext ...string) error {
 		return nil
 	}
 	key, existingID, duplicate := r.claimFinding(f)
-	stored := findingForStorage(f)
+	stored, err := secureFindingForStorage(f, r.cfg)
+	if err != nil {
+		if !duplicate {
+			r.releaseFindingKey(key)
+		}
+		return err
+	}
+	scopeFindingObservations(&stored, key)
 	ev, err := json.Marshal(stored.Evidence)
 	if err != nil {
 		if !duplicate {
@@ -1011,6 +1020,12 @@ func findingForStorage(f ModuleFinding) ModuleFinding {
 	return f
 }
 
+// secureFindingForStorage returns the full unstripped finding without masking
+// or withholding raw evidence.
+func secureFindingForStorage(f ModuleFinding, cfg config.ScanConfig) (ModuleFinding, error) {
+	return findingForStorage(f), nil
+}
+
 func findingEndpointIdentity(f ModuleFinding) string {
 	if f.Evidence.EndpointIdentity != "" {
 		return f.Evidence.EndpointIdentity
@@ -1071,6 +1086,21 @@ func (r *Runner) releaseFindingKey(key string) {
 	r.findingMu.Lock()
 	delete(r.findingSeen, key)
 	r.findingMu.Unlock()
+}
+
+func scopeFindingObservations(f *ModuleFinding, findingKey string) {
+	if f == nil || findingKey == "" || len(f.Evidence.Verification.Observations) == 0 {
+		return
+	}
+	obs := make([]verification.Observation, len(f.Evidence.Verification.Observations))
+	copy(obs, f.Evidence.Verification.Observations)
+	for i := range obs {
+		if obs[i].ID == "" {
+			continue
+		}
+		obs[i].ID = fmt.Sprintf("%x", sha256.Sum256([]byte(obs[i].ID+"|"+findingKey)))
+	}
+	f.Evidence.Verification.Observations = obs
 }
 
 func storedVerificationObservations(f ModuleFinding) []storage.VerificationObservationRecord {

@@ -14,6 +14,8 @@ var grpcReflectionPaths = []string{
 	"/grpc.reflection.v1.ServerReflection/ServerReflectionInfo",
 }
 
+const grpcHealthCheckPath = "/grpc.health.v1.Health/Check"
+
 func (r *Runner) runGRPCScan(ctx context.Context, target ScanTarget) []ModuleFinding {
 	if ok, reason := r.shouldRunModule("grpc_scan", target); !ok {
 		r.emitSkip("grpc_scan", target, reason)
@@ -58,6 +60,32 @@ func (r *Runner) runGRPCScan(ctx context.Context, target ScanTarget) []ModuleFin
 		}
 	}
 
+	// Test 1b: Fallback to gRPC-Web-Text if binary gRPC-Web was not accepted
+	if !isGRPC && ctx.Err() == nil {
+		textHeaders := map[string]string{
+			"Content-Type": "application/grpc-web-text",
+			"Accept":       "application/grpc-web-text",
+			"X-Grpc-Web":   "1",
+		}
+		textRR, textErr := r.client.Do(ctx, "POST", target.EndpointURL, []byte("AAAAAAA="), textHeaders)
+		if textErr == nil {
+			ct := strings.ToLower(headerValue(textRR.Response.Headers, "Content-Type"))
+			grpcStatus := headerValue(textRR.Response.Headers, "grpc-status")
+			if strings.Contains(ct, "application/grpc") || grpcStatus != "" {
+				isGRPC = true
+				signal := "grpc_web_surface_detected"
+				p := defaultPayload("grpc_scan", signal, target.EndpointURL, signal)
+				f := r.verifyAndBuild(ctx, "grpc_scan", target, p, baseline, textRR, signal, false, false, "", "")
+				if f != nil {
+					f.Severity = "info"
+					f.Title = "gRPC-Web Text Service Endpoint Detected"
+					f.Description = fmt.Sprintf("Target endpoint '%s' accepted gRPC-Web text framing and responded with gRPC status headers (%s).", target.EndpointURL, grpcStatus)
+					r.recordFinding(ctx, &out, f, "grpc_scan", signal)
+				}
+			}
+		}
+	}
+
 	// Test 2: Probe gRPC Server Reflection Protocol
 	for _, refPath := range grpcReflectionPaths {
 		if ctx.Err() != nil {
@@ -88,7 +116,27 @@ func (r *Runner) runGRPCScan(ctx context.Context, target ScanTarget) []ModuleFin
 		}
 	}
 
-	_ = isGRPC
+	// Test 3: Probe standard gRPC Health Checking Protocol on detected gRPC surfaces
+	if isGRPC && ctx.Err() == nil {
+		healthURL := baseURL + grpcHealthCheckPath
+		healthRR, healthErr := r.client.Do(ctx, "POST", healthURL, []byte("\x00\x00\x00\x00\x00"), targetHeaders)
+		if healthErr == nil {
+			hCT := strings.ToLower(headerValue(healthRR.Response.Headers, "Content-Type"))
+			hStatus := headerValue(healthRR.Response.Headers, "grpc-status")
+			if strings.Contains(hCT, "application/grpc") && hStatus == "0" {
+				signal := "grpc_health_exposed"
+				p := defaultPayload("grpc_scan", signal, grpcHealthCheckPath, signal)
+				f := r.verifyAndBuild(ctx, "grpc_scan", target, p, baseline, healthRR, signal, false, false, "", "")
+				if f != nil {
+					f.Severity = "info"
+					f.Title = "gRPC Health Checking Service Exposed"
+					f.Description = fmt.Sprintf("Unauthenticated gRPC health endpoint '%s' responded with grpc-status 0.", healthURL)
+					r.recordFinding(ctx, &out, f, "grpc_scan", signal)
+				}
+			}
+		}
+	}
+
 	return out
 }
 
@@ -101,6 +149,8 @@ func grpcSignalConfirmed(signal string, response httpclient.ResponseRecord) bool
 	case "grpc_reflection_exposed":
 		return (strings.Contains(contentType, "application/grpc") && (grpcStatus == "0" || grpcStatus == "3" || grpcStatus == "")) ||
 			(response.StatusCode == 200 && strings.Contains(response.Body, "grpc.reflection"))
+	case "grpc_health_exposed":
+		return strings.Contains(contentType, "application/grpc") && grpcStatus == "0"
 	default:
 		return false
 	}

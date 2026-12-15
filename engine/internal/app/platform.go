@@ -3,8 +3,10 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,7 +69,9 @@ func (e *Engine) initPlatformWithConfig(dataDir string, cfg config.ScanConfig) {
 		return
 	}
 	secretStore := secrets.NewStore(string(cfg.CredentialStorageMode), dataDir)
-	_ = secrets.EnsureDataDir(dataDir)
+	if err := secrets.EnsureDataDir(dataDir); err != nil {
+		_ = e.Emit("log", "data directory initialization failed: "+err.Error(), map[string]interface{}{"data_dir": dataDir})
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.platform = &Platform{
 		auth:        auth.NewManager(e.db, secretStore),
@@ -84,14 +88,132 @@ func (e *Engine) initPlatformWithConfig(dataDir string, cfg config.ScanConfig) {
 	}
 	wsDB := &workspaceDBAdapter{db: e.db}
 	e.platform.workspace = workspace.NewAPI(wsDB)
+	e.migrateScheduledScanSecrets()
+	e.startRetention(ctx, cfg)
 	if cfg.EnableScanScheduler {
-		e.platform.scheduler = scheduler.NewRunner(e.db, func(cfg config.ScanConfig) error {
+		runner := scheduler.NewRunner(e.db, func(cfg config.ScanConfig) error {
 			if err := e.StartScan(cfg); err != nil {
 				return err
 			}
-			return e.WaitScanDone(context.Background())
+			ctx, cancel := context.WithTimeout(context.Background(), scheduler.DefaultRunTimeout)
+			err := e.WaitScanDone(ctx)
+			cancel()
+			if errors.Is(err, context.DeadlineExceeded) {
+				_ = e.StopScan()
+				stopCtx, stopCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				_ = e.WaitScanDone(stopCtx)
+				stopCancel()
+				return err
+			}
+			return err
 		})
+		runner.SetConfigLoader(func(row storage.ScheduledScanRow) (config.ScanConfig, error) {
+			var cfg config.ScanConfig
+			if strings.TrimSpace(row.ConfigSecret) == "" {
+				if err := json.Unmarshal([]byte(row.ConfigJSON), &cfg); err != nil {
+					return cfg, err
+				}
+				return cfg, nil
+			}
+			var ref secrets.Ref
+			if err := json.Unmarshal([]byte(row.ConfigSecret), &ref); err != nil {
+				return cfg, fmt.Errorf("decode schedule secret reference: %w", err)
+			}
+			raw, err := secretStore.Get(ref)
+			if err != nil {
+				return cfg, fmt.Errorf("decrypt schedule config: %w", err)
+			}
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				return cfg, fmt.Errorf("decode schedule config: %w", err)
+			}
+			return cfg, nil
+		})
+		runner.SetErrorHandler(func(err error) {
+			_ = e.Emit("scheduler_error", err.Error(), nil)
+		})
+		e.platform.scheduler = runner
 		go e.platform.scheduler.Start(ctx)
+	}
+}
+
+// startRetention periodically enforces the configured scan retention policy.
+// A zero day count and zero scan cap disables the job.
+func (e *Engine) startRetention(ctx context.Context, cfg config.ScanConfig) {
+	if cfg.DataRetentionDays <= 0 && cfg.MaxStoredScans <= 0 {
+		return
+	}
+	go func() {
+		e.pruneRetainedData(cfg)
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				e.pruneRetainedData(cfg)
+			}
+		}
+	}()
+}
+
+func (e *Engine) pruneRetainedData(cfg config.ScanConfig) {
+	var cutoff time.Time
+	if cfg.DataRetentionDays > 0 {
+		cutoff = time.Now().UTC().AddDate(0, 0, -cfg.DataRetentionDays)
+	}
+	result, err := e.db.PruneScansBefore(cutoff, cfg.MaxStoredScans)
+	if err != nil {
+		_ = e.Emit("data_retention_error", "scan retention failed", map[string]interface{}{"error": err.Error()})
+		return
+	}
+	if result.ScansDeleted == 0 {
+		return
+	}
+	if err := e.db.Checkpoint(); err != nil {
+		_ = e.Emit("data_retention_error", "WAL checkpoint failed", map[string]interface{}{"error": err.Error()})
+	}
+	_ = e.Emit("data_retention", "old scans pruned", map[string]interface{}{
+		"scans_deleted": result.ScansDeleted,
+		"tables":        result.Tables,
+	})
+}
+
+// migrateScheduledScanSecrets upgrades schedules written by older versions
+// that stored the full config (including credentials) as plaintext JSON.
+func (e *Engine) migrateScheduledScanSecrets() {
+	if e.platform == nil || e.platform.secrets == nil {
+		return
+	}
+	rows, err := e.db.ListScheduledScans()
+	if err != nil {
+		_ = e.Emit("scheduler_error", "list schedules for secret migration: "+err.Error(), nil)
+		return
+	}
+	for _, row := range rows {
+		if strings.TrimSpace(row.ConfigSecret) != "" {
+			continue
+		}
+		raw := strings.TrimSpace(row.ConfigJSON)
+		if raw == "" || raw == "{}" || raw == "null" {
+			continue
+		}
+		var cfg config.ScanConfig
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			continue
+		}
+		redacted, err := json.Marshal(cfg.RedactedForStorage())
+		if err != nil {
+			continue
+		}
+		ref, err := e.platform.secrets.Put("scheduled-scan:"+row.ID, []byte(raw))
+		if err != nil {
+			_ = e.Emit("scheduler_error", "encrypt legacy schedule config: "+err.Error(), map[string]interface{}{"schedule_id": row.ID})
+			continue
+		}
+		if err := e.db.UpdateScheduledScanConfig(row.ID, string(redacted), secrets.MarshalRef(ref)); err != nil {
+			_ = e.Emit("scheduler_error", "persist encrypted schedule config: "+err.Error(), map[string]interface{}{"schedule_id": row.ID})
+		}
 	}
 }
 
@@ -100,7 +222,9 @@ func (e *Engine) bootstrapPlatform(cfg config.ScanConfig, scanScope *scope.Engin
 	e.initPlatformWithConfig(dataDir, cfg)
 	e.resetPlatformWorkers()
 	if e.platform.auth != nil {
-		_ = e.platform.auth.PersistProfiles(cfg.ScanID, cfg)
+		if err := e.platform.auth.PersistProfiles(cfg.ScanID, cfg); err != nil {
+			_ = e.Emit("log", "auth profile persistence failed: "+err.Error(), map[string]interface{}{"scan_id": cfg.ScanID})
+		}
 	}
 	if cfg.EnableBrowserWorkerPool {
 		e.platform.browserPool = browserpool.NewPool(e.db, cfg.BrowserWorkerPoolSize)
@@ -108,7 +232,10 @@ func (e *Engine) bootstrapPlatform(cfg config.ScanConfig, scanScope *scope.Engin
 	}
 	if cfg.EnableProxyInterceptMode {
 		e.platform.proxy = proxy.NewInterceptServer(e.db, scanScope, "proxy-"+cfg.ScanID)
-		_ = e.platform.proxy.Start("127.0.0.1:0")
+		if err := e.platform.proxy.Start("127.0.0.1:0"); err != nil {
+			_ = e.Emit("proxy_intercept_unavailable", "proxy intercept listener could not start",
+				map[string]interface{}{"scan_id": cfg.ScanID, "error": err.Error()})
+		}
 	}
 	if cfg.EnableRuntimeSensor {
 		token := os.Getenv(cfg.RuntimeSensorTokenEnv)
@@ -177,13 +304,19 @@ func (e *Engine) checkpointPhase(scanID, phase string, completed []string, statu
 	if !e.session.Config.EnableScanResume || e.platform == nil {
 		return
 	}
-	cfgJSON, _ := json.Marshal(e.session.Config.RedactedForStorage())
-	_ = e.platform.checkpoint.Save(scanID, checkpoint.State{
+	cfgJSON, marshalErr := json.Marshal(e.session.Config.RedactedForStorage())
+	if marshalErr != nil {
+		_ = e.Emit("checkpoint_save_error", marshalErr.Error(), map[string]interface{}{"scan_id": scanID, "phase": phase})
+		return
+	}
+	if err := e.platform.checkpoint.Save(scanID, checkpoint.State{
 		Phase: phase, Completed: completed, PhaseStatus: status,
 		CrawlQueue:  e.reqQueue.Snapshot(),
 		ModuleState: map[string]interface{}{"phase": phase},
 		Config:      cfgJSON,
-	})
+	}); err != nil {
+		_ = e.Emit("checkpoint_save_error", err.Error(), map[string]interface{}{"scan_id": scanID, "phase": phase})
+	}
 }
 
 func (e *Engine) finalizePlatform(scanID string) {
@@ -198,9 +331,9 @@ func (e *Engine) finalizePlatform(scanID string) {
 		if e.oast != nil {
 			oastStatus = "listening"
 		}
-		_, _ = e.platform.health.Capture(scanID, map[string]float64{
-			"crawler": 1.0, "fuzzing": 0.8, "vuln_modules": 1.2,
-		}, oastStatus, map[string]int{"crawl": e.reqQueue.Len(), "browser": 0})
+		if _, err := e.platform.health.Capture(scanID, nil, oastStatus, map[string]int{"crawl": e.reqQueue.Len()}); err != nil {
+			_ = e.Emit("health_capture_error", err.Error(), map[string]interface{}{"scan_id": scanID})
+		}
 	}
 }
 

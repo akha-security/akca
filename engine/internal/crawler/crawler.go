@@ -80,6 +80,7 @@ type Crawler struct {
 	seedRequestsOnly  bool
 	progressPhase     string
 	origins           map[string]*originCoverage
+	redirectOrigins   map[string]string
 	omissions         map[string]int
 }
 
@@ -658,6 +659,9 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 	requestCtx, requestCancel := context.WithTimeout(ctx, requestTimeout)
 	origin := DiagnosticOrigin(visitURL)
 	c.mu.Lock()
+	if sourceOrigin := c.redirectOrigins[rawURL]; sourceOrigin != "" {
+		origin = sourceOrigin
+	}
 	c.originAttemptLocked(origin)
 	c.mu.Unlock()
 	rr, err := c.client.Do(requestCtx, method, visitURL, reqBody, reqHeaders)
@@ -677,7 +681,7 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 			return err
 		}
 		instrumented, ok := c.browser.(InstrumentedBrowserFetcher)
-		if !ok {
+		if !ok || !c.browserAvailable() {
 			return err
 		}
 		c.mu.Lock()
@@ -717,16 +721,6 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 		(usableApplicationSource(source) || isHTMLDocumentResponse(rr.Response.Headers, rr.Response.Body))
 	if usable {
 		c.contentPages++
-		// A canonical www/apex redirect is still successful coverage for the
-		// configured seed origin. Attribute its landing response back to the seed
-		// so coverage accounting does not mark a usable redirected site incomplete.
-		if item.Why == "redirect landing page" {
-			if parentOrigin := DiagnosticOrigin(item.ParentURL); parentOrigin != "" {
-				if parent := c.origins[parentOrigin]; parent != nil {
-					parent.content++
-				}
-			}
-		}
 	}
 	c.originResponseLocked(origin, rr.Response.StatusCode, usable)
 	if blockedByPolicy {
@@ -770,7 +764,7 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 		}
 	}
 
-	responseUsable := rr.Response.StatusCode >= 200 && rr.Response.StatusCode < 300
+	responseUsable := !blockedByPolicy && rr.Response.StatusCode >= 200 && rr.Response.StatusCode < 300
 
 	c.recordEndpoint(rawURL, method, source, 1.0, depth, why, &RequestTemplate{
 		Method: method, URL: visitURL, Headers: mergeHeaderMaps(reqHeaders, rr.Request.Headers),
@@ -778,9 +772,13 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 		ResponseStatus: rr.Response.StatusCode, ResponseHeaders: rr.Response.Headers,
 		ResponseBody: rr.Response.Body, FetchedViaGETFallback: false,
 	})
-	// A WAF-marked HTTP 200 block page is not application content. Preserve the
-	// special 429 case for one explicit browser recovery attempt on an entry page.
-	if rr.Response.WAFBlocked && rr.Response.StatusCode != http.StatusTooManyRequests {
+	// A recognized block page is not application content, even with HTTP 200.
+	// Allow one browser attempt only when the status is browser-recoverable
+	// (e.g. anti-bot 403/429/503 challenges) and a real browser is available.
+	recoverableBlockedChallenge := c.cfg.EnableHeadlessCrawler && c.browserAvailable() &&
+		browserRecoverableDocumentStatus(rr.Response.StatusCode) && method == http.MethodGet &&
+		(source == SourceSeed || source == SourceSeedIngest || source == SourceLink || source == SourceBrowserXHR)
+	if blockedByPolicy && rr.Response.StatusCode != http.StatusTooManyRequests && !recoverableBlockedChallenge {
 		return nil
 	}
 
@@ -817,6 +815,12 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 				if from != nil && to != nil {
 					c.tryAdoptRedirectHost(to.Hostname(), from.Hostname(), "location_header")
 				}
+				c.mu.Lock()
+				if c.redirectOrigins == nil {
+					c.redirectOrigins = map[string]string{}
+				}
+				c.redirectOrigins[landing] = origin
+				c.mu.Unlock()
 				c.enqueueCandidate(landing, http.MethodGet, depth, SourceLink, 1, "redirect landing page", budget, nil, rawURL)
 			}
 		}
@@ -905,50 +909,56 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 	// has an application-shell/runtime signal.
 	needsRuntimeRender := isHTML && shouldRenderWithBrowser(body, source, method, rr.Response.StatusCode)
 	if recoveredSnapshot == nil && (needsRuntimeRender || deniedDocument) && c.cfg.EnableHeadlessCrawler && c.browser != nil {
-		c.mu.Lock()
-		c.browserAttempts++
-		c.mu.Unlock()
-		if instrumented, ok := c.browser.(InstrumentedBrowserFetcher); ok {
-			snapshot, browserErr := instrumented.FetchInstrumented(ctx, rawURL)
-			c.recordBrowserBlocked(snapshot.BlockedResources)
-			if browserErr == nil && snapshot.URL != "" && !c.scope.IsInScope(snapshot.URL) {
-				browserErr = errors.New("browser document is outside the configured scope")
+		if !c.browserAvailable() {
+			if deniedDocument {
+				_ = c.emit("coverage_gap", "Browser discovery unavailable: headless browser binary unavailable", map[string]interface{}{"url": rawURL, "phase": "crawling"})
 			}
-			if deniedDocument && browserErr == nil {
-				if snapshot.DocumentStatus < 200 || snapshot.DocumentStatus >= 300 ||
-					strings.TrimSpace(snapshot.DOM) == "" || !c.scope.IsInScope(snapshot.URL) {
-					browserErr = fmt.Errorf("browser did not return a successful in-scope document (HTTP %d)", snapshot.DocumentStatus)
-				} else {
-					c.mu.Lock()
-					c.contentPages++
-					c.browserRecovered++
-					c.originResponseLocked(origin, snapshot.DocumentStatus, true)
-					c.mu.Unlock()
-					recoveredDocument = true
-					c.recordEndpoint(rawURL, method, source, 1, depth, "browser document after HTTP rejection", &RequestTemplate{
-						Method: method, URL: snapshot.URL, ResponseStatus: snapshot.DocumentStatus,
-						ResponseBody: snapshot.DOM, ResponseHeaders: map[string]string{"Content-Type": "text/html"},
-					})
-					_ = c.emit("log", "Crawler recovered page content through browser navigation", map[string]interface{}{"url": rawURL, "phase": "crawling"})
+		} else {
+			c.mu.Lock()
+			c.browserAttempts++
+			c.mu.Unlock()
+			if instrumented, ok := c.browser.(InstrumentedBrowserFetcher); ok {
+				snapshot, browserErr := instrumented.FetchInstrumented(ctx, rawURL)
+				c.recordBrowserBlocked(snapshot.BlockedResources)
+				if browserErr == nil && snapshot.URL != "" && !c.scope.IsInScope(snapshot.URL) {
+					browserErr = errors.New("browser document is outside the configured scope")
 				}
-			}
-			if browserErr != nil {
-				_ = c.emit("coverage_gap", "Browser discovery unavailable: "+browserErr.Error(), map[string]interface{}{"url": rawURL, "phase": "crawling"})
-			}
-			if browserErr == nil {
-				browserState = &snapshot
-				discovered = append(discovered, snapshot.NetworkCalls...)
-				base := pageURL
-				if snapshot.URL != "" && c.scope.IsInScope(snapshot.URL) {
-					base = snapshot.URL
+				if deniedDocument && browserErr == nil {
+					if snapshot.DocumentStatus < 200 || snapshot.DocumentStatus >= 300 ||
+						strings.TrimSpace(snapshot.DOM) == "" || !c.scope.IsInScope(snapshot.URL) {
+						browserErr = fmt.Errorf("browser did not return a successful in-scope document (HTTP %d)", snapshot.DocumentStatus)
+					} else {
+						c.mu.Lock()
+						c.contentPages++
+						c.browserRecovered++
+						c.originResponseLocked(origin, snapshot.DocumentStatus, true)
+						c.mu.Unlock()
+						recoveredDocument = true
+						c.recordEndpoint(rawURL, method, source, 1, depth, "browser document after HTTP rejection", &RequestTemplate{
+							Method: method, URL: snapshot.URL, ResponseStatus: snapshot.DocumentStatus,
+							ResponseBody: snapshot.DOM, ResponseHeaders: map[string]string{"Content-Type": "text/html"},
+						})
+						_ = c.emit("log", "Crawler recovered page content through browser navigation", map[string]interface{}{"url": rawURL, "phase": "crawling"})
+					}
 				}
-				discovered = append(discovered, ExtractFromHTML(base, snapshot.DOM)...)
-			}
-		} else if !deniedDocument {
-			dom, xhr, browserErr := c.browser.Fetch(ctx, rawURL)
-			if browserErr == nil {
-				discovered = append(discovered, xhr...)
-				discovered = append(discovered, ExtractFromHTML(pageURL, dom)...)
+				if browserErr != nil {
+					_ = c.emit("coverage_gap", "Browser discovery unavailable: "+browserErr.Error(), map[string]interface{}{"url": rawURL, "phase": "crawling"})
+				}
+				if browserErr == nil {
+					browserState = &snapshot
+					discovered = append(discovered, snapshot.NetworkCalls...)
+					base := pageURL
+					if snapshot.URL != "" && c.scope.IsInScope(snapshot.URL) {
+						base = snapshot.URL
+					}
+					discovered = append(discovered, ExtractFromHTML(base, snapshot.DOM)...)
+				}
+			} else if !deniedDocument {
+				dom, xhr, browserErr := c.browser.Fetch(ctx, rawURL)
+				if browserErr == nil {
+					discovered = append(discovered, xhr...)
+					discovered = append(discovered, ExtractFromHTML(pageURL, dom)...)
+				}
 			}
 		}
 	}
@@ -998,6 +1008,16 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 		c.enqueueCandidate(ep.URL, ep.Method, depth+1, ep.Source, ep.Confidence, ep.WhyDiscovered, budget, ep.RequestTemplate, rawURL)
 	}
 	return nil
+}
+
+func (c *Crawler) browserAvailable() bool {
+	if c.browser == nil {
+		return false
+	}
+	if avail, ok := c.browser.(BrowserAvailability); ok {
+		return avail.Available()
+	}
+	return true
 }
 
 func browserRecoverableDocumentStatus(status int) bool {
@@ -1389,7 +1409,7 @@ func (c *Crawler) recordEndpoint(rawURL, method string, source DiscoverySource, 
 	}
 	if tmpl != nil {
 		copy := *tmpl
-		copy.Headers = crawlerMetadataHeaders(copy.Headers)
+		// Captured headers are encrypted by storage for local replay.
 		copy.ResponseHeaders = crawlerMetadataHeaders(copy.ResponseHeaders)
 		if len(copy.ResponseBody) > 4096 {
 			copy.ResponseBody = copy.ResponseBody[:4096] + "...[truncated]"
@@ -1518,7 +1538,7 @@ func (c *Crawler) scanSecrets(sourceURL, body string) {
 		title := "Secret exposed in response (" + m.Kind + ")"
 		reportURL := crawlerMetadataURL(sourceURL)
 		desc := m.Kind + " detected in response body: " + m.Value
-		evidence := secretscan.EvidenceJSON(m.Kind, m.Value, reportURL, m.Line)
+		evidence := secretscan.EvidenceJSONWithResponse(m.Kind, m.Value, reportURL, m.Line, content)
 		findingID, err := c.db.SaveFinding(c.scanID,
 			title,
 			sev,

@@ -600,8 +600,8 @@ func TestMigrationVersionLatest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v != 16 {
-		t.Fatalf("expected migration version 16, got %d", v)
+	if v != 17 {
+		t.Fatalf("expected migration version 17, got %d", v)
 	}
 	_ = scanID
 }

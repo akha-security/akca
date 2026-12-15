@@ -40,6 +40,8 @@ type Engine struct {
 
 const prefixMissThreshold = 3
 
+var ErrCoverageIncomplete = errors.New("fuzzing coverage incomplete")
+
 func NewEngine(scanID string, client HTTPDoer, scopeEngine *scope.Engine, db *storage.DB, emit EventSink, workers int) *Engine {
 	if workers <= 0 {
 		workers = 6
@@ -159,6 +161,10 @@ func (e *Engine) RunTasks(ctx context.Context, tasks []FuzzTask) error {
 		_ = e.emit("log", fmt.Sprintf("fuzzing completed with %d network/request errors out of %d probes", failed, e.probed.Load()), map[string]interface{}{
 			"scan_id": e.scanID, "phase": "fuzzing", "failures": failed, "probed": e.probed.Load(),
 		})
+		_ = e.emit("coverage_gap", "path discovery contains failed requests or persistence errors", map[string]interface{}{
+			"scan_id": e.scanID, "module": "fuzzing", "failures": failed, "attempted": e.probed.Load(),
+		})
+		return fmt.Errorf("%w: %d failure(s)", ErrCoverageIncomplete, failed)
 	}
 	return nil
 }
@@ -229,6 +235,7 @@ func (e *Engine) fuzzOne(ctx context.Context, task FuzzTask) []FuzzTask {
 		}
 	}
 
+	e.probed.Add(1)
 	rr, err := e.client.Do(ctx, task.Method, task.URL, nil, nil)
 	if err != nil {
 		e.failures.Add(1)
@@ -244,7 +251,6 @@ func (e *Engine) fuzzOne(ctx context.Context, task FuzzTask) []FuzzTask {
 	host := hostFromURL(task.URL)
 	body := rr.Response.Body
 	status := rr.Response.StatusCode
-	e.probed.Add(1)
 	contentType := ""
 	for k, v := range rr.Response.Headers {
 		if strings.EqualFold(k, "Content-Type") {

@@ -17,7 +17,7 @@ func (r *Runner) runOAuth(ctx context.Context, target ScanTarget) []ModuleFindin
 		return nil
 	}
 	if !isRedirectURIParameter(target.Parameter) {
-		return nil
+		return r.runOAuthFlowAs(ctx, target, "oauth")
 	}
 	original := originalOAuthRedirectURI(target)
 	if original == "" {
@@ -58,6 +58,10 @@ func (r *Runner) runOAuth(ctx context.Context, target ScanTarget) []ModuleFindin
 		candidates = append(candidates, struct{ uri, variant, desc string }{
 			origParsed.Scheme + "://" + origParsed.Host + ".akca.invalid/oauth-callback", "redirect_uri_subdomain_bypass",
 			"The authorization server allowed a subdomain-suffix bypass on redirect_uri.",
+		})
+		candidates = append(candidates, struct{ uri, variant, desc string }{
+			"http://" + origParsed.Host + ".akca.invalid/callback", "redirect_uri_http_subdomain_bypass",
+			"The authorization server allowed an HTTP downgraded subdomain suffix bypass on redirect_uri.",
 		})
 		candidates = append(candidates, struct{ uri, variant, desc string }{
 			original + "/..%2f..%2fakca.invalid", "redirect_uri_path_traversal",

@@ -247,15 +247,38 @@ func apiKeysHTML(keys []APIKeySection) string {
 	if len(keys) == 0 {
 		return "<p class=\"meta-line\">No API key validation results recorded.</p>"
 	}
+	if keys[0].MaskedKey != "" {
+		return sharedAPIKeysHTML(keys)
+	}
 	var b strings.Builder
 	b.WriteString("<table class=\"data\"><thead><tr><th>Service</th><th>Status</th><th>Risk</th><th>Remediation</th><th>Key / evidence details</th></tr></thead><tbody>")
 	for _, k := range keys {
-		b.WriteString(fmt.Sprintf("<tr><td><strong>%s</strong></td><td>%s</td><td>%s</td><td>%s</td><td><code>%s</code></td></tr>",
+		b.WriteString(fmt.Sprintf("<tr><td><strong>%s</strong></td><td>%s</td><td>%s</td><td>%s</td><td><pre>%s</pre></td></tr>",
 			template.HTMLEscapeString(k.Service),
 			template.HTMLEscapeString(k.Status),
 			template.HTMLEscapeString(k.Risk),
 			template.HTMLEscapeString(k.Remediation),
 			template.HTMLEscapeString(k.Details)))
+	}
+	b.WriteString("</tbody></table>")
+	return scrollTableHTML(b.String())
+}
+
+func sharedAPIKeysHTML(keys []APIKeySection) string {
+	var b strings.Builder
+	b.WriteString(`<p class="meta-line">Credential observations; a detection without matching validation is not proof of an active key.</p>`)
+	b.WriteString(`<table class="data"><thead><tr><th>Service</th><th>Masked key</th><th>Source file</th><th>Line</th><th>Validation</th><th>Remediation</th></tr></thead><tbody>`)
+	for _, k := range keys {
+		file, line := k.SourceFile, "—"
+		if file == "" {
+			file = "—"
+		}
+		if k.Line > 0 {
+			line = fmt.Sprint(k.Line)
+		}
+		fmt.Fprintf(&b, "<tr><td><strong>%s</strong></td><td><code>%s</code></td><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td></tr>",
+			template.HTMLEscapeString(k.Service), template.HTMLEscapeString(k.MaskedKey), template.HTMLEscapeString(file),
+			line, template.HTMLEscapeString(credentialStatusLabel(k.Status)), template.HTMLEscapeString(k.Remediation))
 	}
 	b.WriteString("</tbody></table>")
 	return scrollTableHTML(b.String())
@@ -582,6 +605,78 @@ func pathDiscoveryHTML(entries []PathDiscoveryEntry) string {
 	return fmt.Sprintf(`<details class="technical-details"><summary>Discovered paths (%d)</summary>%s</details>`, len(entries), scrollTableHTML(b.String()))
 }
 
+const moduleAssessmentNote = "Counts describe recorded module inputs, not unique endpoints. Zero recorded findings does not establish absence of a vulnerability."
+
+func moduleAssessmentName(module string) string {
+	switch module {
+	case "ssrf":
+		return "SSRF"
+	case "graphql":
+		return "GraphQL"
+	default:
+		return "Module"
+	}
+}
+
+func moduleAssessmentState(row storage.ModuleAssessment) string {
+	switch row.State {
+	case "activity_only":
+		return "Activity recorded; no assessment summary"
+	case "not_tested":
+		return "No inputs tested"
+	case "tested":
+		if row.RecordedFindings == 0 {
+			return "Tested; no recorded finding"
+		}
+		return "Tested; findings recorded"
+	default:
+		return "No assessment record"
+	}
+}
+
+func moduleAssessmentCount(row storage.ModuleAssessment, value int64) string {
+	if row.SummaryRuns == 0 {
+		return "—"
+	}
+	return fmt.Sprint(value)
+}
+
+func moduleAssessmentFraction(row storage.ModuleAssessment) string {
+	if row.SummaryRuns == 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%d / %d", row.InputsTested, row.InputsTotal)
+}
+
+func moduleAssessmentReason(code string) string {
+	switch code {
+	case "no_parameter":
+		return "No parameter"
+	case "not_applicable":
+		return "Not applicable"
+	case "budget":
+		return "Budget"
+	default:
+		return "Other recorded reason"
+	}
+}
+
+func moduleAssessmentsHTML(rows []storage.ModuleAssessment) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `<p class="meta-line">%s</p><table><thead><tr><th>Module</th><th>Outcome</th><th>Tested / received</th><th>Eligible</th><th>Skipped</th><th>Recorded findings</th></tr></thead><tbody>`, moduleAssessmentNote)
+	for _, row := range rows {
+		fmt.Fprintf(&b, "<tr><th>%s</th><td>%s", moduleAssessmentName(row.Module), moduleAssessmentState(row))
+		for _, item := range row.SkipReasons {
+			fmt.Fprintf(&b, "<br><small>%s: %d</small>", moduleAssessmentReason(item.Reason), item.Count)
+		}
+		fmt.Fprintf(&b, "</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>",
+			moduleAssessmentFraction(row), moduleAssessmentCount(row, row.InputsEligible),
+			moduleAssessmentCount(row, row.InputsSkipped), row.RecordedFindings)
+	}
+	b.WriteString("</tbody></table>")
+	return b.String()
+}
+
 func coverageDiagnosticsHTML(entries []CoverageEntry) string {
 	if len(entries) == 0 {
 		return `<p class="meta-line">No coverage limitations or suppressed verification candidates were recorded.</p>`
@@ -741,7 +836,7 @@ func findingMarkdown(f FindingEntry) string {
 
 	b.WriteString("### Steps To Reproduce\n\n")
 	if f.HTTPEvidence.CurlCommand != "" {
-		b.WriteString("Run the following cURL command to reproduce the vulnerability:\n\n```bash\n" + f.HTTPEvidence.CurlCommand + "\n```\n\n")
+		b.WriteString("Run the following cURL command to reproduce the vulnerability:\n\n" + markdownCodeBlock("bash", f.HTTPEvidence.CurlCommand))
 	} else if f.HTTPEvidence.Payload != "" {
 		b.WriteString(fmt.Sprintf("1. Send a request to `%s`.\n2. Inject the payload `%s` into parameter `%s`.\n3. Observe the confirmed response.\n\n", f.EndpointURL, f.HTTPEvidence.Payload, f.Parameter))
 	} else {
@@ -749,13 +844,13 @@ func findingMarkdown(f FindingEntry) string {
 	}
 
 	if f.HTTPEvidence.Payload != "" {
-		b.WriteString("### Applied Payload\n\n```\n" + f.HTTPEvidence.Payload + "\n```\n\n")
+		b.WriteString("### Applied Payload\n\n" + markdownCodeBlock("", f.HTTPEvidence.Payload))
 	}
 	if f.HTTPEvidence.RawRequest != "" {
-		b.WriteString("### HTTP Request Proof\n\n```http\n" + f.HTTPEvidence.RawRequest + "\n```\n\n")
+		b.WriteString("### HTTP Request Proof\n\n" + markdownCodeBlock("http", f.HTTPEvidence.RawRequest))
 	}
 	if f.HTTPEvidence.RawResponse != "" {
-		b.WriteString("### HTTP Response Proof\n\n```http\n" + f.HTTPEvidence.RawResponse + "\n```\n\n")
+		b.WriteString("### HTTP Response Proof\n\n" + markdownCodeBlock("http", f.HTTPEvidence.RawResponse))
 	}
 
 	b.WriteString("### Impact\n\n" + f.Impact + "\n\n")

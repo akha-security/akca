@@ -39,7 +39,7 @@ func ResolveDataDir() (string, error) {
 	override := dataDirOverride
 	dataDirMu.RUnlock()
 	if override != "" {
-		if err := os.MkdirAll(override, 0o755); err != nil {
+		if err := os.MkdirAll(override, 0o700); err != nil {
 			return "", err
 		}
 		return override, nil
@@ -53,7 +53,7 @@ func defaultDataDir() (string, error) {
 		return "", err
 	}
 	dir := filepath.Join(home, ".akca", "data")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	return dir, nil
@@ -65,7 +65,7 @@ func persistedDataDirConfigPath() (string, error) {
 		return "", err
 	}
 	dir := filepath.Join(home, ".akca")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, "data-dir.json"), nil
@@ -100,5 +100,5 @@ func SavePersistedDataDir(dir string) error {
 		return err
 	}
 	raw, _ := json.Marshal(persistedDataDir{Path: strings.TrimSpace(dir)})
-	return os.WriteFile(path, raw, 0o644)
+	return os.WriteFile(path, raw, 0o600)
 }

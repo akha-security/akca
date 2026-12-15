@@ -891,3 +891,75 @@ func TestXSSXMLAndCommentContextsUseDedicatedPayloads(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLiCatalogIncludesNumericTimingAcrossEngines(t *testing.T) {
+	cases := []struct {
+		db      string
+		variant string
+	}{
+		{"mysql", "mysql_sleep_numeric"},
+		{"postgresql", "pg_sleep_numeric"},
+		{"mssql", "mssql_waitfor_numeric"},
+		{"oracle", "oracle_pipe_numeric"},
+		{"sqlite", "sqlite_randomblob_numeric"},
+	}
+	for _, tc := range cases {
+		found := false
+		for _, p := range sqliPayloads(reflection.ReflectionProfile{}, TechHints{Database: tc.db}) {
+			trimmed := strings.TrimSpace(p.Value)
+			if p.Variant == tc.variant && !strings.HasPrefix(trimmed, "'") && !strings.HasPrefix(trimmed, `"`) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("database %q missing unquoted numeric timing variant %q", tc.db, tc.variant)
+		}
+	}
+}
+
+func TestHTMLBlockedQuotesDoNotDropServerSideSQLiAndCommandPayloads(t *testing.T) {
+	result := Generate(Input{
+		Profile: reflection.ReflectionProfile{
+			ScanID: "scan-compat", EndpointURL: "https://example.com/search", Parameter: "q",
+			Context: reflection.ContextHTML, ReflectionKind: reflection.ReflectionEncoded,
+			BlockedChars: []string{"'", `"`, ";"},
+		},
+		Budget: -1,
+	})
+	hasSQLQuote := false
+	hasCmdSemicolon := false
+	for _, p := range result.Payloads {
+		if p.Family == "sqli" && strings.Contains(p.Value, "'") {
+			hasSQLQuote = true
+		}
+		if p.Family == "command_injection" && strings.Contains(p.Value, ";") {
+			hasCmdSemicolon = true
+		}
+	}
+	if !hasSQLQuote {
+		t.Fatal("HTML-escaped quote in BlockedChars must not drop server-side SQLi payloads")
+	}
+	if !hasCmdSemicolon {
+		t.Fatal("HTML-escaped semicolon in BlockedChars must not drop command injection payloads")
+	}
+}
+
+func TestContextXSSGeneratesMultipleCandidatesPerContext(t *testing.T) {
+	contexts := []reflection.ContextType{
+		reflection.ContextHTML,
+		reflection.ContextAttribute,
+		reflection.ContextJavaScript,
+		reflection.ContextURL,
+		reflection.ContextJSON,
+		reflection.ContextCSS,
+		reflection.ContextXML,
+		reflection.ContextComment,
+	}
+	for _, ctxType := range contexts {
+		got := xssPayloads(reflection.ReflectionProfile{Context: ctxType})
+		if len(got) < 4 {
+			t.Fatalf("context %s generated only %d XSS payloads, want >= 4", ctxType, len(got))
+		}
+	}
+}

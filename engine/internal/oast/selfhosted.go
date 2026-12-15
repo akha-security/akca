@@ -26,7 +26,13 @@ type SelfHostedConfig struct {
 	DNSAddr     string `json:"dns_addr,omitempty"`
 	SMTPAddr    string `json:"smtp_addr,omitempty"`
 	LDAPAddr    string `json:"ldap_addr,omitempty"`
+	// MaxInteractions bounds the in-memory queue between polls. Older
+	// callbacks are dropped first so a flood cannot exhaust process memory.
+	MaxInteractions int `json:"max_interactions,omitempty"`
 }
+
+const defaultMaxInteractions = 10000
+const maxInteractionBytes = 64 << 10
 
 type SelfHostedProvider struct {
 	mu           sync.Mutex
@@ -222,7 +228,7 @@ func (p *SelfHostedProvider) handleHTTP(protocol string, w http.ResponseWriter, 
 	raw.Write(body)
 	p.record(Interaction{
 		Protocol: protocol, UniqueID: token + "." + p.domain, FullID: token + "." + p.domain,
-		RemoteAddress: remoteHost(r.RemoteAddr), RawRequest: raw.String(),
+		RemoteAddress: remoteHost(r.RemoteAddr), RawRequest: truncateInteraction(raw.String()),
 		Timestamp: time.Now().UTC(),
 	})
 	w.Header().Set("Content-Type", "text/plain")
@@ -295,7 +301,7 @@ func (p *SelfHostedProvider) startTCP(address, protocol string) error {
 					p.record(Interaction{
 						Protocol: protocol, UniqueID: token + "." + p.domain, FullID: token + "." + p.domain,
 						RemoteAddress: remoteHost(conn.RemoteAddr().String()),
-						RawRequest:    string(data), Timestamp: time.Now().UTC(),
+						RawRequest:    truncateInteraction(string(data)), Timestamp: time.Now().UTC(),
 					})
 				}
 			}()
@@ -305,9 +311,23 @@ func (p *SelfHostedProvider) startTCP(address, protocol string) error {
 }
 
 func (p *SelfHostedProvider) record(interaction Interaction) {
+	limit := p.cfg.MaxInteractions
+	if limit <= 0 {
+		limit = defaultMaxInteractions
+	}
 	p.mu.Lock()
 	p.interactions = append(p.interactions, interaction)
+	if excess := len(p.interactions) - limit; excess > 0 {
+		p.interactions = append(p.interactions[:0], p.interactions[excess:]...)
+	}
 	p.mu.Unlock()
+}
+
+func truncateInteraction(raw string) string {
+	if len(raw) <= maxInteractionBytes {
+		return raw
+	}
+	return raw[:maxInteractionBytes]
 }
 
 func parseDNSQuestion(packet []byte) (string, int) {
@@ -344,17 +364,6 @@ func tokenFromBytes(data []byte, domain string) string {
 		}
 	}
 	return ""
-}
-
-func redactCallbackRaw(raw string) string {
-	return strings.ReplaceAll(raw, "\x00", "")
-}
-
-var callbackSecretRE = regexp.MustCompile(`(?i)((?:token|secret|password|passwd|api[_-]?key|access[_-]?key|auth)=)[^&\s"'<>]+`)
-var callbackJSONSecretRE = regexp.MustCompile(`(?i)("(?:token|secret|password|passwd|api[_-]?key|access[_-]?key|auth)"\s*:\s*")[^"]*(")`)
-
-func redactCallbackURL(raw string) string {
-	return raw
 }
 
 func redactSourceAddress(address string) string {

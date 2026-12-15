@@ -18,7 +18,7 @@
 - PHP target selection preferred an empty or failing index response over root
   metadata containing actual PHP version evidence.
 - On this machine `Get-Command akca` resolves to
-  `C:\Users\caner\go\bin\akca.exe`, dated 2026-10-23, not the workspace executable
+  `<GOPATH>/bin/akca.exe`, dated 2026-10-23, not the workspace executable
   built on 2026-11-07. The installed copy reported an unknown build identity and
   had a different SHA-256. This is separate from the source regressions.
 
@@ -83,7 +83,7 @@ were `332B4DB4BC80FAB48E87F7AA5432F297D66958E11C135343329C01BF46F43968`.
 The workspace executable was updated. Windows refused to overwrite the PATH
 copy because the file is in use; that copy remains unchanged and must be
 replaced after its holder exits. A separately named build is available as
-`C:\Users\caner\go\bin\akca-php2shell-active.exe`. The currently running scan
+`<GOPATH>/bin/akca-php2shell-active.exe`. The currently running scan
 was left untouched.
 
 ## Later report correction
@@ -103,4 +103,4 @@ affected-package tests, `go vet` on those packages and `git diff --check`.
 The new build (`2026-11-08T12:08:27Z`, SHA-256
 `64ED98928E7EA2F99BE5A521F2D193F082A70D040462DAFCE778DF52B8C7FAA5`)
 was installed to both workspace `akca.exe` and the resolved PATH executable
-`C:\Users\caner\go\bin\akca.exe` after the old scan stopped.
+`<GOPATH>/bin/akca.exe` after the old scan stopped.

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -55,8 +56,49 @@ type Engine struct {
 	jobs                 *distributed.Coordinator
 	moduleRunner         *modules.Runner
 	initialCrawlRequests int
+	sharedDB             bool
 	closeOnce            sync.Once
 	closeErr             error
+}
+
+// NewSharedDB creates an Engine backed by a caller-managed storage.DB whose
+// lifecycle is shared across multiple scans. Close() will not close db.
+func NewSharedDB(writer events.Writer, db *storage.DB) (*Engine, error) {
+	if db == nil {
+		return nil, fmt.Errorf("storage DB is required")
+	}
+	if err := db.Migrate(); err != nil {
+		return nil, err
+	}
+
+	cfg := config.DefaultScanConfig()
+	cfg.ScanID = config.GenerateScanID(nil)
+	scopeEngine := scope.NewEngine(cfg)
+	limiter := ratelimit.New(cfg.GlobalRateLimit, cfg.PerHostRateLimit)
+	client, err := httpclient.New(cfg, scopeEngine, limiter)
+	if err != nil {
+		return nil, err
+	}
+
+	batcher := events.NewBatcher(writer, 100, 250*time.Millisecond)
+	oastCtx, oastCancel := context.WithCancel(context.Background())
+	engine := &Engine{
+		writer:     writer,
+		batcher:    batcher,
+		db:         db,
+		sharedDB:   true,
+		session:    session.NewScanSession(cfg),
+		scope:      scopeEngine,
+		limiter:    limiter,
+		client:     client,
+		reqQueue:   queue.NewRequestQueue(),
+		stopCh:     make(chan struct{}),
+		oastCtx:    oastCtx,
+		oastCancel: oastCancel,
+		jobs:       distributed.NewCoordinator(db, 30*time.Second),
+	}
+	engine.verifier = verification.NewEngine(db, engine.Emit)
+	return engine, nil
 }
 
 func New(writer events.Writer) (*Engine, error) {
@@ -139,7 +181,9 @@ func (e *Engine) Close() error {
 			}
 		}
 		_ = e.batcher.Close()
-		e.closeErr = e.db.Close()
+		if !e.sharedDB && e.db != nil {
+			e.closeErr = e.db.Close()
+		}
 	})
 	return e.closeErr
 }
@@ -349,6 +393,7 @@ func (e *Engine) WaitScanDone(ctx context.Context) error {
 
 func (e *Engine) runScanPipeline(ctx context.Context, cfg config.ScanConfig, completed map[string]bool) {
 	var failedPhases []string
+	var coverageGapPhases []string
 	var fatalPipelineErr error
 	if cfg.MaxMemoryMB > 0 {
 		softLimit := int64(cfg.MaxMemoryMB) * int64(bytesPerMiB) * 9 / 10
@@ -379,6 +424,11 @@ func (e *Engine) runScanPipeline(ctx context.Context, cfg config.ScanConfig, com
 		} else if len(failedPhases) > 0 {
 			finalStatus = "partial"
 			resultErr = fmt.Errorf("%w: %s", session.ErrPartialScan, strings.Join(failedPhases, ", "))
+		} else if len(coverageGapPhases) > 0 {
+			// Inconclusive or budget-limited modules are a coverage gap, not a
+			// pipeline failure: the scan still completes and reports what it
+			// could not assess through coverage_gap events.
+			finalStatus = "partial"
 		}
 		var totalRequests int64
 		if e.client != nil {
@@ -478,6 +528,25 @@ func (e *Engine) runScanPipeline(ctx context.Context, cfg config.ScanConfig, com
 		completedList = append(completedList, phase)
 		phaseStatus[phase] = "skipped"
 		e.checkpointPhase(cfg.ScanID, phase, append([]string{}, completedList...), phaseStatus)
+	}
+
+	markCoverageGap := func(phase string) {
+		completedList = append(completedList, phase)
+		coverageGapPhases = append(coverageGapPhases, phase)
+		phaseStatus[phase] = "partial"
+		e.checkpointPhase(cfg.ScanID, phase, append([]string{}, completedList...), phaseStatus)
+	}
+
+	runVulnStage := func(phase, stage string) {
+		err := e.runVulnModulesStage(ctx, stage)
+		switch {
+		case err == nil:
+			markSuccess(phase)
+		case errors.Is(err, errVulnModuleInconclusive):
+			markCoverageGap(phase)
+		default:
+			markFailed(phase)
+		}
 	}
 
 	stopped := func() bool {
@@ -744,11 +813,7 @@ func (e *Engine) runScanPipeline(ctx context.Context, cfg config.ScanConfig, com
 	}
 
 	if !done("vuln_modules_priority") {
-		if err := e.runVulnModulesStage(ctx, "priority"); err != nil {
-			markFailed("vuln_modules_priority")
-		} else {
-			markSuccess("vuln_modules_priority")
-		}
+		runVulnStage("vuln_modules_priority", "priority")
 	}
 	if stopped() {
 		return
@@ -788,11 +853,7 @@ func (e *Engine) runScanPipeline(ctx context.Context, cfg config.ScanConfig, com
 		}
 	}
 	if !done("vuln_modules") {
-		if err := e.runVulnModulesStage(ctx, "followup"); err != nil {
-			markFailed("vuln_modules")
-		} else {
-			markSuccess("vuln_modules")
-		}
+		runVulnStage("vuln_modules", "followup")
 	}
 	if stopped() {
 		return
@@ -819,11 +880,7 @@ func (e *Engine) runScanPipeline(ctx context.Context, cfg config.ScanConfig, com
 
 	}
 	if !done("vuln_modules_session") {
-		if err := e.runVulnModulesStage(ctx, "session"); err != nil {
-			markFailed("vuln_modules_session")
-		} else {
-			markSuccess("vuln_modules_session")
-		}
+		runVulnStage("vuln_modules_session", "session")
 	}
 	if stopped() {
 		return
@@ -926,6 +983,46 @@ func (e *Engine) StopScan() error {
 	id := e.session.ID
 	e.mu.Unlock()
 	return e.Emit("scan_stopping", "scan stopping", map[string]interface{}{"scan_id": id, "was_running": scanning})
+}
+
+// UpdateLiveLimits updates rate and concurrency limits for an active scan.
+func (e *Engine) UpdateLiveLimits(globalRate, perHostRate float64, maxConcurrency, perHostConcurrency int) error {
+	e.mu.Lock()
+	if !e.scanning {
+		e.mu.Unlock()
+		return fmt.Errorf("no running scan")
+	}
+	snap := e.session.Snapshot()
+	if globalRate <= 0 {
+		globalRate = snap.Config.GlobalRateLimit
+	}
+	if perHostRate <= 0 {
+		perHostRate = snap.Config.PerHostRateLimit
+	}
+	if maxConcurrency <= 0 {
+		maxConcurrency = snap.Config.MaxConcurrency
+	}
+	if perHostConcurrency <= 0 {
+		perHostConcurrency = snap.Config.PerHostConcurrency
+	}
+	updated := e.session.ApplyTrafficBudget(globalRate, perHostRate, maxConcurrency, perHostConcurrency)
+	if e.client != nil {
+		e.client.ApplyTrafficBudget(updated.GlobalRateLimit, updated.PerHostRateLimit, updated.MaxConcurrency, updated.PerHostConcurrency)
+	} else if e.limiter != nil {
+		e.limiter.SetRates(updated.GlobalRateLimit, updated.PerHostRateLimit)
+	}
+	scanID := e.session.ID
+	e.mu.Unlock()
+
+	return e.Emit("waf_traffic_adjusted", "live scan limits updated", map[string]interface{}{
+		"scan_id":              scanID,
+		"global_rate_limit":    updated.GlobalRateLimit,
+		"per_host_rate_limit":  updated.PerHostRateLimit,
+		"max_concurrency":      updated.MaxConcurrency,
+		"per_host_concurrency": updated.PerHostConcurrency,
+		"adjusted":             true,
+		"source":               "operator",
+	})
 }
 
 func (e *Engine) Snapshot() ([]byte, error) {
@@ -1294,7 +1391,9 @@ func (e *Engine) runMetricsLoop(ctx context.Context, scanID string) {
 			}
 
 			// Capture in sqlite
-			_, _ = health.Capture(scanID, map[string]float64{"crawler": 1.0}, oastStatus, map[string]int{"crawl": qSize})
+			if _, err := health.Capture(scanID, nil, oastStatus, map[string]int{"crawl": qSize}); err != nil {
+				_ = e.Emit("health_capture_error", err.Error(), map[string]interface{}{"scan_id": scanID})
+			}
 
 			_ = e.Emit("health_snapshot", "health metrics update", map[string]interface{}{
 				"request_rate":         reqRate,

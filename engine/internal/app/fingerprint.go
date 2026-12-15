@@ -44,13 +44,33 @@ func (e *Engine) runFingerprintPhase(ctx context.Context, target string) error {
 				budget := waf.RecommendTrafficBudget(wafProfile,
 					current.GlobalRateLimit, current.PerHostRateLimit,
 					current.MaxConcurrency, current.PerHostConcurrency)
+				if !wafProfile.RateLimitDetected && !wafProfile.ChallengePageDetected {
+					if current.Explicit.GlobalRateLimit {
+						budget.GlobalRateLimit = current.GlobalRateLimit
+					}
+					if current.Explicit.PerHostRateLimit {
+						budget.PerHostRateLimit = current.PerHostRateLimit
+					}
+					if current.Explicit.MaxConcurrency {
+						budget.MaxConcurrency = current.MaxConcurrency
+					}
+					if current.Explicit.PerHostConcurrency {
+						budget.PerHostConcurrency = current.PerHostConcurrency
+					}
+					budget.Adjusted = budget.GlobalRateLimit != current.GlobalRateLimit ||
+						budget.PerHostRateLimit != current.PerHostRateLimit ||
+						budget.MaxConcurrency != current.MaxConcurrency ||
+						budget.PerHostConcurrency != current.PerHostConcurrency
+				}
 				if budget.Adjusted && e.limiter != nil {
 					e.session.ApplyTrafficBudget(budget.GlobalRateLimit, budget.PerHostRateLimit, budget.MaxConcurrency, budget.PerHostConcurrency)
 					e.client.ApplyTrafficBudget(budget.GlobalRateLimit, budget.PerHostRateLimit, budget.MaxConcurrency, budget.PerHostConcurrency)
 				}
 				trafficBudget = &budget
 			}
-			_ = e.db.SaveWAFProfile(e.session.ID, wafProfile)
+			if err := e.db.SaveWAFProfile(e.session.ID, wafProfile); err != nil {
+				_ = e.Emit("log", "failed to save WAF profile: "+err.Error(), map[string]interface{}{"scan_id": e.session.ID, "host": wafProfile.Host})
+			}
 			hints := payloadgen.WAFHintsForProfile(e.session.Config, wafProfile, wafintel.NewLearningProfile(wafProfile.Host))
 			_ = e.Emit("waf_detected", wafProfile.Vendor, map[string]interface{}{
 				"host":                      wafProfile.Host,
@@ -86,7 +106,9 @@ func (e *Engine) runFingerprintPhase(ctx context.Context, target string) error {
 			_ = e.Emit("log", "tech fingerprint skipped: "+fpErr.Error(), map[string]interface{}{"target": target})
 		} else {
 			techFP = fp
-			_ = e.db.SaveTechFingerprint(e.session.ID, techFP)
+			if err := e.db.SaveTechFingerprint(e.session.ID, techFP); err != nil {
+				_ = e.Emit("log", "failed to save tech fingerprint: "+err.Error(), map[string]interface{}{"scan_id": e.session.ID, "host": techFP.Host})
+			}
 			_ = e.Emit("tech_fingerprint_complete", techFP.Framework, map[string]interface{}{
 				"host":             techFP.Host,
 				"backend_language": techFP.BackendLanguage,

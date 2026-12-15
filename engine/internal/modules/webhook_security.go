@@ -9,7 +9,9 @@ var webhookRouteKeywords = []string{
 	"/webhook", "/webhooks", "/callback", "/callbacks",
 	"/hooks", "/events/incoming", "/notify", "/notifications/incoming",
 	"/payment/callback", "/payments/callback", "/stripe/webhook",
-	"/github/webhook", "/shopify/webhook",
+	"/github/webhook", "/shopify/webhook", "/api/webhook", "/inbound/webhook",
+	"/slack/events", "/twilio/webhook", "/paypal/ipn", "/adyen/webhook",
+	"/sendgrid/webhook", "/gitlab/webhook", "/bitbucket/webhook", "/linear/webhook",
 }
 
 func (r *Runner) runWebhookSecurity(ctx context.Context, target ScanTarget) []ModuleFinding {

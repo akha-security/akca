@@ -115,3 +115,19 @@ func TestExtractFormsMultipartAndJSON(t *testing.T) {
 		t.Fatalf("expected json body, got %q", tmpl2.Body)
 	}
 }
+
+func TestExtractFormsGETReplacesExistingQuery(t *testing.T) {
+	raw := `<form method="get"><input type="text" name="host" value="127.0.0.1"></form>`
+	eps := extractForms("http://lab.test/rce/ping?host=127.0.0.1", raw)
+	if len(eps) != 1 {
+		t.Fatalf("expected 1 form, got %d", len(eps))
+	}
+	want := "http://lab.test/rce/ping?host=127.0.0.1"
+	if eps[0].URL != want {
+		t.Fatalf("url=%q want %q", eps[0].URL, want)
+	}
+	eps2 := extractForms(eps[0].URL, raw)
+	if len(eps2) != 1 || eps2[0].URL != want {
+		t.Fatalf("re-extracting GET form must be idempotent: got %+v", eps2)
+	}
+}

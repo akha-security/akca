@@ -215,7 +215,7 @@ func buildFormRequestTemplate(rawURL, method, enctype string, fields url.Values)
 		if err != nil {
 			return tmpl
 		}
-		q := u.Query()
+		q := url.Values{}
 		for key, vals := range fields {
 			for _, value := range vals {
 				q.Add(key, value)

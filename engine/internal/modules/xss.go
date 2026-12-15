@@ -4,14 +4,11 @@ import (
 	"context"
 	"fmt"
 	"mime"
-	"net/http"
 	"strings"
 
-	"github.com/akha-security/akca/engine/internal/config"
 	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/oast"
 	"github.com/akha-security/akca/engine/internal/payloadgen"
-	"github.com/akha-security/akca/engine/internal/verification"
 	"golang.org/x/net/html"
 )
 
@@ -37,9 +34,12 @@ func (r *Runner) runXSS(ctx context.Context, target ScanTarget) []ModuleFinding 
 	probes := payloadsForClass(target.Payloads.Payloads, "xss")
 	if len(probes) == 0 {
 		probes = defaultXSSProbes()
+	} else {
+		probes = mergeUniquePayloads(probes, defaultXSSProbes())
 	}
-	if f := r.confirmDOMXSSInBrowser(ctx, target, baseline); f != nil {
-		if r.recordFinding(ctx, &out, f, "xss", f.Evidence.Signal) {
+	if r.browser != nil {
+		if finding := r.browserXSSProof(ctx, target, baseline); finding != nil {
+			r.recordFinding(ctx, &out, finding, "xss", finding.Evidence.Signal)
 			return out
 		}
 	}
@@ -76,72 +76,6 @@ func (r *Runner) runXSS(ctx context.Context, target ScanTarget) []ModuleFinding 
 		}
 	}
 	return out
-}
-
-// confirmDOMXSSInBrowser limits URL-navigation proof to read-only GET input
-// surfaces and requires a clean browser-rendered control before any canary.
-func (r *Runner) confirmDOMXSSInBrowser(ctx context.Context, target ScanTarget, baseline httpclient.RequestResponse) *ModuleFinding {
-	if r.browser == nil || !domBrowserAddressable(target) || baseline.Request.URL == "" {
-		return nil
-	}
-	controlDOM, err := r.renderProbeInBrowser(ctx, baseline)
-	if err != nil || verification.CheckDOMExecution(controlDOM) {
-		return nil
-	}
-	payloads := verification.DOMXSSPayloads()
-	switch r.cfg.PayloadBudget {
-	case config.PayloadBudgetLow:
-		payloads = payloads[:min(1, len(payloads))]
-	case config.PayloadBudgetMedium:
-		payloads = payloads[:min(2, len(payloads))]
-	case config.PayloadBudgetHigh:
-		payloads = payloads[:min(3, len(payloads))]
-	}
-	for index, value := range payloads {
-		attempts := r.injectionProbeAttemptsForModule(ctx, "xss", target, value)
-		if len(attempts) == 0 {
-			continue
-		}
-		attempt := attempts[0]
-		rr := attempt.RR
-		if rr.Request.URL == "" || rr.Response.StatusCode < 200 || rr.Response.StatusCode >= 400 || sqliErrorRe.MatchString(rr.Response.Body) {
-			continue
-		}
-		rendered, renderErr := r.renderProbeInBrowser(ctx, rr)
-		if renderErr != nil || !verification.CheckDOMExecution(rendered) {
-			continue
-		}
-		reflected := injectionPayloadReflected(value, rr.Response.Body, baseline.Response.Body)
-		signal, variant := "dom_execution", fmt.Sprintf("browser_dom_canary_%d", index+1)
-		if reflected {
-			signal, variant = "reflected_browser_execution", fmt.Sprintf("browser_reflected_canary_%d", index+1)
-		}
-		payload := defaultPayload("xss", variant, value, signal)
-		probeTarget := attempt.Target
-		return r.verifyAndBuildWithCandidate(ctx, "xss", probeTarget, payload, baseline, rr, signal,
-			reflected, true, "", "", func(candidate *verification.Candidate) {
-				candidate.NegativeControlSet = true
-				candidate.NegativeControlOK = true
-				candidate.Observations = append(candidate.Observations,
-					r.observation("xss", probeTarget, verification.RoleNegativeControl, 1, baseline))
-			})
-	}
-	return nil
-}
-
-func domBrowserAddressable(target ScanTarget) bool {
-	method := strings.ToUpper(strings.TrimSpace(target.Method))
-	if method == "" {
-		method = http.MethodGet
-	}
-	if method != http.MethodGet {
-		return false
-	}
-	location := strings.ToLower(strings.TrimSpace(target.Location))
-	if location == "" {
-		location = strings.ToLower(strings.TrimSpace(target.Profile.ParameterLocation))
-	}
-	return location == "" || location == "query" || location == "path"
 }
 
 func xssRenderableResponse(rr httpclient.ResponseRecord) bool {
@@ -225,7 +159,7 @@ func xssExecutableReflection(body, payload string) bool {
 						}
 					}
 				}
-				if strings.Contains(scriptText, lowerPayload) && xssExecutableJSSyntax(lowerPayload) {
+				if scriptPayloadExecutable(nodeText(n), lowerPayload) {
 					return true
 				}
 			}
@@ -238,7 +172,7 @@ func xssExecutableReflection(body, payload string) bool {
 				name := strings.ToLower(attr.Key)
 				value := strings.ToLower(attr.Val)
 				if strings.HasPrefix(name, "on") {
-					if strings.Contains(value, lowerPayload) || strings.Contains(lowerPayload, name) || (value != "" && strings.Contains(lowerPayload, value)) {
+					if strings.Contains(value, lowerPayload) || strings.Contains(lowerPayload, name+"=") || (len(value) >= 4 && strings.Contains(lowerPayload, value)) {
 						return true
 					}
 				}
@@ -258,6 +192,255 @@ func xssExecutableReflection(body, payload string) bool {
 		return false
 	}
 	return walk(doc)
+}
+
+// scriptPayloadExecutable checks whether at least one occurrence of lowerPayload
+// inside an inline <script> executes in JS code context (outside quotes/comments),
+// rather than sitting inert inside a JS string literal (such as Next.js RSC hydration payloads).
+func scriptPayloadExecutable(rawScript, lowerPayload string) bool {
+	if lowerPayload == "" || !xssExecutableJSSyntax(lowerPayload) {
+		return false
+	}
+	lowerScript := strings.ToLower(rawScript)
+	var matchStarts []int
+	for pos := 0; pos <= len(lowerScript)-len(lowerPayload); {
+		idx := strings.Index(lowerScript[pos:], lowerPayload)
+		if idx < 0 {
+			break
+		}
+		matchStarts = append(matchStarts, pos+idx)
+		pos += idx + 1
+	}
+	if len(matchStarts) == 0 {
+		return false
+	}
+
+	const (
+		jsCode = iota
+		jsSingleQuote
+		jsDoubleQuote
+		jsTemplate
+		jsLineComment
+		jsBlockComment
+		jsRegex
+	)
+	type activeMatch struct {
+		end int
+		buf strings.Builder
+	}
+
+	state := jsCode
+	escaped := false
+	regexClass := false
+	allowRegex := true
+	var templateBraces []int
+	nextMatch := 0
+	var active []activeMatch
+
+	appendCodeByte := func(pos int, b byte) {
+		for nextMatch < len(matchStarts) && matchStarts[nextMatch] == pos {
+			active = append(active, activeMatch{end: pos + len(lowerPayload)})
+			nextMatch++
+		}
+		for idx := range active {
+			if pos < active[idx].end {
+				active[idx].buf.WriteByte(b)
+			}
+		}
+	}
+	advanceInactiveMatches := func(pos int) {
+		for nextMatch < len(matchStarts) && matchStarts[nextMatch] == pos {
+			active = append(active, activeMatch{end: pos + len(lowerPayload)})
+			nextMatch++
+		}
+	}
+	checkCompleted := func(pos int) bool {
+		kept := active[:0]
+		for _, m := range active {
+			if pos+1 >= m.end {
+				if xssExecutableJSSyntax(m.buf.String()) {
+					return true
+				}
+				continue
+			}
+			kept = append(kept, m)
+		}
+		active = kept
+		return false
+	}
+
+	for i := 0; i < len(lowerScript); i++ {
+		ch := lowerScript[i]
+		switch state {
+		case jsCode:
+			if ch == '/' && i+1 < len(lowerScript) {
+				if lowerScript[i+1] == '/' {
+					advanceInactiveMatches(i)
+					if checkCompleted(i) {
+						return true
+					}
+					state = jsLineComment
+					continue
+				}
+				if lowerScript[i+1] == '*' {
+					advanceInactiveMatches(i)
+					if checkCompleted(i) {
+						return true
+					}
+					state = jsBlockComment
+					i++
+					advanceInactiveMatches(i)
+					if checkCompleted(i) {
+						return true
+					}
+					continue
+				}
+				if allowRegex {
+					advanceInactiveMatches(i)
+					if checkCompleted(i) {
+						return true
+					}
+					state = jsRegex
+					escaped = false
+					regexClass = false
+					continue
+				}
+			}
+			if ch == '\'' {
+				advanceInactiveMatches(i)
+				if checkCompleted(i) {
+					return true
+				}
+				state = jsSingleQuote
+				escaped = false
+				allowRegex = false
+				continue
+			}
+			if ch == '"' {
+				advanceInactiveMatches(i)
+				if checkCompleted(i) {
+					return true
+				}
+				state = jsDoubleQuote
+				escaped = false
+				allowRegex = false
+				continue
+			}
+			if ch == '`' {
+				advanceInactiveMatches(i)
+				if checkCompleted(i) {
+					return true
+				}
+				state = jsTemplate
+				escaped = false
+				allowRegex = false
+				continue
+			}
+			if len(templateBraces) > 0 {
+				if ch == '{' {
+					templateBraces[len(templateBraces)-1]++
+				} else if ch == '}' {
+					templateBraces[len(templateBraces)-1]--
+					if templateBraces[len(templateBraces)-1] == 0 {
+						templateBraces = templateBraces[:len(templateBraces)-1]
+						advanceInactiveMatches(i)
+						if checkCompleted(i) {
+							return true
+						}
+						state = jsTemplate
+						escaped = false
+						allowRegex = false
+						continue
+					}
+				}
+			}
+			appendCodeByte(i, ch)
+			switch ch {
+			case ' ', '\t', '\r', '\n':
+			case '(', '[', '{', ',', ';', ':', '=', '!', '&', '|', '?', '+', '-', '*', '%', '~', '^', '<', '>':
+				allowRegex = true
+			default:
+				allowRegex = false
+			}
+		case jsSingleQuote:
+			advanceInactiveMatches(i)
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '\'' {
+				state = jsCode
+				allowRegex = false
+			}
+		case jsDoubleQuote:
+			advanceInactiveMatches(i)
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				state = jsCode
+				allowRegex = false
+			}
+		case jsTemplate:
+			advanceInactiveMatches(i)
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '`' {
+				state = jsCode
+				allowRegex = false
+			} else if ch == '$' && i+1 < len(lowerScript) && lowerScript[i+1] == '{' {
+				templateBraces = append(templateBraces, 1)
+				if checkCompleted(i) {
+					return true
+				}
+				i++
+				advanceInactiveMatches(i)
+				state = jsCode
+				allowRegex = true
+			}
+		case jsLineComment:
+			advanceInactiveMatches(i)
+			if ch == '\n' || ch == '\r' {
+				state = jsCode
+				allowRegex = true
+			}
+		case jsBlockComment:
+			advanceInactiveMatches(i)
+			if ch == '*' && i+1 < len(lowerScript) && lowerScript[i+1] == '/' {
+				if checkCompleted(i) {
+					return true
+				}
+				i++
+				advanceInactiveMatches(i)
+				state = jsCode
+				allowRegex = true
+			}
+		case jsRegex:
+			advanceInactiveMatches(i)
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '[' {
+				regexClass = true
+			} else if ch == ']' && regexClass {
+				regexClass = false
+			} else if ch == '/' && !regexClass {
+				state = jsCode
+				allowRegex = false
+			} else if ch == '\n' || ch == '\r' {
+				state = jsCode
+				allowRegex = true
+			}
+		}
+		if checkCompleted(i) {
+			return true
+		}
+	}
+	return false
 }
 
 func xssExecutableJSSyntax(lowerPayload string) bool {

@@ -91,6 +91,9 @@ func TestBurpBountySQLiRegressionSixSurfaces(t *testing.T) {
 		for _, finding := range findings {
 			if strings.Contains(finding.Evidence.Signal, "timing") {
 				foundTiming = true
+				if finding.Confidence != verification.Confirmed || finding.Severity != "critical" {
+					t.Fatalf("expected Confirmed/critical timing finding, got confidence=%s severity=%s", finding.Confidence, finding.Severity)
+				}
 			}
 		}
 		if !foundTiming {
@@ -114,6 +117,9 @@ func TestBurpBountySQLiRegressionSixSurfaces(t *testing.T) {
 		for _, finding := range findings {
 			if finding.Evidence.Signal == "delayed_timing_confirmed" {
 				foundTiming = true
+				if finding.Confidence != verification.Confirmed || finding.Severity != "critical" {
+					t.Fatalf("expected Confirmed/critical delayed timing finding, got confidence=%s severity=%s", finding.Confidence, finding.Severity)
+				}
 			}
 		}
 		if !foundTiming {
@@ -207,4 +213,144 @@ func baselineRR(target ScanTarget, body string) httpclient.RequestResponse {
 		Request:  httpclient.RequestRecord{Method: target.Method, URL: target.EndpointURL, Body: target.BodyTemplate},
 		Response: httpclient.ResponseRecord{StatusCode: 200, Body: body, Headers: map[string]string{"Content-Type": "text/html"}},
 	}
+}
+
+func TestBurpBountyPOSTLogin401SQLiFullRun(t *testing.T) {
+	t.Run("boolean 401->200", func(t *testing.T) {
+		body := "username=admin&password=Password123%21"
+		target := ScanTarget{
+			EndpointURL:  "http://lab.test/sqli/login",
+			Method:       "POST",
+			Parameter:    "username",
+			Location:     "form",
+			BodyTemplate: body,
+		}
+		target.RequestTemplate.Method = "POST"
+		target.RequestTemplate.URL = target.EndpointURL
+		target.RequestTemplate.Body = body
+		target.RequestTemplate.ContentType = "application/x-www-form-urlencoded"
+		pair := findSQLiPair(t, target, "boolean_auth_arithmetic_or")
+		complementTrue, _, _ := sqliComplementaryPair(pair)
+		login401 := "<html><title>Login</title><p>Invalid credentials</p></html>"
+		client := &sqliLabClient{
+			parameter: "username",
+			native:    "admin",
+			baseline:  login401,
+			responses: map[string]string{
+				pair.trueVal:       "<html><h1>Welcome admin</h1></html>",
+				pair.secondTrueVal: "<html><h1>Welcome admin</h1></html>",
+				complementTrue:     "<html><h1>Welcome admin</h1></html>",
+			},
+			statuses: map[string]int{
+				"admin":             401,
+				pair.falseVal:       401,
+				pair.secondFalseVal: 401,
+			},
+		}
+		complementFalse := ""
+		_, complementFalse, _ = sqliComplementaryPair(pair)
+		client.statuses[complementFalse] = 401
+		client.statuses[pair.trueVal] = 200
+		client.statuses[pair.secondTrueVal] = 200
+		client.statuses[complementTrue] = 200
+
+		r := newSQLiLabRunner(client)
+		defer r.Close()
+		findings := r.runSQLi(context.Background(), target)
+		if len(findings) == 0 {
+			t.Fatalf("POST 401->200 boolean SQLi was missed by runSQLi")
+		}
+	})
+
+	t.Run("timing on 401 POST login", func(t *testing.T) {
+		cfg := config.DefaultScanConfig()
+		cfg.ScanIntensity = "fast"
+		cfg.EnableOAST = false
+		body := "username=admin&password=Password123%21"
+		target := ScanTarget{
+			EndpointURL:  "http://lab.test/sqli/login-time",
+			Method:       "POST",
+			Parameter:    "password",
+			Location:     "form",
+			BodyTemplate: body,
+		}
+		target.RequestTemplate.Method = "POST"
+		target.RequestTemplate.URL = target.EndpointURL
+		target.RequestTemplate.Body = body
+		target.RequestTemplate.ContentType = "application/x-www-form-urlencoded"
+
+		client := auditDoer(func(_ context.Context, method, rawURL string, reqBody []byte, headers map[string]string) (httpclient.RequestResponse, error) {
+			fields, _ := url.ParseQuery(string(reqBody))
+			val := fields.Get("password")
+			sec := 0
+			if match := labSleepPattern.FindStringSubmatch(val); len(match) > 1 {
+				_, _ = fmt.Sscanf(match[1], "%d", &sec)
+			}
+			return httpclient.RequestResponse{
+				Request: httpclient.RequestRecord{Method: method, URL: rawURL, Body: string(reqBody), Headers: headers},
+				Response: httpclient.ResponseRecord{
+					StatusCode: 401,
+					Body:       "Invalid credentials",
+					Duration:   time.Duration(100+sec*1000) * time.Millisecond,
+					Headers:    map[string]string{"Content-Type": "text/html"},
+				},
+			}, nil
+		})
+		r := NewRunner("scan-sqli-post-time", client, scope.NewEngine(cfg), nil,
+			verification.NewEngine(nil, nil), nil, func(string, string, map[string]interface{}) error { return nil }, cfg)
+		defer r.Close()
+		findings := r.runSQLi(context.Background(), target)
+		foundTiming := false
+		for _, f := range findings {
+			if strings.Contains(f.Evidence.Signal, "timing") {
+				foundTiming = true
+			}
+		}
+		if !foundTiming {
+			t.Fatalf("POST 401 timing SQLi was missed by runSQLi: %+v", findings)
+		}
+	})
+
+	t.Run("numeric time delay rejecting quotes", func(t *testing.T) {
+		cfg := config.DefaultScanConfig()
+		cfg.ScanIntensity = "fast"
+		cfg.EnableOAST = false
+		client := auditDoer(func(_ context.Context, method, rawURL string, body []byte, headers map[string]string) (httpclient.RequestResponse, error) {
+			u, _ := url.Parse(rawURL)
+			val := u.Query().Get("id")
+			seconds := 0
+			status, respBody := 200, "User: admin"
+			if strings.Contains(val, "'") {
+				status, respBody = 400, "Bad input"
+			} else if match := labSleepPattern.FindStringSubmatch(val); len(match) > 1 {
+				_, _ = fmt.Sscanf(match[1], "%d", &seconds)
+			}
+			return httpclient.RequestResponse{
+				Request: httpclient.RequestRecord{Method: method, URL: rawURL, Body: string(body), Headers: headers},
+				Response: httpclient.ResponseRecord{
+					StatusCode: status,
+					Body:       respBody,
+					Duration:   time.Duration(100+seconds*1000) * time.Millisecond,
+					Headers:    map[string]string{"Content-Type": "text/html"},
+				},
+			}, nil
+		})
+		r := NewRunner("scan-sqli-num-time", client, scope.NewEngine(cfg), nil,
+			verification.NewEngine(nil, nil), nil, func(string, string, map[string]interface{}) error { return nil }, cfg)
+		defer r.Close()
+		target := ScanTarget{EndpointURL: "http://lab.test/sqli/time-num?id=1", Method: "GET", Parameter: "id", Location: "query"}
+		findings := r.runSQLi(context.Background(), target)
+		foundTiming := false
+		for _, f := range findings {
+			if strings.Contains(f.Evidence.Signal, "timing") {
+				foundTiming = true
+				if f.Confidence != verification.Confirmed || f.Severity != "critical" {
+					t.Fatalf("expected Confirmed/critical numeric timing finding, got confidence=%s severity=%s", f.Confidence, f.Severity)
+				}
+			}
+		}
+		if !foundTiming {
+			t.Fatalf("numeric time delay SQLi was missed when single quotes were rejected: %+v", findings)
+		}
+	})
 }

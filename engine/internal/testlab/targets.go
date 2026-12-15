@@ -22,12 +22,21 @@ func (p *pipeline) labModuleTargets(runner *modules.Runner) []modules.ScanTarget
 		{EndpointURL: base + "/download", Method: "GET", Parameter: "file", Location: "query"},
 		{EndpointURL: base + "/coupon/claim", Method: "GET", Parameter: "claim", Location: "query"},
 		{EndpointURL: base + "/graphql", Method: "POST", Parameter: "body", Location: "body"},
-		{EndpointURL: base + "/xml", Method: "GET", Parameter: "body", Location: "body",
+		{EndpointURL: base + "/xml", Method: "POST", Parameter: "body", Location: "body",
 			Profile: reflection.ReflectionProfile{ContentType: "application/xml"}},
 		{EndpointURL: base + "/profile", Method: "GET", Parameter: "", Location: "query"},
 		{EndpointURL: base + "/actuator/health", Method: "GET", Parameter: "", Location: "query"},
 		{EndpointURL: base + "/waf-probe", Method: "GET", Parameter: "x", Location: "query"},
 		{EndpointURL: base + "/static/app.js", Method: "GET", Parameter: "", Location: "query"},
+		{EndpointURL: base + "/static/client.js", Method: "GET", Parameter: "", Location: "query"},
+		{EndpointURL: base + "/saml/metadata", Method: "GET", Parameter: "", Location: "query"},
+		{EndpointURL: base + "/reset-password?token=akca-bench-reset-token", Method: "GET", Parameter: "", Location: "query"},
+		{EndpointURL: base + "/grpc.service/Get", Method: "POST", Parameter: "", Location: "body"},
+		{EndpointURL: base + "/api/cors-data", Method: "GET", Parameter: "", Location: "query"},
+		{EndpointURL: base + "/session/login", Method: "GET", Parameter: "", Location: "query"},
+		{EndpointURL: base + "/host-check", Method: "GET", Parameter: "", Location: "query"},
+		{EndpointURL: base + "/swagger-check", Method: "GET", Parameter: "", Location: "query"},
+		{EndpointURL: base + "/", Method: "GET", Parameter: "", Location: "query"},
 	}
 
 	seen := map[string]struct{}{}

@@ -165,21 +165,18 @@ func (p *networkTLSInspector) dial(ctx context.Context, address, serverName stri
 			return nil, err
 		}
 	}
-	dialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: 8 * time.Second},
-		Config: &tls.Config{
-			ServerName: serverName, InsecureSkipVerify: true,
-			MinVersion: minVersion, MaxVersion: maxVersion, CipherSuites: suites,
-		},
-	}
-	conn, err := dialer.DialContext(ctx, "tcp", address)
+	raw, err := dialProxyTunnel(ctx, address, p.cfg.ProxyURL, p.cfg.InsecureSkipVerify)
 	if err != nil {
 		return nil, err
 	}
-	tlsConn, ok := conn.(*tls.Conn)
-	if !ok {
-		_ = conn.Close()
-		return nil, errors.New("TLS dial returned a non-TLS connection")
+	tlsConn := tls.Client(raw, &tls.Config{
+		ServerName: serverName, InsecureSkipVerify: true,
+		MinVersion: minVersion, MaxVersion: maxVersion, CipherSuites: suites,
+	})
+	setConnDeadline(raw, ctx, 8*time.Second)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		raw.Close()
+		return nil, err
 	}
 	return tlsConn, nil
 }
@@ -235,7 +232,7 @@ func (p *networkWebSocketProber) Probe(ctx context.Context, rawURL, payload stri
 	if err := reserveProtocolRequests(ctx, p.cfg, u.String(), "raw_protocol", 1); err != nil {
 		return httpclient.RequestResponse{}, err
 	}
-	conn, err := dialURL(ctx, u, p.cfg.InsecureSkipVerify)
+	conn, err := dialURLWithProxy(ctx, u, p.cfg.InsecureSkipVerify, p.cfg.ProxyURL)
 	if err != nil {
 		return httpclient.RequestResponse{}, err
 	}
@@ -260,9 +257,12 @@ func (p *networkWebSocketProber) Probe(ctx context.Context, rawURL, payload stri
 		"User-Agent": defaultProbeUserAgent,
 	}
 	for k, v := range p.cfg.CustomHeaders {
+		if httpclient.IsAuthenticationHeader(k) && !httpclient.CredentialOriginAllowed(p.cfg, httpScopeURL.String()) {
+			continue
+		}
 		headers[k] = v
 	}
-	if len(p.cfg.SessionCookies) > 0 {
+	if len(p.cfg.SessionCookies) > 0 && httpclient.CredentialOriginAllowed(p.cfg, httpScopeURL.String()) {
 		var cookies []string
 		for k, v := range p.cfg.SessionCookies {
 			cookies = append(cookies, k+"="+v)
@@ -686,21 +686,33 @@ func summarizeRawResponses(responses []rawHTTPResponse) string {
 }
 
 func dialURL(ctx context.Context, u *url.URL, insecureSkipVerify bool) (net.Conn, error) {
+	return dialURLWithProxy(ctx, u, insecureSkipVerify, "")
+}
+
+func dialURLWithProxy(ctx context.Context, u *url.URL, insecureSkipVerify bool, proxyURL string) (net.Conn, error) {
 	secure := strings.EqualFold(u.Scheme, "https") || strings.EqualFold(u.Scheme, "wss")
 	defaultPort := "80"
 	if secure {
 		defaultPort = "443"
 	}
 	address := hostPort(u, defaultPort)
-	dialer := &net.Dialer{Timeout: 8 * time.Second}
-	if !secure {
-		return dialer.DialContext(ctx, "tcp", address)
+	raw, err := dialProxyTunnel(ctx, address, proxyURL, insecureSkipVerify)
+	if err != nil {
+		return nil, err
 	}
-	tlsDialer := &tls.Dialer{NetDialer: dialer, Config: &tls.Config{
+	if !secure {
+		return raw, nil
+	}
+	conn := tls.Client(raw, &tls.Config{
 		ServerName: u.Hostname(), InsecureSkipVerify: insecureSkipVerify,
 		MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS13,
-	}}
-	return tlsDialer.DialContext(ctx, "tcp", address)
+	})
+	setConnDeadline(raw, ctx, 8*time.Second)
+	if err := conn.HandshakeContext(ctx); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 func hostPort(u *url.URL, defaultPort string) string {

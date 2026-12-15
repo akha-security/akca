@@ -426,8 +426,15 @@ func (r *Runner) runLDAPXPathInjection(ctx context.Context, target ScanTarget) [
 	}
 	probes := []struct{ value, signal string }{
 		{"*)(uid=*", "ldap_injection"},
+		{"*)(|(objectClass=*))", "ldap_injection"},
+		{"admin*)(|(password=*))", "ldap_injection"},
+		{"*)(&", "ldap_injection"},
 		{"' or '1'='1", "xpath_injection"},
+		{`" or "1"="1`, "xpath_injection"},
+		{"'] | //user/*[1]", "xpath_injection"},
+		{"1 and count(//*)>0", "xpath_injection"},
 		{"test\r\nX-Injected: true", "header_injection"},
+		{"test%0d%0aX-Injected: true", "header_injection"},
 	}
 	var out []ModuleFinding
 	for _, pr := range probes {
@@ -469,6 +476,9 @@ func ldapXPathSignal(body, baseline, signal string) bool {
 	baseLower := strings.ToLower(baseline)
 	switch signal {
 	case "ldap_injection":
+		if ldapErrorSignal(body, baseline) {
+			return true
+		}
 		for _, kw := range []string{"ldap error", "ldap:", "invalid credentials", "ldap matched", "matched users"} {
 			if strings.Contains(lower, kw) && !strings.Contains(baseLower, kw) {
 				return true
@@ -479,6 +489,9 @@ func ldapXPathSignal(body, baseline, signal string) bool {
 		}
 		return false
 	case "xpath_injection":
+		if xpathErrorSignal(body, baseline) {
+			return true
+		}
 		for _, kw := range []string{"xpath", "xmlpath", "invalid predicate"} {
 			if strings.Contains(lower, kw) && !strings.Contains(baseLower, kw) {
 				return true

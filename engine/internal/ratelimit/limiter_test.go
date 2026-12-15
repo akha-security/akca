@@ -108,4 +108,9 @@ func TestWAFDecay(t *testing.T) {
 	if l.wafMultiplier != 1.0 {
 		t.Fatalf("expected WAF multiplier to decay only to 1.0, got %f", l.wafMultiplier)
 	}
+	l.SetWAFSlowDown(5.0)
+	l.ResetWAFSlowDown()
+	if l.wafMultiplier != 1.0 {
+		t.Fatalf("expected WAF multiplier to reset to 1.0, got %f", l.wafMultiplier)
+	}
 }

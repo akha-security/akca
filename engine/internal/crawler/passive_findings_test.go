@@ -44,12 +44,12 @@ func TestPassiveSecretIsPublishedAndPersisted(t *testing.T) {
 	if findings[0].VulnClass != "secret_exposure" || live[0]["vuln_class"] != "secret_exposure" {
 		t.Fatalf("category mismatch: report=%q live=%v", findings[0].VulnClass, live[0]["vuln_class"])
 	}
-	if live[0]["payload_str"] != raw || !strings.Contains(findings[0].EvidenceJSON, raw) {
-		t.Fatal("live and report evidence must preserve the full unmasked secret")
+	if live[0]["payload_str"] != raw || !strings.Contains(findings[0].EvidenceJSON, raw) || !strings.Contains(findings[0].Description, raw) {
+		t.Fatal("live, description, and report evidence must all contain the exact detected value")
 	}
 	technical := storage.ParseEvidenceBody(findings[0].EvidenceJSON)
-	if technical.Payload != raw || technical.Signal != "github_token" || technical.RespBody != "" ||
-		!strings.Contains(findings[0].EvidenceJSON, technical.Payload) {
+	if technical.Payload != raw || technical.Signal != "github_token" ||
+		!strings.Contains(technical.RespBody, raw) || len(technical.ResponseMarkers) != 1 {
 		t.Fatalf("incomplete report evidence: %+v", technical)
 	}
 }

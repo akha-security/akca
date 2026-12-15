@@ -1,0 +1,13 @@
+.git
+.github
+verification
+docs
+*.exe
+*.db
+*.db-wal
+*.db-shm
+akca
+akca-api
+akca-policy
+akca-report-*
+dist

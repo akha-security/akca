@@ -111,7 +111,7 @@ func TestHTTPClientOpensCircuitOnFirst429WithoutRetryAfter(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ := url.Parse(srv.URL)
-	until, open := client.circuitOpen(u.Hostname())
+	until, open := client.circuitOpen(originKey(u))
 	if !open || time.Until(until) < 25*time.Second {
 		t.Fatalf("first 429 without Retry-After did not open a protective circuit: open=%v until=%v", open, until)
 	}
@@ -135,7 +135,7 @@ func TestExpectedRateLimitResponseDoesNotOpenGlobalCircuit(t *testing.T) {
 		t.Fatalf("expected 429 evidence, response=%+v err=%v", rr.Response, err)
 	}
 	u, _ := url.Parse(srv.URL)
-	if _, open := client.circuitOpen(u.Hostname()); open {
+	if _, open := client.circuitOpen(originKey(u)); open {
 		t.Fatal("deliberate rate-limit verification must not park unrelated host traffic")
 	}
 }
@@ -156,7 +156,7 @@ func TestHTTPClientOpensCircuitOnWAFChallengeBody(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ := url.Parse(srv.URL)
-	if _, open := client.circuitOpen(u.Hostname()); !open {
+	if _, open := client.circuitOpen(originKey(u)); !open {
 		t.Fatal("WAF challenge response did not open the host circuit")
 	}
 }
@@ -316,7 +316,7 @@ func TestHTTPClientWaitsForHostCircuitInsteadOfSkippingRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client.blockedUntil[host.Hostname()] = time.Now().Add(40 * time.Millisecond)
+	client.blockedUntil[originKey(host)] = time.Now().Add(40 * time.Millisecond)
 
 	started := time.Now()
 	if _, err := client.Do(context.Background(), http.MethodGet, srv.URL, nil, nil); err != nil {
@@ -378,16 +378,16 @@ func TestHTTPClientScopeBlocking(t *testing.T) {
 	}
 }
 
-func TestSensitiveHeaderRedactionPreservesRawValues(t *testing.T) {
+func TestSensitiveHeaderRedactionMasksRawValues(t *testing.T) {
 	rr := RequestResponse{
 		Request:  RequestRecord{Headers: map[string]string{"Authorization": "secret"}},
 		Response: ResponseRecord{Headers: map[string]string{"Set-Cookie": "a=b"}},
 	}
-	redacted := Redact(rr)
-	if redacted.Request.Headers["Authorization"] != "secret" {
+	out := Redact(rr)
+	if out.Request.Headers["Authorization"] != "secret" {
 		t.Fatal("authorization was unexpectedly redacted")
 	}
-	if redacted.Response.Headers["Set-Cookie"] != "a=b" {
+	if out.Response.Headers["Set-Cookie"] != "a=b" {
 		t.Fatal("set-cookie was unexpectedly redacted")
 	}
 }

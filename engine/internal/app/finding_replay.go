@@ -71,6 +71,21 @@ func (e *Engine) ReplayFinding(ctx context.Context, findingID int64) (FindingRep
 	if rawEvidence == "" {
 		rawEvidence = storage.ExtractEmbeddedEvidence(finding.Description)
 	}
+	var encrypted struct {
+		SecureReplay *secrets.Ref `json:"secure_replay"`
+	}
+	if json.Unmarshal([]byte(rawEvidence), &encrypted) == nil && encrypted.SecureReplay != nil {
+		dir, err := storage.DataDir()
+		if err != nil {
+			return out, err
+		}
+		plaintext, err := secrets.NewStore(string(cfg.CredentialStorageMode), dir).Get(*encrypted.SecureReplay)
+		if err != nil {
+			out.Reason = "secure replay material is unavailable: " + err.Error()
+			return out, nil
+		}
+		rawEvidence = string(plaintext)
+	}
 	if json.Unmarshal([]byte(rawEvidence), &evidence) != nil {
 		out.Reason = "replayable request evidence is unavailable"
 		return out, nil
@@ -194,7 +209,7 @@ func (e *Engine) ReplayFinding(ctx context.Context, findingID int64) (FindingRep
 			StatusCode: rr.Response.StatusCode, DurationMs: rr.Response.Duration.Milliseconds(),
 			NormalizedHash: replayObservation.NormalizedHash, MatchedOriginal: matched,
 		})
-		_ = e.db.SaveVerificationObservation(findingID, storage.VerificationObservationRecord{
+		if err := e.db.SaveVerificationObservation(findingID, storage.VerificationObservationRecord{
 			ID: replayObservation.ID, FindingID: findingID, ScanID: scanID,
 			Module: finding.VulnClass, Endpoint: finding.EndpointURL, Parameter: finding.Parameter,
 			Role: string(verification.RolePositiveReplay), Attempt: index + 1,
@@ -203,7 +218,9 @@ func (e *Engine) ReplayFinding(ctx context.Context, findingID int64) (FindingRep
 			NormalizedHash: replayObservation.NormalizedHash, StatusCode: replayObservation.StatusCode,
 			ContentType: replayObservation.ContentType, DurationMs: replayObservation.DurationMs,
 			CreatedAt: replayObservation.CreatedAt,
-		})
+		}); err != nil {
+			_ = e.Emit("log", "failed to save replay observation: "+err.Error(), map[string]interface{}{"scan_id": scanID, "finding_id": findingID})
+		}
 	}
 	if allMatched {
 		out.Status = "still_vulnerable"

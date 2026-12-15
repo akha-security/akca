@@ -30,6 +30,24 @@ func (r *Runner) RunIntegrationSubset(ctx context.Context, targets []ScanTarget)
 			findings = append(findings, r.runGraphQL(ctx, target)...)
 		case strings.Contains(path, "/profile"):
 			findings = append(findings, r.runSensitiveData(ctx, target)...)
+		case strings.Contains(path, "/static/client.js"):
+			findings = append(findings, r.runDOMTaint(ctx, target)...)
+		case strings.Contains(path, "/saml/metadata"):
+			findings = append(findings, r.runSAMLSecurity(ctx, target)...)
+		case strings.Contains(path, "/reset-password"):
+			findings = append(findings, r.runAccountRecovery(ctx, target)...)
+		case strings.Contains(path, "/grpc.service"):
+			findings = append(findings, r.runGRPCScan(ctx, target)...)
+		case strings.Contains(path, "/api/cors-data"):
+			findings = append(findings, r.runCORS(ctx, target)...)
+		case strings.Contains(path, "/session/login"):
+			findings = append(findings, r.runCookieSecurity(ctx, target)...)
+		case strings.Contains(path, "/host-check"):
+			findings = append(findings, r.runHostHeader(ctx, target)...)
+		case strings.Contains(path, "/swagger-check"):
+			findings = append(findings, r.runSwaggerExposure(ctx, target)...)
+		case strings.HasSuffix(path, "/") && strings.Count(path, "/") == 3:
+			findings = append(findings, r.runSecurityHeaders(ctx, target)...)
 		case strings.Contains(path, "/static/") || strings.Contains(path, ".js"):
 			findings = append(findings, r.runSecretExposure(ctx, target)...)
 		case strings.Contains(path, "/actuator"):

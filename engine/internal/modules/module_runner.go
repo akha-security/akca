@@ -606,6 +606,16 @@ func (r *Runner) runSingleModule(ctx context.Context, module string, target Scan
 		return r.runSessionLifecycle(ctx, target)
 	case "parser_differential":
 		return r.runParserDifferential(ctx, target)
+	case "dom_taint":
+		if !r.contentModuleOnce("dom_taint", target) {
+			return nil
+		}
+		return r.runDOMTaint(ctx, target)
+	case "saml_security":
+		if !r.endpointModuleOnce("saml_security", target) {
+			return nil
+		}
+		return r.runSAMLSecurity(ctx, target)
 	case "nginx_alias":
 		if !r.endpointModuleOnce("nginx_alias", target) {
 			return nil

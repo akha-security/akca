@@ -146,7 +146,6 @@ func groupDRunner(t *testing.T, c HTTPDoer, opts ...RunnerOption) *Runner {
 	cfg := config.DefaultScanConfig()
 	cfg.EnableBusinessLogicChecks = true
 	cfg.EnableRaceConditionTesting = true
-	cfg.EnableInformationalChecks = true
 	return NewRunner("scan-d", c, scope.NewEngine(cfg), nil, verification.NewEngine(nil, nil), nil, func(string, string, map[string]interface{}) error { return nil }, cfg, opts...)
 }
 
@@ -840,4 +839,20 @@ func (clientSSTIRenderer) Render(_ context.Context, rawURL string) (string, erro
 	re := regexp.MustCompile(`akca-csti-[A-Za-z0-9_-]+`)
 	marker := re.FindString(decoded)
 	return `<html data-akca-csti="` + marker + `"></html>`, nil
+}
+
+func TestRunLDAPXPathInjectionCoversDoubleQuoteXPathAndErrors(t *testing.T) {
+	c := &groupDClient{
+		responses: map[string]string{
+			`http://example.com/search?q=%22+or+%221%22%3D%221`: "SimpleXMLElement::xpath(): Invalid predicate",
+		},
+		statuses: map[string]int{
+			`http://example.com/search?q=%22+or+%221%22%3D%221`: 500,
+		},
+	}
+	target := ScanTarget{EndpointURL: "http://example.com/search", Method: "GET", Parameter: "q", Location: "query"}
+	findings := groupDRunner(t, c).runLDAPXPathInjection(context.Background(), target)
+	if len(findings) == 0 {
+		t.Fatal("expected runLDAPXPathInjection to reach double-quote XPath probe and match signature")
+	}
 }

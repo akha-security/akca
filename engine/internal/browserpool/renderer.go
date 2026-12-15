@@ -22,6 +22,7 @@ type HeadlessRenderer struct {
 	session          *browserSession
 	resourceGuard    func(context.Context, string, string) error
 	requestGuard     func(context.Context, string, string) error
+	credentialGuard  func(string) bool
 	binary           string
 	sem              chan struct{}
 	proxyURL         string
@@ -71,21 +72,6 @@ func (r *HeadlessRenderer) SetPersistent(enabled bool) {
 }
 
 func findBrowserBinary() string {
-	// CI installers and managed environments often place Chromium outside the
-	// standard executable search path. Honor an explicit path before probing
-	// common system locations.
-	for _, name := range []string{"CHROME_PATH", "CHROME_BIN"} {
-		candidate := strings.TrimSpace(os.Getenv(name))
-		if candidate == "" {
-			continue
-		}
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			return candidate
-		}
-		if path, err := exec.LookPath(candidate); err == nil {
-			return path
-		}
-	}
 	for _, candidate := range windowsBrowserCandidates() {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return candidate
@@ -116,6 +102,12 @@ func (r *HeadlessRenderer) SetSession(headers, cookies map[string]string) {
 	r.cookies = cloneStrings(cookies)
 }
 
+func (r *HeadlessRenderer) SetCredentialGuard(guard func(string) bool) { r.credentialGuard = guard }
+
+func (r *HeadlessRenderer) usesCDP() bool {
+	return r != nil && (r.persistent || r.requestGuard != nil || len(r.headers) > 0 || len(r.cookies) > 0)
+}
+
 func (r *HeadlessRenderer) Render(ctx context.Context, rawURL string) (string, error) {
 	if !r.Available() {
 		return "", fmt.Errorf("no Chromium-compatible browser found")
@@ -123,7 +115,7 @@ func (r *HeadlessRenderer) Render(ctx context.Context, rawURL string) (string, e
 	// Authenticated rendering must use CDP so configured headers and cookies
 	// are installed before navigation. Falling back to the CLI dump-DOM path
 	// would silently render the anonymous page and could corrupt proof.
-	if r.requestGuard != nil || len(r.headers) > 0 || len(r.cookies) > 0 {
+	if r.usesCDP() {
 		snapshot, err := r.Capture(ctx, rawURL)
 		if err != nil {
 			return "", err

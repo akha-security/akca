@@ -56,7 +56,7 @@ func (e *Engine) Verify(candidate Candidate) Result {
 		}
 	}
 
-	if !candidate.ExpectedEquivalent && IsSoft404(candidate.Baseline, candidate.Probe) {
+	if !candidate.ExpectedEquivalent && len(candidate.TimingSamples) == 0 && IsSoft404(candidate.Baseline, candidate.Probe) {
 		reasons = append(reasons, ReasonSoft404)
 	}
 
@@ -68,7 +68,7 @@ func (e *Engine) Verify(candidate Candidate) Result {
 		result.SemanticDelta.SecurityRelevant = true
 		result.SemanticDiff = true
 	}
-	if result.BaselineMatch && !result.SemanticDiff && !candidate.ExpectedEquivalent {
+	if result.BaselineMatch && !result.SemanticDiff && !candidate.ExpectedEquivalent && len(candidate.TimingSamples) == 0 {
 		reasons = append(reasons, ReasonBaselineMatch)
 	}
 
@@ -301,6 +301,9 @@ func ScoreConfidence(c Candidate, r Result) (ConfidenceLevel, float64) {
 	}
 	if r.TimingConfirmed {
 		score += 0.55
+		if len(c.TimingMatchedControl) >= 2 {
+			score += 0.25
+		}
 	}
 	if r.TypedReplayRatio >= 2.0/3.0 {
 		score += 0.45

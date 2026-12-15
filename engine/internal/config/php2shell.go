@@ -110,6 +110,7 @@ func restrictPHP2ShellDiscovery(cfg *ScanConfig) {
 	cfg.EnableRuntimeSensor = false
 	cfg.EnableJSAnalysis = false
 	cfg.EnableWAFBypassHeaders = false
+	cfg.EnableSSTISandboxBypass = false
 	cfg.WAFPayloadMode = WAFPayloadOff
 	// Dedicated checks never expand to links, subdomains or redirect targets.
 	cfg.FollowRedirects = false

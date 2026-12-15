@@ -187,25 +187,31 @@ func TestRedactedForStorageDeepCopiesAndMasksProofCredentials(t *testing.T) {
 		Cleanup: RecordedRequest{Body: "old-password"},
 	}}
 
-	copied := cfg.RedactedForStorage()
-	if copied.LoginCredentials.Password != "login-secret" ||
-		copied.LoginCredentials.ExtraFields["otp"] != "123456" ||
-		copied.LoginCredentials.Steps[0].Fields["tenant"] != "secret-tenant" ||
-		copied.LoginCredentials.Steps[0].Headers["X-Login-Token"] != "step-secret" ||
-		copied.CustomHeaders["Authorization"] != "Bearer ambient-secret" ||
-		copied.AuthProfiles[0].Headers["Authorization"] != "Bearer profile-secret" ||
-		copied.AuthProfiles[0].Cookies["session"] != "cookie-secret" {
-		t.Fatalf("stored configuration masked or dropped credentials: login=%#v custom=%#v profile=%#v", copied.LoginCredentials, copied.CustomHeaders, copied.AuthProfiles[0])
+	redacted := cfg.RedactedForStorage()
+	if redacted.LoginCredentials.Password != "login-secret" ||
+		redacted.LoginCredentials.ExtraFields["otp"] != "123456" ||
+		redacted.LoginCredentials.Steps[0].Fields["tenant"] != "secret-tenant" ||
+		redacted.LoginCredentials.Steps[0].Headers["X-Login-Token"] != "step-secret" ||
+		redacted.CustomHeaders["Authorization"] != "Bearer ambient-secret" ||
+		redacted.AuthProfiles[0].Headers["Authorization"] != "Bearer profile-secret" ||
+		redacted.AuthProfiles[0].Cookies["session"] != "cookie-secret" {
+		t.Fatalf("stored configuration masked or lost credentials: login=%#v custom=%#v profile=%#v", redacted.LoginCredentials, redacted.CustomHeaders, redacted.AuthProfiles[0])
 	}
-	policy := copied.AccountRecoveryProofPolicies[0]
+	policy := redacted.AccountRecoveryProofPolicies[0]
 	if policy.Action.Body != "new-password" || policy.NegativeControl.Body != "invalid-token" ||
 		policy.State.Body != "state-secret" || policy.Cleanup.Body != "old-password" ||
 		policy.Action.Headers["Authorization"] != "proof-secret" {
-		t.Fatalf("recorded request bodies were unexpectedly altered: %#v", policy)
+		t.Fatalf("recorded request bodies were unexpectedly modified: %#v", policy)
 	}
-	copied.CustomHeaders["Authorization"] = "mutated"
-	if cfg.CustomHeaders["Authorization"] != "Bearer ambient-secret" {
-		t.Fatal("copy mutated the live scan configuration")
+	redacted.LoginCredentials.Password = "mutated"
+	redacted.AuthProfiles[0].Headers["Authorization"] = "mutated"
+	redacted.AccountRecoveryProofPolicies[0].Action.Body = "mutated"
+	if cfg.LoginCredentials.Password != "login-secret" ||
+		cfg.LoginCredentials.ExtraFields["otp"] != "123456" ||
+		cfg.LoginCredentials.Steps[0].Fields["tenant"] != "secret-tenant" ||
+		cfg.AuthProfiles[0].Headers["Authorization"] != "Bearer profile-secret" ||
+		cfg.AccountRecoveryProofPolicies[0].Action.Body != "new-password" {
+		t.Fatal("RedactedForStorage shared mutable references with the live scan configuration")
 	}
 }
 

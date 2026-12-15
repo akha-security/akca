@@ -49,6 +49,7 @@ type Pool struct {
 	queue       []Task
 	workers     map[string]*Worker
 	stopCh      chan struct{}
+	notifyCh    chan struct{}
 	pageFetcher PageFetcher
 	handlers    map[TaskType]TaskHandler
 }
@@ -62,6 +63,7 @@ func NewPool(db *storage.DB, size int) *Pool {
 		size:     size,
 		workers:  map[string]*Worker{},
 		stopCh:   make(chan struct{}),
+		notifyCh: make(chan struct{}, 1),
 		handlers: make(map[TaskType]TaskHandler),
 	}
 	for i := 0; i < size; i++ {
@@ -83,11 +85,22 @@ func (p *Pool) Start(ctx context.Context) {
 
 func (p *Pool) Enqueue(task Task) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if task.Timeout == 0 {
 		task.Timeout = 30 * time.Second
 	}
 	p.queue = append(p.queue, task)
+	p.mu.Unlock()
+	p.signal()
+}
+
+func (p *Pool) signal() {
+	if p.notifyCh == nil {
+		return
+	}
+	select {
+	case p.notifyCh <- struct{}{}:
+	default:
+	}
 }
 
 func (p *Pool) runWorker(ctx context.Context, id string) {
@@ -101,8 +114,27 @@ func (p *Pool) runWorker(ctx context.Context, id string) {
 		}
 		task, ok := p.dequeue(id)
 		if !ok {
-			time.Sleep(100 * time.Millisecond)
-			continue
+			if p.notifyCh == nil {
+				timer := time.NewTimer(100 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-p.stopCh:
+					timer.Stop()
+					return
+				case <-timer.C:
+					continue
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-p.stopCh:
+				return
+			case <-p.notifyCh:
+				continue
+			}
 		}
 		p.execute(ctx, id, task)
 	}
@@ -115,7 +147,13 @@ func (p *Pool) dequeue(workerID string) (Task, bool) {
 		return Task{}, false
 	}
 	task := p.queue[0]
+	p.queue[0] = Task{}
 	p.queue = p.queue[1:]
+	if len(p.queue) == 0 {
+		p.queue = nil
+	} else {
+		p.signal()
+	}
 	if w := p.workers[workerID]; w != nil {
 		w.Status = "busy"
 		w.ActiveTab = task.URL

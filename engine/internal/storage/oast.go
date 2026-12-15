@@ -87,6 +87,23 @@ func (db *DB) CountOASTCallbacks(scanID string) (int, error) {
 	return n, nil
 }
 
+// countReportOASTCallbacks excludes the engine's own health check, matching
+// the terminal's hit counter. CountOASTCallbacks and callback lists still
+// include all records for diagnostics. Legacy rows without these markers keep
+// their previous treatment, including rows with non-JSON historical data.
+func (db *DB) countReportOASTCallbacks(scanID string) (int, error) {
+	var n int
+	err := db.conn.QueryRow(`
+SELECT COUNT(*) FROM oast_callbacks
+WHERE scan_id = ? AND NOT CASE
+  WHEN json_valid(callback_json) THEN
+    lower(trim(COALESCE(json_extract(callback_json, '$.correlation.vuln_class'), ''))) = 'oast_health'
+    OR lower(trim(COALESCE(json_extract(callback_json, '$.correlation.endpoint_url'), ''))) = 'oast://health-check'
+  ELSE 0
+END`, scanID).Scan(&n)
+	return n, err
+}
+
 func (db *DB) HasOASTCallback(scanID, payloadID string) (bool, error) {
 	row := db.conn.QueryRow(`SELECT 1 FROM oast_callbacks WHERE scan_id = ? AND payload_id = ? LIMIT 1`, scanID, payloadID)
 	var one int

@@ -158,3 +158,22 @@ func TestNoSQLNestedKeySupport(t *testing.T) {
 		t.Fatalf("ControlBody failed to produce nested JSON: %s", control)
 	}
 }
+
+func TestBracketOperatorMapsRegexNinAndExistsDistinctly(t *testing.T) {
+	uRegex, err := BracketProbeURL("https://example.com/api", "user", "regex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(uRegex, "%5B%24regex%5D") {
+		t.Fatalf("expected [$regex] operator in URL, got %s", uRegex)
+	}
+	if op, val := BracketOperator("bracket_regex"); op != "$regex" || val != ".*" {
+		t.Fatalf("bracket_regex mapped to (%q, %q), want ($regex, .*)", op, val)
+	}
+	if op, val := BracketOperator("bracket_nin"); op != "$nin" || val != "akca" {
+		t.Fatalf("bracket_nin mapped to (%q, %q)", op, val)
+	}
+	if op, val := BracketOperator("bracket_exists"); op != "$exists" || val != "true" {
+		t.Fatalf("bracket_exists mapped to (%q, %q)", op, val)
+	}
+}

@@ -122,14 +122,6 @@ var GroupBRegistry = []ModuleDescriptor{
 		Precondition: alwaysReady,
 	},
 	{
-		Manifest:     models.PluginManifest{Name: "race_condition_sync", Description: "Synchronized single-packet race condition detection", Version: "0.1.0"},
-		Precondition: alwaysReady,
-	},
-	{
-		Manifest:     models.PluginManifest{Name: "oauth_flow_audit", Description: "OAuth 2.0 and OIDC flow security auditing", Version: "0.1.0"},
-		Precondition: oauthFlowReady,
-	},
-	{
 		Manifest:     models.PluginManifest{Name: "cloud_native_exposure", Description: "Cloud native, container and cluster API exposure detection", Version: "0.1.0"},
 		Precondition: alwaysReady,
 	},

@@ -102,7 +102,7 @@ include the following.
 
 - SQL injection: error, boolean, timing, union, stacked and OAST strategies
 - NoSQL injection
-- Reflected, DOM, stored and blind XSS
+- Reflected, DOM, stored and blind XSS, plus static DOM taint and `postMessage` origin analysis
 - Command injection
 - Server-side and client-side template injection
 - XXE, LDAP and XPath injection
@@ -110,7 +110,7 @@ include the following.
 - Unsafe deserialization
 - CRLF/header and response-splitting injection, including common parameter names
 - Prototype pollution
-- LLM prompt-injection signals
+- LLM prompt-injection signals and unauthenticated MCP (`tools/list`) exposure
 
 ### APIs, identity and business logic
 
@@ -118,11 +118,11 @@ include the following.
 - Broken function-level authorization
 - Authentication and route-normalization bypasses
 - JWT validation and trust-boundary checks
-- OAuth/OIDC flow auditing
+- OAuth/OIDC flow auditing and SAML 2.0 metadata/signing checks
 - Mass assignment and hidden-field binding
 - HTTP parameter pollution
 - CSRF and session lifecycle
-- Account recovery and webhook policies
+- Account recovery (state invariants and token transport headers) and webhook policies
 - Rate limits and synchronized race conditions
 - Stateful business-logic checks with cleanup contracts
 
@@ -135,7 +135,7 @@ include the following.
 - Exposed installer/setup wizards with multi-signal validation
 - CI/CD, cloud-storage and cloud-native exposure
 - Spring Actuator/Jolokia and framework debug surfaces
-- Swagger/OpenAPI and GraphQL exposure
+- Swagger/OpenAPI, GraphQL (including Apollo Federation SDL), and gRPC/gRPC-Web exposure
 - Web cache poisoning/deception and CPDoS
 - Host-header poisoning and proxy path confusion
 - HTTP/1.1 and HTTP/2 request-smuggling signals
@@ -234,7 +234,7 @@ product characteristics are:
 
 ## Project maturity
 
-`v0.2.0` is an early public release. AKCA has an extensive automated test suite,
+AKCA (`0.3.x`) is under active development with an extensive automated test suite,
 but no scanner can guarantee complete vulnerability coverage or zero false
 positives. Production adoption should begin with controlled staging targets,
 explicit budgets, and human review.

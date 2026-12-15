@@ -54,6 +54,14 @@ func (r *Runner) runNoSQLi(ctx context.Context, target ScanTarget) []ModuleFindi
 		target.Profile.ContentType,
 		target.Method,
 	)
+	for _, gen := range payloadsForClass(target.Payloads.Payloads, "nosql") {
+		if !gen.WAFAdapted || strings.TrimSpace(gen.Value) == "" {
+			continue
+		}
+		probes = append(probes, nosql.Probe{
+			Name: gen.Variant, Value: gen.Value, Signal: gen.ExpectedSignal, Mode: "query",
+		})
+	}
 
 	var timingBase timingblind.Baseline
 	var timingCalibrated bool
@@ -279,10 +287,7 @@ func (r *Runner) nosqlProbe(ctx context.Context, target ScanTarget, probe nosql.
 		sub.Method = method
 		return r.probeWithBodyForModule(ctx, "nosql", sub, probe.Value, ct, nil)
 	case "bracket_query":
-		op := "ne"
-		if probe.Name == "bracket_gt" {
-			op = "gt"
-		}
+		op, _ := nosql.BracketOperator(probe.Name)
 		rawURL, err := nosql.BracketProbeURL(target.EndpointURL, target.Parameter, op)
 		if err != nil {
 			return httpclient.RequestResponse{}, err
@@ -298,11 +303,8 @@ func probeValue(probe nosql.Probe, parameter string) string {
 		return probe.Value
 	}
 	if probe.Mode == "bracket_query" {
-		operator := "$ne"
-		if probe.Name == "bracket_gt" {
-			operator = "$gt"
-		}
-		return parameter + "[" + operator + "]=akca"
+		op, val := nosql.BracketOperator(probe.Name)
+		return parameter + "[" + op + "]=" + val
 	}
 	return probe.Name
 }

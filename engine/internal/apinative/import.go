@@ -96,6 +96,16 @@ func importOpenAPI(doc map[string]interface{}, opts ImportOptions) (Inventory, e
 						op.ContentType = contentType
 						op.RequestSchema = resolveLocalRefs(doc, media["schema"], 0, map[string]bool{})
 						op.BodyTemplate = RequestBodyFromSchema(op.RequestSchema)
+						// A textual XML example is already a wire-format body. JSON
+						// quoting it changes the request despite its XML Content-Type.
+						mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]))
+						if mediaType == "application/xml" || mediaType == "text/xml" || strings.HasSuffix(mediaType, "+xml") {
+							if example, ok := media["example"].(string); ok {
+								op.BodyTemplate = example
+							} else if example, ok := exampleForSchema(op.RequestSchema, 0).(string); ok {
+								op.BodyTemplate = example
+							}
+						}
 						op.Parameters = append(op.Parameters, RequestBodyParameters(op.RequestSchema)...)
 						break
 					}

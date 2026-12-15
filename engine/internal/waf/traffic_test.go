@@ -9,8 +9,8 @@ import (
 func TestRecommendTrafficBudgetForDetectedWAF(t *testing.T) {
 	p := models.WAFProfile{Vendor: "Cloudflare", CautiousModeRecommended: true}
 	b := RecommendTrafficBudget(p, 50, 30, 48, 16)
-	if b.GlobalRateLimit != 50 || b.PerHostRateLimit != 30 ||
-		b.MaxConcurrency != 48 || b.PerHostConcurrency != 16 || b.Adjusted ||
+	if b.GlobalRateLimit != 10 || b.PerHostRateLimit != 5 ||
+		b.MaxConcurrency != 8 || b.PerHostConcurrency != 4 || !b.Adjusted ||
 		b.Reason != "passive_waf_observed" {
 		t.Fatalf("unexpected WAF traffic budget: %+v", b)
 	}

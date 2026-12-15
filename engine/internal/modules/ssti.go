@@ -16,18 +16,29 @@ func baseSSTIProbes() []payloadgen.Payload {
 	// Use uncommon products (143, 221) to avoid false positives from "49" in page content.
 	return []payloadgen.Payload{
 		{Value: `{{11*13}}`, VulnClass: "ssti", Variant: "twig_jinja", ExpectedSignal: "template_evaluation"},
+		{Value: `{{(11*13)}}`, VulnClass: "ssti", Variant: "jinja_parenthesized", ExpectedSignal: "template_evaluation"},
+		{Value: `{% set x = 11*13 %}{{x}}`, VulnClass: "ssti", Variant: "jinja_twig_set", ExpectedSignal: "template_evaluation"},
 		{Value: `${13*17}`, VulnClass: "ssti", Variant: "jinja_freemarker", ExpectedSignal: "template_evaluation"},
+		{Value: `<#assign x=11*13>${x}`, VulnClass: "ssti", Variant: "freemarker_assign", ExpectedSignal: "template_evaluation"},
+		{Value: `<% x=11*13 %>${x}`, VulnClass: "ssti", Variant: "mako_scriptlet", ExpectedSignal: "template_evaluation"},
+		{Value: `${(11*13)}`, VulnClass: "ssti", Variant: "el_parenthesized", ExpectedSignal: "template_evaluation"},
 		{Value: `<%= 11*13 %>`, VulnClass: "ssti", Variant: "erb", ExpectedSignal: "template_evaluation"},
+		{Value: `<%=11*13%>`, VulnClass: "ssti", Variant: "erb_compact", ExpectedSignal: "template_evaluation"},
 		{Value: `{{11*'13'}}`, VulnClass: "ssti", Variant: "jinja_string_multiply", ExpectedSignal: "template_evaluation"},
 		{Value: `#{11*13}`, VulnClass: "ssti", Variant: "pug_jade", ExpectedSignal: "template_evaluation"},
 		{Value: `*{11*13}`, VulnClass: "ssti", Variant: "thymeleaf", ExpectedSignal: "template_evaluation"},
+		{Value: `[[${11*13}]]`, VulnClass: "ssti", Variant: "thymeleaf_inline", ExpectedSignal: "template_evaluation"},
+		{Value: `[(13*17)]`, VulnClass: "ssti", Variant: "thymeleaf_text", ExpectedSignal: "template_evaluation"},
 		{Value: `${{11*13}}`, VulnClass: "ssti", Variant: "angularjs_sandbox", ExpectedSignal: "template_evaluation"},
 		{Value: `[= 11*13]`, VulnClass: "ssti", Variant: "freemarker_alt", ExpectedSignal: "template_evaluation"},
 		{Value: `#set($x=11*13)${x}`, VulnClass: "ssti", Variant: "velocity", ExpectedSignal: "template_evaluation"},
+		{Value: `{11*13}`, VulnClass: "ssti", Variant: "smarty_direct", ExpectedSignal: "template_evaluation"},
 		{Value: `{math equation="11*13"}`, VulnClass: "ssti", Variant: "smarty", ExpectedSignal: "template_evaluation"},
 		{Value: `@(11*13)`, VulnClass: "ssti", Variant: "razor", ExpectedSignal: "template_evaluation"},
+		{Value: `{{printf "%d" 12901}}`, VulnClass: "ssti", Variant: "go_template", ExpectedSignal: "template_evaluation"},
 		{Value: `{{'akca_ssti_marker'.toUpperCase()}}`, VulnClass: "ssti", Variant: "string_transform_js", ExpectedSignal: "string_transform_eval"},
 		{Value: `<%= "akca_ssti_marker".upcase %>`, VulnClass: "ssti", Variant: "string_transform_ruby", ExpectedSignal: "string_transform_eval"},
+		{Value: `{{ "akca_ssti_marker" | upcase }}`, VulnClass: "ssti", Variant: "liquid_upcase", ExpectedSignal: "string_transform_eval"},
 	}
 }
 
@@ -67,10 +78,16 @@ func (r *Runner) runSSTI(ctx context.Context, target ScanTarget) []ModuleFinding
 			"endpoint": target.EndpointURL, "reason": baselineReason,
 		})
 	}
+	extraSSTI := sstibypass.SafePayloads(target.Payloads.Tech)
+	var esotericSSTI []payloadgen.Payload
+	if r.cfg.EnableSSTISandboxBypass && !r.cfg.PassiveMode {
+		esotericSSTI = sstibypass.EsotericPayloads(target.Payloads.Tech)
+	}
 	probes := mergeSSTIProbes(
 		baseSSTIProbes(),
 		payloadsForClass(target.Payloads.Payloads, "ssti"),
-		sstibypass.EsotericPayloads(target.Payloads.Tech),
+		extraSSTI,
+		esotericSSTI,
 	)
 	for _, p := range probes {
 		attempts := r.injectionProbeAttemptsForModule(ctx, "ssti", target, p.Value)
@@ -167,8 +184,16 @@ func malformedSSTIPayload(value string) string {
 	switch {
 	case strings.HasPrefix(value, "{{") && strings.HasSuffix(value, "}}"):
 		return strings.TrimSuffix(value, "}}")
-	case strings.HasPrefix(value, "${") && strings.HasSuffix(value, "}"):
+	case strings.HasPrefix(value, "${{") && strings.HasSuffix(value, "}}"):
+		return strings.TrimSuffix(value, "}}")
+	case (strings.HasPrefix(value, "${") || strings.HasPrefix(value, "*{") || strings.HasPrefix(value, "#{")) && strings.HasSuffix(value, "}"):
 		return strings.TrimSuffix(value, "}")
+	case strings.HasPrefix(value, "[[") && strings.HasSuffix(value, "]]"):
+		return strings.TrimSuffix(value, "]]")
+	case strings.HasPrefix(value, "[(") && strings.HasSuffix(value, ")]"):
+		return strings.TrimSuffix(value, ")]")
+	case strings.HasPrefix(value, "[=") && strings.HasSuffix(value, "]"):
+		return strings.TrimSuffix(value, "]")
 	case strings.HasPrefix(value, "<%=") && strings.HasSuffix(value, "%>"):
 		return strings.TrimSuffix(value, "%>")
 	default:

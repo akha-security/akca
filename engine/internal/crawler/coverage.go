@@ -28,6 +28,7 @@ func (c *Crawler) initOriginCoverage(seeds []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.origins = make(map[string]*originCoverage)
+	c.redirectOrigins = make(map[string]string)
 	c.omissions = make(map[string]int)
 	for _, seed := range seeds {
 		origin := DiagnosticOrigin(seed)

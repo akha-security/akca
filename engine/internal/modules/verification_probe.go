@@ -70,7 +70,7 @@ func (r *Runner) enrichVerification(ctx context.Context, module string, target S
 			candidate.Observations = append(candidate.Observations,
 				r.observation(module, target, verification.RoleNegativeControl, 1, controlRR))
 		}
-		if controlSet && controlErr == nil && (usableNegativeControl(baseline.Response, controlRR.Response) || (module == "xss" && usableNegativeControl(probe.Response, controlRR.Response))) {
+		if controlSet && controlErr == nil && usableNegativeControlForModule(module, baseline.Response, probe.Response, controlRR.Response) {
 			candidate.NegativeControlSet = true
 			candidate.NegativeControlOK = !moduleSignalConfirmed(module, controlPayload, signal,
 				baseline.Response, controlRR.Response, false, "")
@@ -248,6 +248,39 @@ func isSessionReplayHeader(name string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func usableNegativeControlForModule(module string, baseline, probe, control httpclient.ResponseRecord) bool {
+	if control.StatusCode == 0 || isInfrastructureError(control.StatusCode) {
+		return false
+	}
+	fp, fpMatched := verification.MatchErrorFingerprint(control.Body, control.StatusCode, control.Headers)
+	if fpMatched {
+		switch fp.Classification {
+		case "waf_block", "login_redirect":
+			return false
+		}
+	}
+	switch module {
+	case "lfi":
+		if control.StatusCode == 400 || control.StatusCode == 404 {
+			return true
+		}
+		if fpMatched && fp.Classification == "generic_error" {
+			return false
+		}
+		return baseline.StatusCode/100 == control.StatusCode/100
+	case "open_redirect":
+		if control.StatusCode >= 500 && fpMatched && fp.Classification == "generic_error" {
+			return false
+		}
+		cls := control.StatusCode / 100
+		return cls == 2 || cls == 3 || control.StatusCode == 400 || control.StatusCode == 404
+	case "xss":
+		return usableNegativeControl(baseline, control) || usableNegativeControl(probe, control)
+	default:
+		return usableNegativeControl(baseline, control)
 	}
 }
 

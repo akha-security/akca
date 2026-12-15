@@ -20,6 +20,7 @@
 /dist/
 /release/
 /.akca-test/
+node_modules/
 
 # Scan output and local state
 /output/
@@ -55,9 +56,12 @@ Thumbs.db
 Desktop.ini
 *.swp
 *.tmp
+*.log
 
 # Local research/reference material and unrelated artwork
 /acunetix-netsparker.txt
 /banner.png
 /1.png
 /new-cli.png
+/tanıtım/
+/verification/

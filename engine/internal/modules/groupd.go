@@ -166,6 +166,12 @@ func (r *Runner) RunGroupD(ctx context.Context, targets []ScanTarget) ([]ModuleF
 					if canRun("xpath") {
 						localFindings = append(localFindings, r.runXPathInjection(ctx, target)...)
 					}
+					if canRun("dom_taint") && r.contentModuleOnce("dom_taint", target) {
+						localFindings = append(localFindings, r.runDOMTaint(ctx, target)...)
+					}
+					if canRun("saml_security") && r.endpointModuleOnce("saml_security", target) {
+						localFindings = append(localFindings, r.runSAMLSecurity(ctx, target)...)
+					}
 
 					if len(localFindings) > 0 {
 						mu.Lock()

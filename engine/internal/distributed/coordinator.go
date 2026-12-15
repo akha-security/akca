@@ -154,7 +154,7 @@ SET status = CASE
       ELSE last_error
     END,
     owner_id = NULL, lease_until = NULL, updated_at = ?
-WHERE status IN (?, ?) AND lease_until < ?`,
+WHERE status IN (?, ?) AND julianday(lease_until) <= julianday(?)`,
 		StatusCanceled, StatusFailed, StatusQueued, nowText, StatusLeased, StatusRunning, nowText); err != nil {
 		return Job{}, err
 	}
@@ -164,6 +164,9 @@ SELECT id FROM distributed_jobs
 WHERE status = ? AND cancel_requested = 0 AND attempts < max_attempts
 ORDER BY priority DESC, created_at, id LIMIT 1`, StatusQueued).Scan(&id)
 	if err == sql.ErrNoRows {
+		if err := tx.Commit(); err != nil {
+			return Job{}, err
+		}
 		return Job{}, ErrNoJob
 	}
 	if err != nil {
@@ -196,9 +199,9 @@ func (c *Coordinator) Heartbeat(jobID, ownerID string) error {
 	result, err := c.db.Conn().Exec(`
 UPDATE distributed_jobs
 SET status = ?, lease_until = ?, updated_at = ?
-WHERE id = ? AND owner_id = ? AND status IN (?, ?) AND cancel_requested = 0`,
+WHERE id = ? AND owner_id = ? AND status IN (?, ?) AND cancel_requested = 0 AND julianday(lease_until) > julianday(?)`,
 		StatusRunning, now.Add(c.leaseDuration).Format(time.RFC3339Nano), now.Format(time.RFC3339Nano),
-		jobID, ownerID, StatusLeased, StatusRunning)
+		jobID, ownerID, StatusLeased, StatusRunning, now.Format(time.RFC3339Nano))
 	if err != nil {
 		return err
 	}
@@ -214,9 +217,9 @@ func (c *Coordinator) Checkpoint(jobID, ownerID string, value any) error {
 	result, err := c.db.Conn().Exec(`
 UPDATE distributed_jobs
 SET status = ?, checkpoint_json = ?, lease_until = ?, updated_at = ?
-WHERE id = ? AND owner_id = ? AND status IN (?, ?) AND cancel_requested = 0`,
+WHERE id = ? AND owner_id = ? AND status IN (?, ?) AND cancel_requested = 0 AND julianday(lease_until) > julianday(?)`,
 		StatusRunning, string(raw), now.Add(c.leaseDuration).Format(time.RFC3339Nano),
-		now.Format(time.RFC3339Nano), jobID, ownerID, StatusLeased, StatusRunning)
+		now.Format(time.RFC3339Nano), jobID, ownerID, StatusLeased, StatusRunning, now.Format(time.RFC3339Nano))
 	if err != nil {
 		return err
 	}
@@ -246,9 +249,9 @@ func (c *Coordinator) Complete(jobID, ownerID string) error {
 UPDATE distributed_jobs
 SET status = CASE WHEN cancel_requested = 1 THEN ? ELSE ? END,
     owner_id = NULL, lease_until = NULL, updated_at = ?
-WHERE id = ? AND owner_id = ? AND status IN (?, ?)`,
+WHERE id = ? AND owner_id = ? AND status IN (?, ?) AND julianday(lease_until) > julianday(?)`,
 		StatusCanceled, StatusCompleted, c.now().UTC().Format(time.RFC3339Nano),
-		jobID, ownerID, StatusLeased, StatusRunning)
+		jobID, ownerID, StatusLeased, StatusRunning, c.now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return err
 	}
@@ -268,9 +271,9 @@ SET status = CASE
       ELSE ?
     END,
     owner_id = NULL, lease_until = NULL, last_error = ?, updated_at = ?
-WHERE id = ? AND owner_id = ? AND status IN (?, ?)`,
+WHERE id = ? AND owner_id = ? AND status IN (?, ?) AND julianday(lease_until) > julianday(?)`,
 		StatusCanceled, StatusQueued, StatusFailed, message, c.now().UTC().Format(time.RFC3339Nano),
-		jobID, ownerID, StatusLeased, StatusRunning)
+		jobID, ownerID, StatusLeased, StatusRunning, c.now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return err
 	}

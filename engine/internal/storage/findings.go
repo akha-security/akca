@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -121,6 +120,10 @@ WHERE scan_id = ? AND (discovery_source IN ('js_analyzer', 'js_bundle', 'inline_
 		if method == "" {
 			method = "GET"
 		}
+		trail, err = db.openDiscoveryTrail(trail)
+		if err != nil {
+			return nil, err
+		}
 		ep := JSDiscoveredEndpoint{URL: u, Method: strings.ToUpper(method)}
 		if trail != "" {
 			var doc struct {
@@ -161,6 +164,13 @@ func isScriptURL(rawURL string) bool {
 // non-empty it is stored on the finding row so the UI can render HTTP proof even
 // if the separate evidence table lookup fails.
 func (db *DB) SaveFinding(scanID, title, severity, vulnClass, description, endpoint, parameter string, confidence float64, evidenceJSON string) (int64, error) {
+	if vulnClass == "secret_exposure" && evidenceJSON != "" {
+		var err error
+		evidenceJSON, err = db.protectEvidence(evidenceJSON)
+		if err != nil {
+			return 0, err
+		}
+	}
 	return saveFinding(db.conn, scanID, title, severity, vulnClass, description, endpoint, parameter, confidence, evidenceJSON)
 }
 
@@ -202,6 +212,9 @@ FROM findings WHERE id = ?`, findingID).Scan(
 	)
 	if err == sql.ErrNoRows {
 		return rec, sql.ErrNoRows
+	}
+	if err == nil {
+		rec.EvidenceJSON, err = db.openEvidence(rec.EvidenceJSON)
 	}
 	return rec, err
 }
@@ -272,18 +285,6 @@ VALUES (?, ?, ?, ?)`, scanID, id, evidenceType, evidenceJSON); err != nil {
 	for _, item := range observations {
 		if item.ID == "" || item.ScanID != scanID {
 			return fmt.Errorf("finding proof observation has an invalid ID or scan binding")
-		}
-		// The same immutable exchange may support more than one finding. The
-		// observation table stores one finding association per row, so give a
-		// cross-finding copy a deterministic row ID while preserving RequestID
-		// (which remains the identity used to detect replay independence).
-		var existingFinding int64
-		err := tx.QueryRow("SELECT COALESCE(finding_id,0) FROM verification_observations WHERE id = ?", item.ID).Scan(&existingFinding)
-		if err != nil && err != sql.ErrNoRows {
-			return err
-		}
-		if err == nil && existingFinding != id {
-			item.ID = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s|finding:%d", item.ID, id))))
 		}
 		if err := saveVerificationObservation(tx, id, item); err != nil {
 			return err

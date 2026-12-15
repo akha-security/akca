@@ -56,6 +56,9 @@ func professionalDocStart(meta Document) string {
 	if len(meta.Coverage) > 0 && meta.Template != TemplateExecutive {
 		b.WriteString(`<a href="#coverage">Coverage</a>`)
 	}
+	if len(meta.ModuleAssessments) > 0 {
+		b.WriteString(`<a href="#module-assessments">Module assessments</a>`)
+	}
 	if len(meta.TrafficEvidence) > 0 && meta.Template != TemplateExecutive {
 		b.WriteString(`<a href="#traffic">HTTP evidence</a>`)
 	}

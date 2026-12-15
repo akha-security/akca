@@ -209,6 +209,40 @@ func TestXSSBaselineNonHTMLAnd404AndScriptContext(t *testing.T) {
 			t.Fatal("benign negative-control string in <script> must not be treated as executable XSS")
 		}
 	})
+
+	t.Run("Next.js RSC hydration strings and escaped JS quotes are not treated as executable XSS", func(t *testing.T) {
+		rscSingleQuote := `<html><body><script>self.__next_f.push([1,"{\"searchParams\":{\"size\":\"';alert(1)//\"}}"])</script></body></html>`
+		if xssExecutableReflection(rscSingleQuote, `';alert(1)//`) {
+			t.Fatal("single-quote JS payload inside double-quoted Next.js RSC string literal must not trigger XSS")
+		}
+
+		rscEval := `<html><body><script>self.__next_f.push([1,"{\"c\":[\"\",\"api\",\"eval(String.fromCharCode(97,108,101,114,116,40,49,41))\"]}"])</script></body></html>`
+		if xssExecutableReflection(rscEval, `eval(String.fromCharCode(97,108,101,114,116,40,49,41))`) {
+			t.Fatal("eval() text inside double-quoted Next.js RSC string literal must not trigger XSS")
+		}
+
+		escapedQuote := `<html><body><script>var q = '\';alert(1)//';</script></body></html>`
+		if xssExecutableReflection(escapedQuote, `';alert(1)//`) {
+			t.Fatal("backslash-escaped single quote in <script> must not trigger XSS")
+		}
+
+		lineComment := `<html><body><script>// ';alert(1)//</script></body></html>`
+		if xssExecutableReflection(lineComment, `';alert(1)//`) {
+			t.Fatal("payload inside JS line comment must not trigger XSS")
+		}
+
+		blockComment := `<html><body><script>/* eval(String.fromCharCode(97,108,101,114,116,40,49,41)) */</script></body></html>`
+		if xssExecutableReflection(blockComment, `eval(String.fromCharCode(97,108,101,114,116,40,49,41))`) {
+			t.Fatal("payload inside JS block comment must not trigger XSS")
+		}
+
+		if !xssExecutableReflection(`<html><body><script>var q = "";alert(1)//";</script></body></html>`, `";alert(1)//`) {
+			t.Fatal("real double-quote breakout inside <script> must remain detectable")
+		}
+		if !xssExecutableReflection("<html><body><script>var q = `hello ${alert(1)}`;</script></body></html>", `${alert(1)}`) {
+			t.Fatal("template literal interpolation ${alert(1)} inside backticks must remain detectable")
+		}
+	})
 }
 
 type groupBudgetClient struct {

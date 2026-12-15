@@ -10,8 +10,12 @@ import (
 )
 
 func (r *Runner) runHostPoisoning(ctx context.Context, target ScanTarget) []ModuleFinding {
-	if ok, reason := r.shouldRunModule("host_poisoning", target); !ok {
-		r.emitSkip("host_poisoning", target, reason)
+	return r.runHostPoisoningAs(ctx, target, "host_poisoning")
+}
+
+func (r *Runner) runHostPoisoningAs(ctx context.Context, target ScanTarget, module string) []ModuleFinding {
+	if ok, reason := r.shouldRunModule(module, target); !ok {
+		r.emitSkip(module, target, reason)
 		return nil
 	}
 
@@ -28,9 +32,12 @@ func (r *Runner) runHostPoisoning(ctx context.Context, target ScanTarget) []Modu
 		{"X-Forwarded-Host", canaryDomain, "x_forwarded_host_poisoning"},
 		{"X-Host", canaryDomain, "x_host_poisoning"},
 		{"X-Forwarded-Server", canaryDomain, "x_forwarded_server_poisoning"},
+		{"Forwarded", "host=" + canaryDomain, "forwarded_header_poisoning"},
+		{"X-Original-Host", canaryDomain, "x_original_host_poisoning"},
+		{"X-HTTP-Host-Override", canaryDomain, "x_http_host_override_poisoning"},
 	}
 
-	baseline, err := r.probeHeadersOnlyForModule(ctx, "host_poisoning", target, nil)
+	baseline, err := r.probeHeadersOnlyForModule(ctx, module, target, nil)
 	if err != nil {
 		return nil
 	}
@@ -43,26 +50,23 @@ func (r *Runner) runHostPoisoning(ctx context.Context, target ScanTarget) []Modu
 		}
 
 		headers := map[string]string{ph.header: ph.value}
-		rr, err := r.probeHeadersOnlyForModule(ctx, "host_poisoning", target, headers)
+		rr, err := r.probeHeadersOnlyForModule(ctx, module, target, headers)
 		if err != nil {
 			continue
 		}
 
 		// 1. Check Location header poisoning (Redirect poisoning)
-		locHeader := rr.Response.Headers["Location"]
-		if locHeader == "" {
-			locHeader = rr.Response.Headers["location"]
-		}
+		locHeader := headerValue(rr.Response.Headers, "Location")
 		if locHeader != "" {
 			u, parseErr := url.Parse(locHeader)
 			if parseErr == nil && strings.Contains(strings.ToLower(u.Hostname()), canaryDomain) {
-				p := defaultPayload("host_poisoning", ph.header, ph.value, ph.signal)
-				f := r.verifyAndBuild(ctx, "host_poisoning", target, p, baseline, rr, ph.signal, false, false, "", "")
+				p := defaultPayload(module, ph.header, ph.value, ph.signal)
+				f := r.verifyAndBuild(ctx, module, target, p, baseline, rr, ph.signal, false, false, "", "")
 				if f != nil {
 					f.Title = fmt.Sprintf("Host Header Injection via %s (Redirect Poisoning)", ph.header)
 					f.Severity = "high"
 					f.Description = fmt.Sprintf("Injecting custom host header '%s: %s' poisoned the HTTP Location response header to redirect clients to an untrusted domain.", ph.header, ph.value)
-					r.recordFinding(ctx, &out, f, "host_poisoning", ph.signal)
+					r.recordFinding(ctx, &out, f, module, ph.signal)
 					break
 				}
 			}
@@ -74,13 +78,13 @@ func (r *Runner) runHostPoisoning(ctx context.Context, target ScanTarget) []Modu
 
 		if strings.Contains(bodyLower, canaryDomain) && !strings.Contains(baseLower, canaryDomain) {
 			signal := ph.signal + "_body_reflection"
-			p := defaultPayload("host_poisoning", ph.header, ph.value, signal)
-			f := r.verifyAndBuild(ctx, "host_poisoning", target, p, baseline, rr, signal, false, false, "", "")
+			p := defaultPayload(module, ph.header, ph.value, signal)
+			f := r.verifyAndBuild(ctx, module, target, p, baseline, rr, signal, false, false, "", "")
 			if f != nil {
 				f.Title = fmt.Sprintf("Password Reset / Body Link Poisoning via %s", ph.header)
 				f.Severity = "high"
 				f.Description = fmt.Sprintf("Injecting header '%s: %s' caused the application to generate body URLs pointing to the attacker-controlled host.", ph.header, ph.value)
-				r.recordFinding(ctx, &out, f, "host_poisoning", signal)
+				r.recordFinding(ctx, &out, f, module, signal)
 				break
 			}
 		}
