@@ -45,6 +45,14 @@ func TestGraphPersistsIdentityIsolatedStatesAndTransition(t *testing.T) {
 	if nodes != 2 || edges != 1 {
 		t.Fatalf("unexpected persisted graph: nodes=%d edges=%d", nodes, edges)
 	}
+	memNodes, memEdges := graph.Stats()
+	if memNodes != 2 || memEdges != 1 {
+		t.Fatalf("unexpected graph.Stats(): nodes=%d edges=%d", memNodes, memEdges)
+	}
+	transitions := graph.ListTransitions("scan-1")
+	if len(transitions) != 1 || transitions[0].Action != "submit_login" {
+		t.Fatalf("unexpected ListTransitions(): %+v", transitions)
+	}
 }
 
 func TestDOMFingerprintMasksVolatileValues(t *testing.T) {

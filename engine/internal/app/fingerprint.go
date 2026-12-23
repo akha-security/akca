@@ -38,60 +38,7 @@ func (e *Engine) runFingerprintPhase(ctx context.Context, target string) error {
 			_ = e.Emit("log", "waf profile skipped: "+err.Error(), map[string]interface{}{"target": target})
 		} else {
 			wafProfile = profile
-			var trafficBudget *waf.TrafficBudget
-			if wafProfile.CautiousModeRecommended {
-				current := e.session.Snapshot().Config
-				budget := waf.RecommendTrafficBudget(wafProfile,
-					current.GlobalRateLimit, current.PerHostRateLimit,
-					current.MaxConcurrency, current.PerHostConcurrency)
-				if !wafProfile.RateLimitDetected && !wafProfile.ChallengePageDetected {
-					if current.Explicit.GlobalRateLimit {
-						budget.GlobalRateLimit = current.GlobalRateLimit
-					}
-					if current.Explicit.PerHostRateLimit {
-						budget.PerHostRateLimit = current.PerHostRateLimit
-					}
-					if current.Explicit.MaxConcurrency {
-						budget.MaxConcurrency = current.MaxConcurrency
-					}
-					if current.Explicit.PerHostConcurrency {
-						budget.PerHostConcurrency = current.PerHostConcurrency
-					}
-					budget.Adjusted = budget.GlobalRateLimit != current.GlobalRateLimit ||
-						budget.PerHostRateLimit != current.PerHostRateLimit ||
-						budget.MaxConcurrency != current.MaxConcurrency ||
-						budget.PerHostConcurrency != current.PerHostConcurrency
-				}
-				if budget.Adjusted && e.limiter != nil {
-					e.session.ApplyTrafficBudget(budget.GlobalRateLimit, budget.PerHostRateLimit, budget.MaxConcurrency, budget.PerHostConcurrency)
-					e.client.ApplyTrafficBudget(budget.GlobalRateLimit, budget.PerHostRateLimit, budget.MaxConcurrency, budget.PerHostConcurrency)
-				}
-				trafficBudget = &budget
-			}
-			if err := e.db.SaveWAFProfile(e.session.ID, wafProfile); err != nil {
-				_ = e.Emit("log", "failed to save WAF profile: "+err.Error(), map[string]interface{}{"scan_id": e.session.ID, "host": wafProfile.Host})
-			}
-			hints := payloadgen.WAFHintsForProfile(e.session.Config, wafProfile, wafintel.NewLearningProfile(wafProfile.Host))
-			_ = e.Emit("waf_detected", wafProfile.Vendor, map[string]interface{}{
-				"host":                      wafProfile.Host,
-				"vendor":                    wafProfile.Vendor,
-				"cdn":                       wafProfile.CDN,
-				"cautious_mode_recommended": wafProfile.CautiousModeRecommended,
-				"confidence":                wafProfile.Confidence,
-				"waf_payload_mode":          string(e.session.Config.EffectiveWAFPayloadMode()),
-				"payload_adaptation_active": hints.AllowEvasion,
-				"payload_variant_limit":     hints.MaxVariants,
-			})
-			if trafficBudget != nil {
-				_ = e.Emit("waf_traffic_adjusted", trafficBudget.Reason, map[string]interface{}{
-					"host": wafProfile.Host, "vendor": wafProfile.Vendor,
-					"global_rate_limit":    trafficBudget.GlobalRateLimit,
-					"per_host_rate_limit":  trafficBudget.PerHostRateLimit,
-					"max_concurrency":      trafficBudget.MaxConcurrency,
-					"per_host_concurrency": trafficBudget.PerHostConcurrency,
-					"adjusted":             trafficBudget.Adjusted,
-				})
-			}
+			e.applyObservedWAFProfile(wafProfile)
 			_ = metrics.Inc("waf_detected", 1)
 		}
 	}
@@ -173,4 +120,66 @@ func (e *Engine) runFingerprintPhase(ctx context.Context, target string) error {
 
 func eventsMetricAggregator(e *Engine, scanID string) *metricBridge {
 	return newMetricBridge(scanID, e.Emit)
+}
+
+func (e *Engine) applyObservedWAFProfile(wafProfile models.WAFProfile) {
+	if e.session == nil || wafProfile.Host == "" {
+		return
+	}
+	var trafficBudget *waf.TrafficBudget
+	if wafProfile.CautiousModeRecommended {
+		current := e.session.Snapshot().Config
+		budget := waf.RecommendTrafficBudget(wafProfile,
+			current.GlobalRateLimit, current.PerHostRateLimit,
+			current.MaxConcurrency, current.PerHostConcurrency)
+		if !wafProfile.RateLimitDetected && !wafProfile.ChallengePageDetected {
+			if current.Explicit.GlobalRateLimit {
+				budget.GlobalRateLimit = current.GlobalRateLimit
+			}
+			if current.Explicit.PerHostRateLimit {
+				budget.PerHostRateLimit = current.PerHostRateLimit
+			}
+			if current.Explicit.MaxConcurrency {
+				budget.MaxConcurrency = current.MaxConcurrency
+			}
+			if current.Explicit.PerHostConcurrency {
+				budget.PerHostConcurrency = current.PerHostConcurrency
+			}
+			budget.Adjusted = budget.GlobalRateLimit != current.GlobalRateLimit ||
+				budget.PerHostRateLimit != current.PerHostRateLimit ||
+				budget.MaxConcurrency != current.MaxConcurrency ||
+				budget.PerHostConcurrency != current.PerHostConcurrency
+		}
+		if budget.Adjusted && e.limiter != nil {
+			e.session.ApplyTrafficBudget(budget.GlobalRateLimit, budget.PerHostRateLimit, budget.MaxConcurrency, budget.PerHostConcurrency)
+			e.client.ApplyTrafficBudget(budget.GlobalRateLimit, budget.PerHostRateLimit, budget.MaxConcurrency, budget.PerHostConcurrency)
+		}
+		trafficBudget = &budget
+	}
+	if e.db != nil {
+		if err := e.db.SaveWAFProfile(e.session.ID, wafProfile); err != nil {
+			_ = e.Emit("log", "failed to save WAF profile: "+err.Error(), map[string]interface{}{"scan_id": e.session.ID, "host": wafProfile.Host})
+		}
+	}
+	hints := payloadgen.WAFHintsForProfile(e.session.Config, wafProfile, wafintel.NewLearningProfile(wafProfile.Host))
+	_ = e.Emit("waf_detected", wafProfile.Vendor, map[string]interface{}{
+		"host":                      wafProfile.Host,
+		"vendor":                    wafProfile.Vendor,
+		"cdn":                       wafProfile.CDN,
+		"cautious_mode_recommended": wafProfile.CautiousModeRecommended,
+		"confidence":                wafProfile.Confidence,
+		"waf_payload_mode":          string(e.session.Config.EffectiveWAFPayloadMode()),
+		"payload_adaptation_active": hints.AllowEvasion,
+		"payload_variant_limit":     hints.MaxVariants,
+	})
+	if trafficBudget != nil {
+		_ = e.Emit("waf_traffic_adjusted", trafficBudget.Reason, map[string]interface{}{
+			"host": wafProfile.Host, "vendor": wafProfile.Vendor,
+			"global_rate_limit":    trafficBudget.GlobalRateLimit,
+			"per_host_rate_limit":  trafficBudget.PerHostRateLimit,
+			"max_concurrency":      trafficBudget.MaxConcurrency,
+			"per_host_concurrency": trafficBudget.PerHostConcurrency,
+			"adjusted":             trafficBudget.Adjusted,
+		})
+	}
 }

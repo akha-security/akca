@@ -20,6 +20,7 @@ import (
 	"github.com/akha-security/akca/engine/internal/browserpool"
 	"github.com/akha-security/akca/engine/internal/config"
 	"github.com/akha-security/akca/engine/internal/report"
+	"github.com/akha-security/akca/engine/internal/scanapi"
 	"github.com/akha-security/akca/engine/internal/session"
 	"github.com/akha-security/akca/engine/internal/storage"
 )
@@ -52,6 +53,8 @@ func runCLI(args []string) (exitCode int) {
 			return runScanCommand(args[1:])
 		case "report":
 			return runReportCommand(args[1:])
+		case "proxy":
+			return runProxyCommand(args[1:])
 		case "diff":
 			return runDiffCommand(args[1:])
 		case "history", "list":
@@ -81,12 +84,21 @@ func runScanCommand(args []string) int {
 	var insecureTLS bool
 	var cookieVal string
 	var headers sliceFlag
+	var roleBCookie string
+	var roleBHeaders sliceFlag
+	var adminCookie string
+	var adminHeaders sliceFlag
 	var apiSpecs sliceFlag
 	var forceActiveURLs sliceFlag
 	var outputFormat string
+	var outputTemplate string
 	var outputFilePath string
+	var uiListenAddr string
 	var noOAST bool
 	var oastServer string
+	var oastDomain string
+	var oastHTTPAddr string
+	var oastDNSAddr string
 	var oastWait int
 	var noFuzzing bool
 	var noJS bool
@@ -137,17 +149,27 @@ func runScanCommand(args []string) int {
 	fs.StringVar(&cookieVal, "c", "", "")
 	fs.Var(&headers, "header", "")
 	fs.Var(&headers, "H", "")
+	fs.StringVar(&roleBCookie, "role-b-cookie", "", "")
+	fs.Var(&roleBHeaders, "role-b-header", "")
+	fs.StringVar(&adminCookie, "admin-cookie", "", "")
+	fs.Var(&adminHeaders, "admin-header", "")
 	fs.Var(&apiSpecs, "api-spec", "")
 	fs.Var(&forceActiveURLs, "force-active-url", "")
 	fs.StringVar(&outputFormat, "format", "html", "")
 	fs.StringVar(&outputFormat, "f", "html", "")
+	fs.StringVar(&outputTemplate, "template", "internal", "")
+	fs.StringVar(&outputTemplate, "t", "internal", "")
 	fs.StringVar(&outputFilePath, "output", "", "")
 	fs.StringVar(&outputFilePath, "o", "", "")
+	fs.StringVar(&uiListenAddr, "ui", "", "")
 	fs.BoolVar(&redactReport, "redact", false, "")
 	fs.BoolVar(&noRedactReport, "no-redact", false, "")
 	fs.BoolVar(&allowConcurrent, "allow-concurrent", false, "")
 	fs.BoolVar(&noOAST, "no-oast", false, "")
 	fs.StringVar(&oastServer, "oast-server", "", "")
+	fs.StringVar(&oastDomain, "oast-domain", "", "")
+	fs.StringVar(&oastHTTPAddr, "oast-http-addr", "", "")
+	fs.StringVar(&oastDNSAddr, "oast-dns-addr", "", "")
 	fs.IntVar(&oastWait, "oast-wait", 60, "")
 	fs.BoolVar(&noFuzzing, "no-fuzzing", false, "")
 	fs.BoolVar(&noJS, "no-js", false, "")
@@ -325,6 +347,11 @@ func runScanCommand(args []string) int {
 		printCLIError(err)
 		return 2
 	}
+	repTemplate, err := normalizeTemplate(outputTemplate)
+	if err != nil {
+		printCLIError(err)
+		return 2
+	}
 
 	if !quiet {
 		if interactiveOutput() {
@@ -389,9 +416,17 @@ func runScanCommand(args []string) int {
 	if len(customHeaders) > 0 {
 		cfg.CustomHeaders = customHeaders
 	}
+	if err := applyCLIAuthRoles(&cfg, cookieVal, customHeaders, roleBCookie, roleBHeaders, adminCookie, adminHeaders); err != nil {
+		printCLIError(err)
+		return 2
+	}
 	cfg.EnableOAST = !noOAST
 	if strings.TrimSpace(oastServer) != "" {
 		cfg.OASTServerURL = strings.TrimSpace(oastServer)
+	}
+	if err := applyCLISelfHostedOAST(&cfg, noOAST, oastServer, oastDomain, oastHTTPAddr, oastDNSAddr); err != nil {
+		printCLIError(err)
+		return 2
 	}
 	cfg.OASTDrainTimeout = time.Duration(oastWait) * time.Second
 	cfg.EnableJSAnalysis = !noJS
@@ -502,6 +537,19 @@ func runScanCommand(args []string) int {
 		if err := engine.StartScan(cfg); err != nil {
 			printCLIError(fmt.Errorf("scan failed to start: %w", err))
 			return 1
+		}
+	}
+	if strings.TrimSpace(uiListenAddr) != "" {
+		dash, dashErr := scanapi.StartLocalDashboard(uiListenAddr, func() scanapi.LiveDashboardSnapshot {
+			return cw.liveDashboardSnapshot(cfg.ScanID)
+		}, func() {
+			_ = engine.StopScan()
+		})
+		if dashErr != nil {
+			printCLIStatus("warning", fmt.Sprintf("Live dashboard unavailable: %v", dashErr))
+		} else {
+			defer dash.Close()
+			printCLIStatus("info", fmt.Sprintf("Live dashboard: http://%s/", dash.Addr()))
 		}
 	}
 
@@ -616,7 +664,7 @@ func runScanCommand(args []string) int {
 
 	reportOpts := report.Options{
 		ScanID:   cfg.ScanID,
-		Template: report.TemplateInternal,
+		Template: repTemplate,
 		Format:   repFmt,
 		Partial:  scanErr != nil || wasInterrupted,
 		Redact:   cfg.RedactReports,

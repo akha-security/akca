@@ -177,9 +177,7 @@ func (r *Runner) cachedPassiveContentProbe(ctx context.Context, module string, t
 	// positive evidence remains useful, while a negative result simply produces
 	// no finding. Re-fetch only when discovery captured no body at all.
 	if rr, ok := observedResponse(ctx, target, false); ok && (target.ObservedComplete || rr.Response.Body != "") {
-		r.baselineMu.Lock()
-		r.baselineCache[key] = rr
-		r.baselineMu.Unlock()
+		r.cacheBaseline(key, rr)
 		return rr, nil
 	}
 
@@ -219,6 +217,12 @@ func (r *Runner) cachedSecretMatches(content string) []secretscan.Match {
 
 	matches := secretscan.Detect(content)
 	r.secretScanMu.Lock()
+	if r.secretScanCache == nil {
+		r.secretScanCache = make(map[string][]secretscan.Match)
+	}
+	if _, exists := r.secretScanCache[key]; !exists && len(r.secretScanCache) >= maxSecretScanEntries {
+		r.secretScanCache = make(map[string][]secretscan.Match)
+	}
 	r.secretScanCache[key] = matches
 	r.secretScanMu.Unlock()
 	return matches

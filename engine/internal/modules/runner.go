@@ -17,6 +17,7 @@ import (
 	"github.com/akha-security/akca/engine/internal/findingtext"
 	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/learning"
+	"github.com/akha-security/akca/engine/internal/models"
 	"github.com/akha-security/akca/engine/internal/oast"
 	"github.com/akha-security/akca/engine/internal/payloadgen"
 	"github.com/akha-security/akca/engine/internal/reflection"
@@ -25,8 +26,11 @@ import (
 	"github.com/akha-security/akca/engine/internal/secrets"
 	"github.com/akha-security/akca/engine/internal/secretscan"
 	"github.com/akha-security/akca/engine/internal/sensor"
+	"github.com/akha-security/akca/engine/internal/sessionhealer"
 	"github.com/akha-security/akca/engine/internal/storage"
+	"github.com/akha-security/akca/engine/internal/urlutil"
 	"github.com/akha-security/akca/engine/internal/verification"
+	"github.com/akha-security/akca/engine/internal/wafintel"
 )
 
 type HTTPDoer interface {
@@ -137,68 +141,90 @@ type EventSink func(eventType, message string, payload map[string]interface{}) e
 var errDuplicateFinding = errors.New("duplicate canonical finding")
 
 type Runner struct {
-	scanID            string
-	client            HTTPDoer
-	scope             *scope.Engine
-	db                *storage.DB
-	verifier          *verification.Engine
-	oast              OASTClient
-	roles             RoleComparer
-	authResolve       AuthProfileResolver
-	browser           BrowserRenderer
-	tlsInspector      TLSInspector
-	websocket         WebSocketProber
-	smuggling         SmugglingProber
-	runtimeSensor     *sensor.Collector
-	mutationGuard     *safemutation.Guard
-	emit              EventSink
-	cfg               config.ScanConfig
-	storedMu          sync.Mutex
-	stored            map[string]string
-	baselineMu        sync.Mutex
-	baselineCache     map[string]httpclient.RequestResponse
-	secretScanMu      sync.Mutex
-	secretScanCache   map[string][]secretscan.Match
-	sqliBaselineMu    sync.Mutex
-	sqliBaselines     map[string]*sqliBaselineCacheEntry
-	sqliTimingGateMu  sync.Mutex
-	sqliTimingGates   map[string]*sync.RWMutex
-	timingMu          sync.Mutex
-	delayedTiming     []delayedTimingProbe
-	noticeMu          sync.Mutex
-	notices           map[string]struct{}
-	oastBlocked       bool
-	tlsMu             sync.Mutex
-	tlsReported       map[string]struct{}
-	moduleSeenMu      sync.Mutex
-	moduleSeen        map[string]struct{}
-	completedWorkMu   sync.Mutex
-	completedWork     map[string]map[string]bool
-	targetAssessments map[string]map[string]TargetAssessment
-	moduleStatusMu    sync.Mutex
-	moduleStatuses    map[string]string
-	testedEndpointMu  sync.Mutex
-	testedEndpoints   map[string]struct{}
-	backupOriginMu    sync.Mutex
-	backupOriginLocks map[string]*sync.Mutex
-	findingMu         sync.Mutex
-	findingSeen       map[string]int64
-	budgetExhausted   atomic.Bool
-	probeCount        atomic.Int64
-	executionErrors   atomic.Int64
-	categoryBudgetsMu sync.RWMutex
-	categoryBudgets   map[string]int64
-	categoryUsage     map[string]*atomic.Int64
-	rolloverPool      atomic.Int64
-	moduleBudgetsMu   sync.RWMutex
-	moduleBudgets     map[string]int64
-	moduleUsage       map[string]*atomic.Int64
-	hardProbeMu       sync.Mutex
-	hardProbeUsage    map[string]int
+	scanID              string
+	client              HTTPDoer
+	scope               *scope.Engine
+	db                  *storage.DB
+	verifier            *verification.Engine
+	oast                OASTClient
+	roles               RoleComparer
+	authResolve         AuthProfileResolver
+	authMatrixMu        sync.Mutex
+	authMatrix          *AuthMatrix
+	browser             BrowserRenderer
+	tlsInspector        TLSInspector
+	websocket           WebSocketProber
+	smuggling           SmugglingProber
+	runtimeSensor       *sensor.Collector
+	mutationGuard       *safemutation.Guard
+	emit                EventSink
+	cfg                 config.ScanConfig
+	storedMu            sync.Mutex
+	stored              map[string]string
+	baselineMu          sync.Mutex
+	baselineCache       map[string]httpclient.RequestResponse
+	baselineOrder       []string
+	secretScanMu        sync.Mutex
+	secretScanCache     map[string][]secretscan.Match
+	sqliBaselineMu      sync.Mutex
+	sqliBaselines       map[string]*sqliBaselineCacheEntry
+	sqliBaselineOrder   []string
+	sqliTimingGateMu    sync.Mutex
+	sqliTimingGates     map[string]*sync.RWMutex
+	timingMu            sync.Mutex
+	delayedTiming       []delayedTimingProbe
+	noticeMu            sync.Mutex
+	notices             map[string]struct{}
+	volatileMaskMu      sync.RWMutex
+	volatileMasks       map[string]verification.VolatileMask
+	honeypotMu          sync.Mutex
+	honeypotCache       map[string]honeypotObservation
+	soft404Mu           sync.Mutex
+	soft404Cache        map[string]*originSoft404Entry
+	fpStatsMu           sync.Mutex
+	fpStats             map[string]fpCounter
+	healthMu            sync.Mutex
+	hostHealth          map[string]*hostHealthState
+	sessionDriftMu      sync.RWMutex
+	sessionFingerprints map[string]sessionhealer.SessionFingerprint
+	sessionDriftedHosts map[string]time.Time
+	fpMemoryOnce        sync.Once
+	knownFPFingerprints map[string]string
+	oastBlocked         bool
+	tlsMu               sync.Mutex
+	tlsReported         map[string]struct{}
+	moduleSeenMu        sync.Mutex
+	moduleSeen          map[string]struct{}
+	completedWorkMu     sync.Mutex
+	completedWork       map[string]map[string]bool
+	targetAssessments   map[string]map[string]TargetAssessment
+	moduleStatusMu      sync.Mutex
+	moduleStatuses      map[string]string
+	testedEndpointMu    sync.Mutex
+	testedEndpoints     map[string]struct{}
+	backupOriginMu      sync.Mutex
+	backupOriginLocks   map[string]*sync.Mutex
+	findingMu           sync.Mutex
+	findingSeen         map[string]int64
+	budgetExhausted     atomic.Bool
+	probeCount          atomic.Int64
+	executionErrors     atomic.Int64
+	categoryBudgetsMu   sync.RWMutex
+	categoryBudgets     map[string]int64
+	categoryUsage       map[string]*atomic.Int64
+	rolloverPool        atomic.Int64
+	moduleBudgetsMu     sync.RWMutex
+	moduleBudgets       map[string]int64
+	moduleUsage         map[string]*atomic.Int64
+	hardProbeMu         sync.Mutex
+	hardProbeUsage      map[string]int
 
 	adaptiveBudgetMu       sync.Mutex
 	adaptiveBudget         *adaptiveScanBudget
 	remainingRequestBudget *int
+	wafCacheMu             sync.Mutex
+	wafProfileCache        map[string]models.WAFProfile
+	wafLearnCache          map[string]wafintel.LearningProfile
 }
 
 // LastModuleStatus reports the last RunModule outcome without changing its
@@ -756,9 +782,15 @@ func (r *Runner) safeMutationGuard() *safemutation.Guard {
 
 func (r *Runner) emitOnce(key, eventType, message string, payload map[string]interface{}) {
 	r.noticeMu.Lock()
+	if r.notices == nil {
+		r.notices = make(map[string]struct{})
+	}
 	if _, exists := r.notices[key]; exists {
 		r.noticeMu.Unlock()
 		return
+	}
+	if len(r.notices) >= 4096 {
+		r.notices = make(map[string]struct{})
 	}
 	r.notices[key] = struct{}{}
 	r.noticeMu.Unlock()
@@ -847,7 +879,7 @@ func (r *Runner) RunGroupA(ctx context.Context, targets []ScanTarget) ([]ModuleF
 					skippedBudgetCount.Add(1)
 					continue
 				}
-				if !r.scope.IsInScope(target.EndpointURL) {
+				if r.scope != nil && !r.scope.IsInScope(target.EndpointURL) {
 					continue
 				}
 				testedCount.Add(1)
@@ -948,6 +980,12 @@ func (r *Runner) persistFinding(f ModuleFinding, eventContext ...string) error {
 	if r.db == nil || f.Confidence == verification.Suppressed || !findingProofEligibleForScan(f, r.scanID) {
 		return nil
 	}
+	if note, knownFP := r.isKnownFalsePositiveMemory(f); knownFP {
+		r.emitOnce("fp_memory:"+f.VulnClass+"|"+f.Endpoint+"|"+f.Parameter, "fp_memory_suppressed",
+			fmt.Sprintf("Suppressed previously triaged false positive: %s on %s (%s)", f.VulnClass, f.Endpoint, f.Parameter),
+			map[string]interface{}{"scan_id": r.scanID, "vuln_class": f.VulnClass, "endpoint": f.Endpoint, "parameter": f.Parameter, "note": note})
+		return nil
+	}
 	key, existingID, duplicate := r.claimFinding(f)
 	stored, err := secureFindingForStorage(f, r.cfg)
 	if err != nil {
@@ -985,6 +1023,7 @@ func (r *Runner) persistFinding(f ModuleFinding, eventContext ...string) error {
 	}
 	r.finishFindingKey(key, findingID)
 	if stored.Confidence == verification.Confirmed {
+		r.recordLiveFPOutcome(stored.Endpoint, stored.VulnClass, learning.OutcomeWorked)
 		r.recordLearning(stored.Endpoint, stored.VulnClass, learning.OutcomeWorked)
 	}
 	module, signal := stored.Evidence.Module, stored.Evidence.Signal
@@ -1200,7 +1239,42 @@ func (r *Runner) recordLearning(endpointURL, family string, outcome learning.Out
 	}
 	store := learning.NewStore(r.db)
 	_ = store.RecordOutcome(host, endpointURL, family, outcome)
-	_ = store.RecordOutcome(host, "", family, outcome)
+	// Do not record a single-endpoint WAF block into the domain-wide profile;
+	// one strict rule must not suppress that vulnerability class across all routes.
+	if outcome != learning.OutcomeWAFBlocked {
+		_ = store.RecordOutcome(host, "", family, outcome)
+	}
+}
+
+func (r *Runner) recordLiveWAFTechnique(endpointURL, encoding string, allowed bool) {
+	if r.db == nil || endpointURL == "" {
+		return
+	}
+	enc := strings.ToLower(strings.TrimSpace(encoding))
+	if enc == "" || enc == "none" {
+		return
+	}
+	host := urlutil.CanonicalHost(endpointURL)
+	if host == "" {
+		return
+	}
+	r.wafCacheMu.Lock()
+	defer r.wafCacheMu.Unlock()
+	if r.wafLearnCache == nil {
+		r.wafLearnCache = make(map[string]wafintel.LearningProfile)
+	}
+	learn, ok := r.wafLearnCache[host]
+	if !ok {
+		learn = wafintel.NewLearningProfile(host)
+		if raw, err := r.db.LoadWAFLearningProfile(host); err == nil {
+			if json.Unmarshal([]byte(raw), &learn) != nil {
+				learn = wafintel.NewLearningProfile(host)
+			}
+		}
+	}
+	learn = wafintel.RecordTechniqueResult(learn, enc, allowed)
+	r.wafLearnCache[host] = learn
+	_ = r.db.SaveWAFLearningProfile(host, learn)
 }
 
 func confidenceScore(level verification.ConfidenceLevel) float64 {

@@ -107,6 +107,7 @@ func (e *Engine) fetchPassiveSubdomains(ctx context.Context, rootDomain string) 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer func() { _ = recover() }()
 		e.queryCRTsh(ctx, rootDomain, add)
 	}()
 
@@ -114,6 +115,7 @@ func (e *Engine) fetchPassiveSubdomains(ctx context.Context, rootDomain string) 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer func() { _ = recover() }()
 		e.queryAlienVault(ctx, rootDomain, add)
 	}()
 
@@ -121,6 +123,7 @@ func (e *Engine) fetchPassiveSubdomains(ctx context.Context, rootDomain string) 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer func() { _ = recover() }()
 		e.queryHackerTarget(ctx, rootDomain, add)
 	}()
 
@@ -128,6 +131,7 @@ func (e *Engine) fetchPassiveSubdomains(ctx context.Context, rootDomain string) 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer func() { _ = recover() }()
 		e.queryJLDC(ctx, rootDomain, add)
 	}()
 
@@ -135,6 +139,7 @@ func (e *Engine) fetchPassiveSubdomains(ctx context.Context, rootDomain string) 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer func() { _ = recover() }()
 		e.queryWaybackMachine(ctx, rootDomain, add)
 	}()
 
@@ -142,6 +147,7 @@ func (e *Engine) fetchPassiveSubdomains(ctx context.Context, rootDomain string) 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer func() { _ = recover() }()
 		e.queryCertSpotter(ctx, rootDomain, add)
 	}()
 
@@ -149,6 +155,7 @@ func (e *Engine) fetchPassiveSubdomains(ctx context.Context, rootDomain string) 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer func() { _ = recover() }()
 		e.queryThreatMiner(ctx, rootDomain, add)
 	}()
 
@@ -156,6 +163,7 @@ func (e *Engine) fetchPassiveSubdomains(ctx context.Context, rootDomain string) 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer func() { _ = recover() }()
 		e.querySubdomainCenter(ctx, rootDomain, add)
 	}()
 
@@ -458,6 +466,7 @@ func (e *Engine) probeLiveSubdomains(ctx context.Context, subdomains []string, w
 		wg.Add(1)
 		go func(host string) {
 			defer wg.Done()
+			defer func() { _ = recover() }()
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():

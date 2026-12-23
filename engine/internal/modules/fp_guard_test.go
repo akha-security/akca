@@ -78,6 +78,96 @@ func TestSSRFRejectsEncodedAndScriptPayloadReflections(t *testing.T) {
 	}
 }
 
+func TestSSRFRejectsPercentEncodedReflectionInHTMLWithPercentSignsAndInstanceIdentity(t *testing.T) {
+	p := payloadgen.Payload{
+		Value:          "http://169.254.169.254/latest/dynamic/instance-identity/document",
+		ExpectedSignal: "aws_metadata",
+	}
+	base := httpclient.ResponseRecord{
+		StatusCode: 200,
+		Body:       `<html><body style="width:100%"><script>ORIGINAL_URL=` + "`?act=guest&act2=projeler&durum=`" + `;</script></body></html>`,
+	}
+	probeReflected := httpclient.ResponseRecord{
+		StatusCode: 200,
+		Body:       `<html><body style="width:100%"><script>ORIGINAL_URL=` + "`?act=guest&act2=projeler&durum=http%3A%2F%2F169.254.169.254%2Flatest%2Fdynamic%2Finstance-identity%2Fdocument`" + `;</script></body></html>`,
+	}
+	if !injectionPayloadReflected(p.Value, probeReflected.Body, base.Body) {
+		t.Fatal("percent-encoded payload reflection in HTML containing literal '%' must be recognized")
+	}
+	if ssrfSignalConfirmed(p, base, probeReflected, "aws_metadata") {
+		t.Fatal("percent-encoded AWS metadata URL reflection must not confirm SSRF")
+	}
+	if ssrfHighConfidenceMetadata(p, base, probeReflected, "aws_metadata") {
+		t.Fatal("percent-encoded AWS metadata URL reflection must not be HighConfidence SSRF")
+	}
+
+	probePartial := httpclient.ResponseRecord{
+		StatusCode: 200,
+		Body:       `<html><body style="width:100%">route=/instance-identity/document</body></html>`,
+	}
+	if ssrfSignalConfirmed(p, base, probePartial, "aws_metadata") {
+		t.Fatal("instance-identity substring must not match instance-id marker")
+	}
+	if ssrfHighConfidenceMetadata(p, base, probePartial, "aws_metadata") {
+		t.Fatal("instance-identity substring must not produce HighConfidence AWS metadata SSRF")
+	}
+
+	probeRealJSON := httpclient.ResponseRecord{
+		StatusCode: 200,
+		Body:       `{"ami-id":"ami-1234","instance-id":"i-abcdef"}`,
+	}
+	if !ssrfSignalConfirmed(p, base, probeRealJSON, "aws_metadata") || !ssrfHighConfidenceMetadata(p, base, probeRealJSON, "aws_metadata") {
+		t.Fatal("real AWS metadata JSON response must remain confirmed")
+	}
+}
+
+func TestSSRFStrippedReflectionInstanceIdentityAndInternalMarkers(t *testing.T) {
+	base := httpclient.ResponseRecord{StatusCode: 200, Body: "normal page"}
+
+	// Stripped scheme reflection must not confirm SSRF
+	aws := payloadgen.Payload{Value: "http://169.254.169.254/latest/meta-data/ami-id", ExpectedSignal: "aws_metadata"}
+	stripped := httpclient.ResponseRecord{StatusCode: 200, Body: "route=169.254.169.254/latest/meta-data/ami-id"}
+	if ssrfSignalConfirmed(aws, base, stripped, "aws_metadata") {
+		t.Fatal("stripped-scheme URL reflection must not confirm SSRF")
+	}
+
+	// AWS instance-identity camelCase JSON document must confirm + HighConfidence
+	identityProbe := payloadgen.Payload{Value: "http://169.254.169.254/latest/dynamic/instance-identity/document", ExpectedSignal: "aws_metadata"}
+	identityJSON := httpclient.ResponseRecord{
+		StatusCode: 200,
+		Body:       `{"accountId":"123456789012","instanceId":"i-0abcdef1234567890","imageId":"ami-012345","availabilityZone":"eu-central-1a","region":"eu-central-1"}`,
+	}
+	if !ssrfSignalConfirmed(identityProbe, base, identityJSON, "aws_metadata") || !ssrfHighConfidenceMetadata(identityProbe, base, identityJSON, "aws_metadata") {
+		t.Fatal("AWS instance-identity JSON document must confirm at HighConfidence")
+	}
+
+	// Additional internal service markers
+	internal := payloadgen.Payload{Value: "http://127.0.0.1/", ExpectedSignal: "internal_ip"}
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"elasticsearch", `{"name":"node-1","cluster_name":"prod","cluster_uuid":"abc","tagline":"You Know, for Search"}`},
+		{"prometheus", "# HELP go_goroutines Number of goroutines.\n# TYPE go_goroutines gauge\ngo_goroutines 42\n"},
+		{"spring_actuator", `{"status":"UP","components":{"diskSpace":{"status":"UP"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if !ssrfSignalConfirmed(internal, base, httpclient.ResponseRecord{StatusCode: 200, Body: tc.body}, "internal_ip") {
+				t.Fatalf("expected internal_ip confirmation for %s marker body", tc.name)
+			}
+		})
+	}
+
+	// Localized Turkish HTTP 200 error page must not confirm internal_ip differential
+	trErr := httpclient.ResponseRecord{
+		StatusCode: 200,
+		Body:       "<html><body>Bu sayfayı görme yetkiniz bulunmamaktadır. Lütfen giriş yapınız.</body></html>",
+	}
+	if ssrfSignalConfirmed(internal, base, trErr, "internal_ip") {
+		t.Fatal("localized 200 authorization error page must not confirm internal_ip SSRF")
+	}
+}
+
 func TestSSRFRejectsHostnameOnlyAndGenericBodyDifferences(t *testing.T) {
 	tencent := payloadgen.Payload{Value: "http://metadata.tencentyun.com/latest/meta-data/", ExpectedSignal: "tencent_metadata"}
 	if ssrfSignalConfirmed(tencent, httpclient.ResponseRecord{Body: "clean"},

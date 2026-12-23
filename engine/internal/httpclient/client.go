@@ -98,10 +98,52 @@ type Client struct {
 	globalLimit, hostLimit, activeHTTP int
 	activeHosts                        map[string]int
 	trafficChanged                     chan struct{}
+	aimd                               *ratelimit.HostAIMDController
 	OnRequest                          func(err bool)
+	OnWAFObserved                      func(host string, status int, headers map[string]string, body string)
 	requestCount                       atomic.Int64
 	logicalProbes                      atomic.Int64
 	networkAttempts                    atomic.Int64
+}
+
+// RemainingBudget returns the remaining request budget when RequestBudget is
+// configured (> 0), or 0 when unbounded.
+func (c *Client) RemainingBudget() int {
+	if c == nil || c.cfg.RequestBudget <= 0 {
+		return 0
+	}
+	rem := c.cfg.RequestBudget - int(c.networkAttempts.Load())
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+func limiterHostFromOrigin(origin string) string {
+	u, err := url.Parse(origin)
+	if err == nil && u.Hostname() != "" {
+		return strings.ToLower(u.Hostname())
+	}
+	return strings.ToLower(strings.TrimSpace(origin))
+}
+
+func canonicalHostFromOrigin(origin string) string {
+	u, err := url.Parse(origin)
+	if err != nil || u.Hostname() == "" {
+		return strings.ToLower(strings.TrimSpace(origin))
+	}
+	hostname := strings.ToLower(u.Hostname())
+	port := strings.TrimSpace(u.Port())
+	if port != "" && !((strings.EqualFold(u.Scheme, "http") && port == "80") || (strings.EqualFold(u.Scheme, "https") && port == "443")) {
+		if strings.Contains(hostname, ":") {
+			return "[" + hostname + "]:" + port
+		}
+		return hostname + ":" + port
+	}
+	if strings.Contains(hostname, ":") {
+		return "[" + hostname + "]"
+	}
+	return hostname
 }
 
 func (c *Client) HTTPClient() *http.Client {
@@ -192,6 +234,7 @@ func New(cfg config.ScanConfig, scopeEngine *scope.Engine, limiter *ratelimit.Li
 		banProbeActive: make(map[string]bool),
 		browserDomains: make(map[string]struct{}),
 		globalLimit:    cfg.MaxConcurrency, hostLimit: cfg.PerHostConcurrency,
+		aimd: ratelimit.NewHostAIMDController(cfg.PerHostConcurrency, limiter),
 	}
 	for _, domain := range cfg.BrowserResourceDomains {
 		if domain = strings.ToLower(strings.TrimSpace(domain)); domain != "" {
@@ -390,6 +433,11 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, hea
 		}
 
 		if err != nil {
+			errMsg := strings.ToLower(err.Error())
+			if c.aimd != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, ErrHostDeferred) &&
+				!strings.Contains(errMsg, "budget") && !strings.Contains(errMsg, "scope") {
+				c.aimd.RecordOutcome(limiterHostFromOrigin(originKey(u)), time.Since(started), 0, true)
+			}
 			if errors.Is(err, ErrHostDeferred) || strings.Contains(err.Error(), "request budget exhausted") || isTimeoutErr(err) || !isSafeMethod(method) || attempt == 2 {
 				return RequestResponse{}, c.proxyError(err)
 			}
@@ -406,7 +454,7 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, hea
 		if resp.StatusCode == http.StatusTooManyRequests {
 			if !expectsRateLimitResponse(ctx) {
 				if c.limiter != nil {
-					c.limiter.SetWAFSlowDown(5.0)
+					c.limiter.SetHostWAFSlowDown(limiterHostFromOrigin(originKey(u)), 5.0)
 				}
 				// Many WAFs omit Retry-After. Treat the first unexpected 429 as a real
 				// host-pressure signal instead of letting queued workers continue.
@@ -421,7 +469,9 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, hea
 
 		if resp.StatusCode >= 520 && resp.StatusCode <= 527 {
 			c.recordHostBlock(originKey(u), 15*time.Second)
-			c.limiter.SetWAFSlowDown(3.0)
+			if c.limiter != nil {
+				c.limiter.SetHostWAFSlowDown(limiterHostFromOrigin(originKey(u)), 3.0)
+			}
 			if !isSafeMethod(method) || attempt == 2 || c.discoveryDeferred(ctx, originKey(u)) {
 				break
 			}
@@ -459,6 +509,9 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, hea
 	// A clean verification probe needs its own admission slot.
 	_ = resp.Body.Close()
 	wafBlocked := activeWAFBlockResponse(resp.StatusCode, resp.Header, string(respBody))
+	if c.OnWAFObserved != nil && (wafBlocked || resp.StatusCode == http.StatusTooManyRequests || strings.EqualFold(resp.Header.Get("cf-mitigated"), "challenge")) {
+		c.OnWAFObserved(canonicalHostFromOrigin(originKey(u)), resp.StatusCode, cloneHeaders(resp.Header), string(respBody))
+	}
 	if resp.StatusCode != http.StatusTooManyRequests && wafBlocked {
 		cooldown := retryAfterDuration(resp.Header.Get("Retry-After"), 30*time.Second)
 		if cooldown < 30*time.Second {
@@ -470,7 +523,7 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, hea
 			c.handleActiveWAFBlock(ctx, u, cooldown)
 		} else {
 			if c.limiter != nil {
-				c.limiter.SetWAFSlowDown(5.0)
+				c.limiter.SetHostWAFSlowDown(limiterHostFromOrigin(originKey(u)), 5.0)
 			}
 			c.recordHostBlock(originKey(u), cooldown)
 		}
@@ -480,7 +533,7 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, hea
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			if c.recordSuccessfulRequest(originKey(u), method, rawURL) && c.limiter != nil {
-				c.limiter.DecayWAFSlowDown(0.10)
+				c.limiter.DecayHostWAFSlowDown(limiterHostFromOrigin(originKey(u)), 0.10)
 			}
 		}
 	}
@@ -526,6 +579,9 @@ func (c *Client) do(ctx context.Context, method, rawURL string, body []byte, hea
 			Redirected:    redirected,
 			InitialStatus: initialStatus,
 		},
+	}
+	if c.aimd != nil && !expectsRateLimitResponse(ctx) {
+		c.aimd.RecordOutcome(limiterHostFromOrigin(originKey(u)), rr.Response.Duration, resp.StatusCode, false)
 	}
 	StampExchange(&rr)
 	if c.cfg.RedactionEnabled {
@@ -826,7 +882,7 @@ func (c *Client) handleActiveWAFBlock(ctx context.Context, u *url.URL, cooldown 
 	_, banned, err := c.probeHostClean(ctx, probeURL)
 	if err == nil && banned {
 		if c.limiter != nil {
-			c.limiter.SetWAFSlowDown(5.0)
+			c.limiter.SetHostWAFSlowDown(limiterHostFromOrigin(host), 5.0)
 		}
 		c.markIPBanned(host, cooldown)
 	}
@@ -860,6 +916,14 @@ func (c *Client) tryVerifyBanLifted(ctx context.Context, host string) (bool, err
 	}
 	_, banned, err := c.probeHostClean(ctx, probeURL)
 	if err != nil {
+		c.blockMu.Lock()
+		if c.blockedUntil == nil {
+			c.blockedUntil = make(map[string]time.Time)
+		}
+		if until := time.Now().Add(5 * time.Second); until.After(c.blockedUntil[host]) {
+			c.blockedUntil[host] = until
+		}
+		c.blockMu.Unlock()
 		return false, err
 	}
 	if banned {
@@ -868,7 +932,7 @@ func (c *Client) tryVerifyBanLifted(ctx context.Context, host string) (bool, err
 	}
 	c.clearHostBlocks(host)
 	if c.limiter != nil {
-		c.limiter.ResetWAFSlowDown()
+		c.limiter.StepDownHostWAFSlowDown(limiterHostFromOrigin(host), 0.5)
 	}
 	return true, nil
 }
@@ -946,21 +1010,36 @@ func activeWAFBlockResponse(status int, headers http.Header, body string) bool {
 	if status == http.StatusTooManyRequests {
 		return true
 	}
+	if strings.EqualFold(strings.TrimSpace(headers.Get("cf-mitigated")), "challenge") {
+		return true
+	}
 	lower := strings.ToLower(body)
 	for _, marker := range []string{
-		"web application firewall", "requested url was rejected",
-		"checking your browser", "attention required", "cf-browser-verification",
-		"incapsula_resource", "your support id is", "temporarily rate limited", "captcha challenge",
+		"cf-browser-verification", "_cf_chl_opt",
+		"incapsula_resource", "your support id is",
+		"generated by wordfence", "access denied - sucuri website firewall",
 	} {
 		if strings.Contains(lower, marker) {
 			return true
 		}
 	}
-	if status >= 400 {
-		for _, marker := range []string{"request blocked", "rate limit exceeded", "too many requests"} {
+	if status >= 400 || status == http.StatusAccepted {
+		for _, marker := range []string{
+			"web application firewall", "requested url was rejected",
+			"checking your browser", "attention required",
+			"temporarily rate limited", "captcha challenge",
+			"request blocked", "rate limit exceeded", "too many requests",
+			"just a moment...", "mod_security", "reference #18.",
+		} {
 			if strings.Contains(lower, marker) {
 				return true
 			}
+		}
+		if status == http.StatusNotAcceptable && strings.Contains(lower, "not acceptable") {
+			return true
+		}
+		if errType := strings.ToLower(headers.Get("x-amzn-errortype")); strings.Contains(errType, "waf") || strings.Contains(errType, "accessdenied") {
+			return true
 		}
 	}
 	if status == http.StatusForbidden {

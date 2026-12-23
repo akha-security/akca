@@ -9,7 +9,15 @@ import (
 // runJSDiscoveredCrawlPhase crawls API/endpoint URLs extracted from JavaScript
 // bundles so authenticated and linked APIs enter the endpoint graph.
 func (e *Engine) runJSDiscoveredCrawlPhase(ctx context.Context) (phaseErr error) {
-	limit := e.session.Config.EffectiveMaxPages()
+	maxPages := e.session.Config.EffectiveMaxPages()
+	if maxPages > 300 {
+		maxPages = 300
+	}
+	reqBudget := e.session.Config.EffectiveCrawlerBudget()
+	if reqBudget > 300 {
+		reqBudget = 300
+	}
+	limit := maxPages
 	jsEps, err := e.db.ListPendingJSDiscoveredAPIEndpoints(e.session.ID, limit)
 	if err != nil || len(jsEps) == 0 {
 		return err
@@ -46,8 +54,8 @@ func (e *Engine) runJSDiscoveredCrawlPhase(ctx context.Context) (phaseErr error)
 	}()
 	budget := crawler.Budget{
 		MaxDepth:      e.session.Config.MaxDepth,
-		MaxPages:      e.session.Config.EffectiveMaxPages(),
-		RequestBudget: e.session.Config.EffectiveCrawlerBudget(),
+		MaxPages:      maxPages,
+		RequestBudget: reqBudget,
 		TimeBudget:    e.session.Config.TimeBudget,
 	}
 	return c.CrawlEndpointSeeds(ctx, seeds, budget)

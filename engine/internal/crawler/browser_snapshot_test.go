@@ -23,3 +23,19 @@ document.body.innerHTML = "done";
 		t.Fatalf("browser instrumentation incomplete: %+v", snapshot)
 	}
 }
+
+func TestBuildBrowserSnapshotExtractsSPARoutes(t *testing.T) {
+	dom := `<nav>
+		<button routerlink="/admin/users">Users</button>
+		<div data-route="/billing/invoices">Invoices</div>
+		<a data-nav="#/reports/daily">Daily</a>
+	</nav>`
+	snapshot := BuildBrowserSnapshot("https://example.com/app", dom, nil)
+	got := map[string]bool{}
+	for _, r := range snapshot.SPARoutes {
+		got[r] = true
+	}
+	if !got["https://example.com/admin/users"] || !got["https://example.com/billing/invoices"] {
+		t.Fatalf("expected resolved SPA route attributes in snapshot.SPARoutes, got %+v", snapshot.SPARoutes)
+	}
+}

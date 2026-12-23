@@ -24,7 +24,17 @@ func (db *DB) SaveWAFLearningProfile(domain string, profile interface{}) error {
 	if err != nil {
 		return err
 	}
-	_, err = db.conn.Exec(`INSERT INTO waf_learning_profiles (domain, profile_json) VALUES (?, ?)`, domain, b)
+	res, err := db.execWrite(`
+UPDATE waf_learning_profiles SET profile_json = ?, updated_at = datetime('now')
+WHERE id = (SELECT id FROM waf_learning_profiles WHERE domain = ? ORDER BY id DESC LIMIT 1)`,
+		string(b), domain)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
+	_, err = db.execWrite(`INSERT INTO waf_learning_profiles (domain, profile_json) VALUES (?, ?)`, domain, b)
 	return err
 }
 

@@ -130,6 +130,29 @@ func (g *Graph) FindByURL(rawURL, identity string) (Node, bool) {
 	return newest, found
 }
 
+// Stats returns the current in-memory node and edge counts in the state graph.
+func (g *Graph) Stats() (nodes, edges int) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return len(g.nodes), len(g.edges)
+}
+
+// ListTransitions returns all recorded state transitions for scanID sorted by ID.
+func (g *Graph) ListTransitions(scanID string) []Edge {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	var out []Edge
+	for _, edge := range g.edges {
+		if scanID == "" || edge.ScanID == scanID {
+			out = append(out, edge)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
 var volatileHTMLRE = regexp.MustCompile(`(?is)(nonce|csrf|xsrf|request[-_]?id|trace[-_]?id)\s*=\s*["'][^"']+["']`)
 
 func DOMFingerprint(html string) string {

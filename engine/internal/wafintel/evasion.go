@@ -58,6 +58,21 @@ var vendorStrategies = map[string][]Strategy{
 	"fortinet": {
 		{ID: "forti_json_unicode", Vendor: "Fortinet", Name: "json_unicode", Encodings: []string{"json_unicode"}, Protocol: []string{"content_type_swap"}, Description: "JSON unicode escaping"},
 	},
+	"wallarm": {
+		{ID: "wallarm_url_double", Vendor: "Wallarm", Name: "double_url", Encodings: []string{"double_url"}, Protocol: []string{}, Description: "Double URL encoding"},
+	},
+	"barracuda": {
+		{ID: "barracuda_url_mixed", Vendor: "Barracuda", Name: "mixed_url", Encodings: []string{"url", "mixed"}, Protocol: []string{}, Description: "Mixed encoding with URL safety"},
+	},
+	"reblaze": {
+		{ID: "reblaze_selective_url", Vendor: "Reblaze", Name: "selective_url", Encodings: []string{"selective_url"}, Protocol: []string{}, Description: "Selective delimiter encoding"},
+	},
+	"litespeed": {
+		{ID: "litespeed_tab_url", Vendor: "LiteSpeed", Name: "tab_whitespace", Encodings: []string{"tab_whitespace", "url"}, Protocol: []string{}, Description: "Tab whitespace and URL encoding"},
+	},
+	"wordfence": {
+		{ID: "wordfence_comment_url", Vendor: "Wordfence", Name: "comment_split", Encodings: []string{"url"}, Protocol: []string{"comment_injection"}, Description: "Comment splitting with URL encoding"},
+	},
 }
 
 type LearningProfile struct {
@@ -98,10 +113,25 @@ func RecordCharResult(learn LearningProfile, charToken string, allowed bool) Lea
 	}
 	if allowed {
 		learn.AllowedChars = appendUniqueString(learn.AllowedChars, charToken)
+		learn.BlockedChars = removeString(learn.BlockedChars, charToken)
 	} else {
 		learn.BlockedChars = appendUniqueString(learn.BlockedChars, charToken)
+		learn.AllowedChars = removeString(learn.AllowedChars, charToken)
 	}
 	return learn
+}
+
+func removeString(list []string, target string) []string {
+	if len(list) == 0 {
+		return list
+	}
+	out := make([]string, 0, len(list))
+	for _, s := range list {
+		if s != target {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func appendUniqueString(list []string, item string) []string {
@@ -387,6 +417,32 @@ func unicodeEscape(s string) string {
 		}
 	}
 	return b.String()
+}
+
+func unicodeEscapeAll(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		b.WriteString(fmt.Sprintf("\\u%04x", r))
+	}
+	return b.String()
+}
+
+func strategySamplePayload(strategy Strategy) string {
+	switch strategy.ID {
+	case "f5_tab_whitespace", "sucuri_comment_mutate", "modsec_comment_split", "wordfence_comment_url":
+		return `' OR 1=1 --`
+	case "forti_json_unicode":
+		return `{"x":"<script>alert(1)</script>"}`
+	default:
+		return `<script>alert(1)</script>`
+	}
+}
+
+func strategyMutatesMeaningfully(sample, mutated string, strategy Strategy) bool {
+	if mutated != "" && mutated != sample {
+		return true
+	}
+	return len(strategy.Protocol) > 0
 }
 
 func hexByte(b byte) []byte {

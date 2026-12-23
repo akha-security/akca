@@ -261,8 +261,37 @@ func rankForTech(pl Payload, tech TechHints) Payload {
 	return pl
 }
 
+func blockedCharSymbol(token string) string {
+	switch token {
+	case "single_quote":
+		return "'"
+	case "double_quote":
+		return `"`
+	case "angle_bracket":
+		return "<"
+	case "semicolon":
+		return ";"
+	case "pipe":
+		return "|"
+	default:
+		return ""
+	}
+}
+
 func rankForWAFLearning(pl Payload, waf WAFHints) Payload {
+	// If an unencoded payload contains characters known to be blocked by the WAF
+	// in raw form, deprioritize it before adapted variants are considered.
 	if !pl.WAFAdapted {
+		if len(waf.BlockedChars) > 0 && (pl.Encoding == "none" || pl.Encoding == "") {
+			for _, bc := range waf.BlockedChars {
+				rawChar := blockedCharSymbol(bc)
+				if rawChar != "" && strings.Contains(pl.Value, rawChar) {
+					pl.Priority -= 15
+					pl.SelectionReason += "; deprioritized due to WAF blocked character (" + bc + ")"
+				}
+			}
+		}
+		pl.Priority = clampPriority(pl.Priority)
 		return pl
 	}
 	if observed := tomographyURLTechnique(waf, pl.TransportEncoding); observed != "" &&
@@ -270,26 +299,10 @@ func rankForWAFLearning(pl Payload, waf WAFHints) Payload {
 		pl.Priority += 16
 		pl.SelectionReason += "; matched observed query decode depth"
 	}
-	// If a payload contains characters known to be blocked by the WAF in raw form,
-	// and this payload is NOT encoded to conceal them, penalize it.
-	// If it encodes them safely, boost it.
 	if len(waf.BlockedChars) > 0 {
 		for _, bc := range waf.BlockedChars {
-			rawChar := ""
-			switch bc {
-			case "single_quote":
-				rawChar = "'"
-			case "double_quote":
-				rawChar = `"`
-			case "angle_bracket":
-				rawChar = "<"
-			case "semicolon":
-				rawChar = ";"
-			case "pipe":
-				rawChar = "|"
-			}
+			rawChar := blockedCharSymbol(bc)
 			if rawChar != "" && strings.Contains(pl.Value, rawChar) {
-				// Contains raw blocked character without encoding
 				if pl.Encoding == "none" || pl.Encoding == "" {
 					pl.Priority -= 15
 					pl.SelectionReason += "; deprioritized due to WAF blocked character (" + bc + ")"
@@ -1089,6 +1102,10 @@ func adjustWAFForTransport(original, transformed, encoding, location string) (st
 		return wafintel.ApplyEncoding(original, "url"), "double_url"
 	case "unicode_url":
 		return wafintel.ApplyEncoding(original, "unicode"), "unicode_url"
+	case "selective_url":
+		// Query/form/path builders URL-encode on the wire; keeping original
+		// prevents %27 -> %2527 double encoding on transport.
+		return original, encoding
 	default:
 		if depth, ok := urlDepthFromTechnique(encoding); ok {
 			if transportEncodes {
@@ -1430,7 +1447,7 @@ func applyLearning(payloads []Payload, learn LearningProfile) []Payload {
 		key := strings.ToLower(p.SemanticKey)
 		legacyKey := strings.ToLower(legacySemanticKey(p))
 		if !p.IsControl && !p.IsNegativeControl &&
-			(blocked[family] || blocked[key] || blocked[legacyKey]) {
+			(blocked[key] || blocked[legacyKey] || (!p.WAFAdapted && blocked[family])) {
 			continue
 		}
 		if noisy[family] || noisy[key] || noisy[legacyKey] {

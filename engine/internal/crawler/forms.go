@@ -17,6 +17,13 @@ func extractForms(baseURL, rawHTML string) []DiscoveredEndpoint {
 	if err != nil {
 		return nil
 	}
+	return extractFormsFromDoc(baseURL, doc)
+}
+
+func extractFormsFromDoc(baseURL string, doc *html.Node) []DiscoveredEndpoint {
+	if doc == nil {
+		return nil
+	}
 	var out []DiscoveredEndpoint
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {

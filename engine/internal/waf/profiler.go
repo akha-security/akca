@@ -10,6 +10,7 @@ import (
 	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/models"
 	"github.com/akha-security/akca/engine/internal/ratelimit"
+	"github.com/akha-security/akca/engine/internal/urlutil"
 )
 
 type signature struct {
@@ -27,6 +28,7 @@ var headerSignatures = []signature{
 	{Vendor: "Akamai", Header: "server", Value: "akamaighost"},
 	{Vendor: "AWS WAF", Header: "x-amzn-requestid", Value: ""},
 	{Vendor: "AWS WAF", Header: "x-amz-cf-id", Value: ""},
+	{Vendor: "AWS WAF", Header: "x-amzn-waf-action", Value: ""},
 	{Vendor: "ModSecurity", Header: "server", Value: "mod_security"},
 	{Vendor: "Fastly", Header: "x-fastly-request-id", Value: ""},
 	{Vendor: "Sucuri", Header: "x-sucuri-id", Value: ""},
@@ -41,11 +43,25 @@ var headerSignatures = []signature{
 	{Vendor: "Wallarm", Header: "x-wallarm-node", Value: ""},
 	{Vendor: "Barracuda", Header: "server", Value: "barracuda"},
 	{Vendor: "Reblaze", Header: "server", Value: "reblaze"},
-	{Vendor: "Reblaze", Header: "rbzid", Value: ""},
 	{Vendor: "LiteSpeed", Header: "server", Value: "litespeed"},
 	{Vendor: "LiteSpeed", Header: "x-ls-", Value: ""},
 	{Vendor: "LiteSpeed", Header: "x-litespeed-", Value: ""},
-	{Vendor: "Wordfence", Header: "wfwaf-authcookie", Value: ""},
+}
+
+var cookieSignatures = []struct {
+	Vendor string
+	Prefix string
+}{
+	{Vendor: "Cloudflare", Prefix: "__cf_bm="},
+	{Vendor: "Cloudflare", Prefix: "cf_clearance="},
+	{Vendor: "Akamai", Prefix: "ak_bmsc="},
+	{Vendor: "Akamai", Prefix: "_abck="},
+	{Vendor: "AWS WAF", Prefix: "aws-waf-token="},
+	{Vendor: "Imperva", Prefix: "visid_incap_"},
+	{Vendor: "Imperva", Prefix: "incap_ses_"},
+	{Vendor: "Reblaze", Prefix: "rbzid="},
+	{Vendor: "Wordfence", Prefix: "wfwaf-authcookie"},
+	{Vendor: "F5 BIG-IP", Prefix: "ts01"},
 }
 
 var bodySignatures = []signature{
@@ -74,6 +90,20 @@ func NewProfiler(client *httpclient.Client) *Profiler {
 	return &Profiler{client: client}
 }
 
+// ObserveResponse updates a WAFProfile passively from any HTTP response without
+// issuing extra network probes.
+func ObserveResponse(profile *models.WAFProfile, headers map[string]string, body string, status int) {
+	if profile == nil {
+		return
+	}
+	if status > 0 {
+		profile.StatusPatterns = append(profile.StatusPatterns, status)
+	}
+	(&Profiler{}).applyResponse(profile, headers, body, status)
+	profile.Confidence = confidenceScore(*profile)
+	profile.CautiousModeRecommended = profile.Vendor != "" || profile.ChallengePageDetected || profile.RateLimitDetected
+}
+
 // Profile performs baseline probes and classifies WAF/CDN behavior from responses.
 func (p *Profiler) Profile(ctx context.Context, targetURL string) (models.WAFProfile, error) {
 	profile := models.WAFProfile{
@@ -88,14 +118,20 @@ func (p *Profiler) Profile(ctx context.Context, targetURL string) (models.WAFPro
 	profile.StatusPatterns = append(profile.StatusPatterns, rr.Response.StatusCode)
 	p.applyResponse(&profile, rr.Response.Headers, rr.Response.Body, rr.Response.StatusCode)
 
-	// Baseline probe with harmless canary path.
-	probeURL := strings.TrimRight(targetURL, "/") + "/akca-waf-probe-" + fmt.Sprintf("%d", time.Now().UnixNano())
-	probeRR, probeErr := p.client.Do(ctx, http.MethodGet, probeURL, nil, nil)
-	if probeErr == nil {
-		profile.StatusPatterns = append(profile.StatusPatterns, probeRR.Response.StatusCode)
-		p.applyResponse(&profile, probeRR.Response.Headers, probeRR.Response.Body, probeRR.Response.StatusCode)
-		if probeRR.Response.StatusCode == http.StatusTooManyRequests {
-			profile.RateLimitDetected = true
+	// Baseline probe with harmless canary path only when the root response did
+	// not already fingerprint a WAF/challenge or rate limit (which parks the
+	// host in httpclient's circuit breaker).
+	shouldProbeCanary := profile.Vendor == "" && !profile.ChallengePageDetected && !profile.RateLimitDetected &&
+		rr.Response.StatusCode != http.StatusTooManyRequests
+	if shouldProbeCanary {
+		probeURL := strings.TrimRight(targetURL, "/") + "/akca-waf-probe-" + fmt.Sprintf("%d", time.Now().UnixNano())
+		probeRR, probeErr := p.client.Do(ctx, http.MethodGet, probeURL, nil, nil)
+		if probeErr == nil {
+			profile.StatusPatterns = append(profile.StatusPatterns, probeRR.Response.StatusCode)
+			p.applyResponse(&profile, probeRR.Response.Headers, probeRR.Response.Body, probeRR.Response.StatusCode)
+			if probeRR.Response.StatusCode == http.StatusTooManyRequests {
+				profile.RateLimitDetected = true
+			}
 		}
 	}
 
@@ -131,14 +167,42 @@ func (p *Profiler) applyResponse(profile *models.WAFProfile, headers map[string]
 	}
 
 	for _, sig := range bodySignatures {
-		if strings.Contains(lowerBody, strings.ToLower(sig.Body)) {
-			setVendor(profile, sig.Vendor)
+		lowerSig := strings.ToLower(sig.Body)
+		if (lowerSig == "akamai" || lowerSig == "not acceptable" || lowerSig == "request blocked" || lowerSig == "just a moment...") &&
+			status > 0 && status < 400 && status != http.StatusAccepted {
+			continue
+		}
+		if strings.Contains(lowerBody, lowerSig) {
+			if status >= 400 && isCDNOnlyVendor(profile.Vendor) {
+				profile.Vendor = sig.Vendor
+			} else {
+				setVendor(profile, sig.Vendor)
+			}
 			profile.BodySignatures = appendUnique(profile.BodySignatures, sig.Body)
 		}
 	}
 
-	if status == http.StatusForbidden || status == http.StatusServiceUnavailable {
-		profile.ChallengePageDetected = profile.ChallengePageDetected || strings.Contains(lowerBody, "challenge") || strings.Contains(lowerBody, "captcha")
+	if setCookie := normalized["set-cookie"]; setCookie != "" {
+		lowerCookie := strings.ToLower(setCookie)
+		for _, cs := range cookieSignatures {
+			if strings.Contains(lowerCookie, cs.Prefix) {
+				setVendor(profile, cs.Vendor)
+				profile.HeaderSignatures = appendUnique(profile.HeaderSignatures, "set-cookie:"+cs.Prefix)
+			}
+		}
+	}
+
+	awsAction := strings.ToLower(strings.TrimSpace(normalized["x-amzn-waf-action"]))
+	if status == http.StatusForbidden || status == http.StatusServiceUnavailable || status == http.StatusAccepted ||
+		strings.EqualFold(strings.TrimSpace(normalized["cf-mitigated"]), "challenge") ||
+		awsAction == "challenge" || awsAction == "captcha" ||
+		isExplicitInterstitialChallenge(lowerBody, normalized) {
+		if strings.Contains(lowerBody, "challenge") || strings.Contains(lowerBody, "captcha") ||
+			strings.EqualFold(strings.TrimSpace(normalized["cf-mitigated"]), "challenge") ||
+			awsAction == "challenge" || awsAction == "captcha" ||
+			isExplicitInterstitialChallenge(lowerBody, normalized) {
+			profile.ChallengePageDetected = true
+		}
 	}
 	if status == http.StatusTooManyRequests {
 		profile.RateLimitDetected = true
@@ -166,6 +230,25 @@ func setVendor(profile *models.WAFProfile, vendor string) {
 	if profile.Vendor == "" {
 		profile.Vendor = vendor
 	}
+}
+
+func isCDNOnlyVendor(vendor string) bool {
+	switch vendor {
+	case "AWS WAF", "Fastly", "LiteSpeed":
+		return true
+	default:
+		return false
+	}
+}
+
+func isExplicitInterstitialChallenge(lowerBody string, headers map[string]string) bool {
+	if strings.Contains(lowerBody, "cf-browser-verification") ||
+		strings.Contains(lowerBody, "_cf_chl_opt") ||
+		strings.Contains(lowerBody, "incapsula_resource") {
+		return true
+	}
+	_, hasCF := headers["cf-ray"]
+	return hasCF && strings.Contains(lowerBody, "just a moment...")
 }
 
 func confidenceScore(p models.WAFProfile) float64 {
@@ -206,11 +289,7 @@ func appendUnique(items []string, item string) []string {
 }
 
 func hostFromURL(raw string) string {
-	parts := strings.Split(strings.TrimPrefix(strings.TrimPrefix(raw, "https://"), "http://"), "/")
-	if len(parts) == 0 {
-		return raw
-	}
-	return parts[0]
+	return urlutil.CanonicalHost(raw)
 }
 
 // ApplyCautiousMode temporarily throttles the rate limiter when WAF/CDN active defenses are detected,

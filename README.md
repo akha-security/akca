@@ -8,10 +8,14 @@
 
 <p align="center">
   <a href="https://github.com/akha-security/akca/actions/workflows/ci.yml"><img src="https://github.com/akha-security/akca/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/akha-security/akca/releases/tag/v0.3.6"><img src="https://img.shields.io/badge/version-v0.3.6-8b5cf6" alt="Version v0.3.6"></a>
+  <a href="https://github.com/akha-security/akca/releases/tag/v0.3.7"><img src="https://img.shields.io/badge/version-v0.3.7-8b5cf6" alt="Version v0.3.7"></a>
   <a href="https://akha-security.github.io/"><img src="https://img.shields.io/badge/docs-akha--security.github.io-0ea5e9" alt="Documentation"></a>
   <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.25%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.25 or newer"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache License 2.0"></a>
+</p>
+
+<p align="center">
+  <a href="https://trendshift.io/repositories/256671?utm_source=trendshift-badge&amp;utm_medium=badge&amp;utm_campaign=badge-trendshift-256671" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/256671/daily?language=Go" alt="akha-security%2Fakca | Trendshift" width="250" height="55"/></a>
 </p>
 
 <p align="center">

@@ -7,12 +7,15 @@ import (
 var loginPaths = []string{
 	"/login", "/signin", "/auth/login", "/api/auth/login",
 	"/users/sign_in", "/oauth/login", "/sso",
+	"/giris", "/giris-yap", "/oturum", "/account/login", "/auth/signin",
 }
 
 var expiredJSONKeywords = []string{
 	"token_expired", "session_expired", "token is expired",
 	"jwt expired", "invalid_token", "unauthenticated",
 	"session timed out", "signature has expired",
+	"oturumunuz sona erdi", "oturum süresi doldu",
+	"login required", "authentication required",
 }
 
 // DetectSessionLoss inspects HTTP response status, headers, and body for indicators of session loss.
@@ -44,6 +47,14 @@ func DetectSessionLoss(statusCode int, headers map[string]string, body string) (
 				return true, ReasonTokenExpired
 			}
 		}
+	}
+
+	// 4. GraphQL UNAUTHENTICATED errors returned with HTTP 200
+	if statusCode == 200 && strings.Contains(bodyLower, `"errors"`) &&
+		(strings.Contains(bodyLower, `"code":"unauthenticated"`) ||
+			strings.Contains(bodyLower, `"code": "unauthenticated"`) ||
+			(strings.Contains(bodyLower, `"extensions"`) && strings.Contains(bodyLower, `"unauthenticated"`))) {
+		return true, ReasonTokenExpired
 	}
 
 	return false, ""

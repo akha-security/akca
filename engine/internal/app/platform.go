@@ -324,7 +324,19 @@ func (e *Engine) finalizePlatform(scanID string) {
 		return
 	}
 	if e.session.Config.EnableFindingCorrelation {
-		_, _ = e.platform.correlation.Run(scanID)
+		if groups, err := e.platform.correlation.Run(scanID); err == nil && len(groups) > 0 {
+			chains := 0
+			for _, g := range groups {
+				if g.ChainType != "" {
+					chains++
+				}
+			}
+			_ = e.Emit("correlation_summary", "Finding correlation and chaining completed", map[string]interface{}{
+				"scan_id": scanID,
+				"groups":  len(groups),
+				"chains":  chains,
+			})
+		}
 	}
 	if e.session.Config.EnableHealthMonitoring {
 		oastStatus := "disabled"

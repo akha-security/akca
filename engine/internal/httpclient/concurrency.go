@@ -8,6 +8,9 @@ import (
 
 func (c *Client) ApplyTrafficBudget(globalRate, hostRate float64, globalLimit, hostLimit int) {
 	c.limiter.SetRates(globalRate, hostRate)
+	if c.aimd != nil {
+		c.aimd.SetMaxConcurrency(hostLimit)
+	}
 	c.trafficMu.Lock()
 	defer c.trafficMu.Unlock()
 	c.globalLimit, c.hostLimit = globalLimit, hostLimit
@@ -23,7 +26,11 @@ func (c *Client) acquireHTTP(ctx context.Context, host string) (func(), error) {
 			return nil, err
 		}
 		c.trafficMu.Lock()
-		if (c.globalLimit <= 0 || c.activeHTTP < c.globalLimit) && (c.hostLimit <= 0 || c.activeHosts[host] < c.hostLimit) {
+		effHostLimit := c.hostLimit
+		if c.aimd != nil && effHostLimit > 1 {
+			effHostLimit = c.aimd.EffectiveHostConcurrency(limiterHostFromOrigin(host), effHostLimit)
+		}
+		if (c.globalLimit <= 0 || c.activeHTTP < c.globalLimit) && (effHostLimit <= 0 || c.activeHosts[host] < effHostLimit) {
 			if c.activeHosts == nil {
 				c.activeHosts = map[string]int{}
 			}

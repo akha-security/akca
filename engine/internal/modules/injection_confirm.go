@@ -2,7 +2,6 @@ package modules
 
 import (
 	"html"
-	"net/url"
 	"regexp"
 	"strings"
 
@@ -70,15 +69,68 @@ func reflectionDecodeVariants(value string) []string {
 			if decoded := html.UnescapeString(normalized); decoded != normalized {
 				queue = append(queue, decoded)
 			}
-			if decoded, err := url.QueryUnescape(normalized); err == nil && decoded != normalized {
-				queue = append(queue, decoded)
+			if pathDecoded := tolerantPercentUnescape(normalized, false); pathDecoded != normalized {
+				queue = append(queue, pathDecoded)
 			}
-			if decoded, err := url.PathUnescape(normalized); err == nil && decoded != normalized {
-				queue = append(queue, decoded)
+			if strings.ContainsRune(normalized, '+') {
+				if queryDecoded := tolerantPercentUnescape(normalized, true); queryDecoded != normalized {
+					queue = append(queue, queryDecoded)
+				}
 			}
 		}
 	}
 	return variants
+}
+
+func tolerantPercentUnescape(s string, plusAsSpace bool) string {
+	if !strings.ContainsRune(s, '%') && (!plusAsSpace || !strings.ContainsRune(s, '+')) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	changed := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '%':
+			if i+2 < len(s) {
+				if hi, ok1 := fromHexByte(s[i+1]); ok1 {
+					if lo, ok2 := fromHexByte(s[i+2]); ok2 {
+						b.WriteByte((hi << 4) | lo)
+						i += 2
+						changed = true
+						continue
+					}
+				}
+			}
+			b.WriteByte('%')
+		case '+':
+			if plusAsSpace {
+				b.WriteByte(' ')
+				changed = true
+			} else {
+				b.WriteByte('+')
+			}
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
+
+func fromHexByte(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func sqliSignalConfirmed(p payloadgen.Payload, body, baseline, signal string) bool {

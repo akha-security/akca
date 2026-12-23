@@ -46,42 +46,54 @@ type HTTPDoer interface {
 }
 
 type Crawler struct {
-	mu                sync.Mutex
-	scanID            string
-	cfg               config.ScanConfig
-	client            HTTPDoer
-	scope             *scope.Engine
-	db                *storage.DB
-	q                 *queue.RequestQueue
-	seen              map[string]struct{}
-	recorded          map[string]struct{}
-	runtimeSeen       map[string]struct{}
-	secretsSeen       map[string]struct{}
-	queryVariants     map[string]map[string]struct{}
-	linkedHostsSeen   map[string]struct{}
-	browserBlocked    map[string]struct{}
-	seeds             []string
-	emit              EventSink
-	browser           BrowserFetcher
-	pagesVisited      int
-	contentPages      int
-	rejectedPages     int
-	networkErrors     int
-	networkErrorKinds map[string]int
-	requestsMade      int
-	discovered        int
-	runtimeFound      int
-	browserAttempts   int
-	browserRecovered  int
-	failures          int
-	startedAt         time.Time
-	eventBatch        []map[string]interface{}
-	stateGraph        *stategraph.Graph
-	seedRequestsOnly  bool
-	progressPhase     string
-	origins           map[string]*originCoverage
-	redirectOrigins   map[string]string
-	omissions         map[string]int
+	mu                     sync.Mutex
+	scanID                 string
+	cfg                    config.ScanConfig
+	client                 HTTPDoer
+	scope                  *scope.Engine
+	db                     *storage.DB
+	q                      *queue.RequestQueue
+	seen                   map[string]struct{}
+	recorded               map[string]struct{}
+	runtimeSeen            map[string]struct{}
+	secretsSeen            map[string]struct{}
+	queryVariants          map[string]map[string]struct{}
+	pathQueryCounts        map[string]int
+	pathQueryKeys          map[string]map[string]struct{}
+	pathPatternCounts      map[string]int
+	staticDirsByOrigin     map[string]int
+	sitemapFilesCrawled    int
+	sitemapURLsAccepted    int
+	browserRendersByOrigin map[string]int
+	browserRenderedRoutes  map[string]int
+	browserDeniedByOrigin  map[string]int
+	originSeedFP           map[string]string
+	originBodyFPCount      map[string]map[string]int
+	originSoft404          map[string]*soft404Profile
+	linkedHostsSeen        map[string]struct{}
+	browserBlocked         map[string]struct{}
+	seeds                  []string
+	emit                   EventSink
+	browser                BrowserFetcher
+	pagesVisited           int
+	contentPages           int
+	rejectedPages          int
+	networkErrors          int
+	networkErrorKinds      map[string]int
+	requestsMade           int
+	discovered             int
+	runtimeFound           int
+	browserAttempts        int
+	browserRecovered       int
+	failures               int
+	startedAt              time.Time
+	eventBatch             []map[string]interface{}
+	stateGraph             *stategraph.Graph
+	seedRequestsOnly       bool
+	progressPhase          string
+	origins                map[string]*originCoverage
+	redirectOrigins        map[string]string
+	omissions              map[string]int
 }
 
 func New(scanID string, cfg config.ScanConfig, client HTTPDoer, scopeEngine *scope.Engine, db *storage.DB, emit EventSink) *Crawler {
@@ -100,23 +112,33 @@ func New(scanID string, cfg config.ScanConfig, client HTTPDoer, scopeEngine *sco
 		}
 	}
 	return &Crawler{
-		scanID:            scanID,
-		cfg:               cfg,
-		client:            client,
-		scope:             scopeEngine,
-		db:                db,
-		q:                 queue.NewRequestQueue(),
-		seen:              make(map[string]struct{}),
-		recorded:          make(map[string]struct{}),
-		runtimeSeen:       make(map[string]struct{}),
-		secretsSeen:       make(map[string]struct{}),
-		queryVariants:     make(map[string]map[string]struct{}),
-		linkedHostsSeen:   linked,
-		browserBlocked:    make(map[string]struct{}),
-		networkErrorKinds: make(map[string]int),
-		emit:              emit,
-		stateGraph:        stategraph.New(db),
-		progressPhase:     "crawling",
+		scanID:                 scanID,
+		cfg:                    cfg,
+		client:                 client,
+		scope:                  scopeEngine,
+		db:                     db,
+		q:                      queue.NewRequestQueue(),
+		seen:                   make(map[string]struct{}),
+		recorded:               make(map[string]struct{}),
+		runtimeSeen:            make(map[string]struct{}),
+		secretsSeen:            make(map[string]struct{}),
+		queryVariants:          make(map[string]map[string]struct{}),
+		pathQueryCounts:        make(map[string]int),
+		pathQueryKeys:          make(map[string]map[string]struct{}),
+		pathPatternCounts:      make(map[string]int),
+		staticDirsByOrigin:     make(map[string]int),
+		browserRendersByOrigin: make(map[string]int),
+		browserRenderedRoutes:  make(map[string]int),
+		browserDeniedByOrigin:  make(map[string]int),
+		originSeedFP:           make(map[string]string),
+		originBodyFPCount:      make(map[string]map[string]int),
+		originSoft404:          make(map[string]*soft404Profile),
+		linkedHostsSeen:        linked,
+		browserBlocked:         make(map[string]struct{}),
+		networkErrorKinds:      make(map[string]int),
+		emit:                   emit,
+		stateGraph:             stategraph.New(db),
+		progressPhase:          "crawling",
 	}
 }
 
@@ -230,6 +252,18 @@ func (c *Crawler) Crawl(ctx context.Context, seeds []string) (resultErr error) {
 	c.failures = 0
 	c.eventBatch = nil
 	c.browserBlocked = make(map[string]struct{})
+	c.pathQueryCounts = make(map[string]int)
+	c.pathQueryKeys = make(map[string]map[string]struct{})
+	c.pathPatternCounts = make(map[string]int)
+	c.staticDirsByOrigin = make(map[string]int)
+	c.sitemapFilesCrawled = 0
+	c.sitemapURLsAccepted = 0
+	c.browserRendersByOrigin = make(map[string]int)
+	c.browserRenderedRoutes = make(map[string]int)
+	c.browserDeniedByOrigin = make(map[string]int)
+	c.originSeedFP = make(map[string]string)
+	c.originBodyFPCount = make(map[string]map[string]int)
+	c.originSoft404 = make(map[string]*soft404Profile)
 	c.mu.Unlock()
 	c.initOriginCoverage(seeds)
 	defer func() {
@@ -462,6 +496,7 @@ func (c *Crawler) runWorkers(ctx context.Context, budget Budget) {
 	progressWG.Add(1)
 	go func() {
 		defer progressWG.Done()
+		defer func() { _ = recover() }()
 		t := time.NewTicker(750 * time.Millisecond)
 		defer t.Stop()
 		for {
@@ -515,7 +550,7 @@ func (c *Crawler) runWorkers(ctx context.Context, budget Budget) {
 				item, ok := c.q.Dequeue()
 				if ok {
 					if !c.reserveRequest(budget) {
-						c.q.Enqueue(item)
+						c.q.Requeue(item)
 						finish()
 						workMu.Unlock()
 						continue
@@ -637,7 +672,7 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 	}
 
 	if !requestReserved && !c.reserveRequest(budget) {
-		c.q.Enqueue(item)
+		c.q.Requeue(item)
 		return nil
 	}
 	if c.seedRequestsOnly {
@@ -842,72 +877,111 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 		return nil
 	}
 	lowerCT := strings.ToLower(contentType)
-	lowerBody := strings.ToLower(body)
-	isHTML := responseUsable && (strings.Contains(lowerCT, "html") ||
-		strings.Contains(lowerCT, "xhtml") || strings.Contains(lowerCT, "xml") ||
-		strings.Contains(lowerCT, "text/") || lowerCT == "" ||
-		strings.Contains(lowerBody, "<html") || strings.Contains(lowerBody, "<!doctype") ||
-		strings.Contains(lowerBody, "<body") || strings.Contains(lowerBody, "<head") ||
-		strings.Contains(lowerBody, "<div") || strings.Contains(lowerBody, "<table") ||
-		strings.Contains(lowerBody, "<form") || strings.Contains(lowerBody, "<a ") ||
-		strings.Contains(lowerBody, "<a\n") || strings.Contains(lowerBody, "<a\t"))
+	lowerPath := strings.ToLower(rawURL)
+	if u, parseErr := url.Parse(rawURL); parseErr == nil {
+		lowerPath = strings.ToLower(u.Path)
+	}
+	isJS := responseUsable && (strings.Contains(lowerCT, "javascript") || strings.Contains(lowerCT, "ecmascript") ||
+		strings.HasSuffix(lowerPath, ".js") || strings.HasSuffix(lowerPath, ".mjs") || strings.HasSuffix(lowerPath, ".cjs"))
+	isRobots := strings.Contains(lowerPath, "robots.txt")
+	isSitemap := strings.Contains(lowerPath, "sitemap")
+	isHTML := responseUsable && !isJS && !isRobots && !isSitemap && isHTMLContentOrSniff(lowerCT, body)
 
-	// Scan every response body (HTML, JSON, JS, plain text, …) for leaked
-	// secrets and compromised supply chain scripts (Polyfill.io / CWE-829).
+	// Scan every response body (HTML, JSON, JS, plain text, ...) for leaked
+	// secrets and inspect HTML script references for supply chain / SRI risks.
 	if responseUsable {
 		c.scanSecrets(rawURL, body)
-		c.scanSupplyChain(rawURL, body)
-		c.scanThirdPartyScriptIntegrity(rawURL, body)
 	}
-
-	isJS := responseUsable && (strings.Contains(lowerCT, "javascript") || strings.Contains(lowerCT, "ecmascript") ||
-		strings.HasSuffix(strings.ToLower(rawURL), ".js") || strings.HasSuffix(strings.ToLower(rawURL), ".mjs"))
 
 	var discovered []DiscoveredEndpoint
 	if isHTML {
-		if rr.Response.StatusCode >= 200 && rr.Response.StatusCode < 300 {
-			c.adoptPassiveBrowserDependencies(pageURL, body, rr.Response.Headers)
+		_, isSoft404Match, dropAsNotFound := c.checkAndCalibrateSoft404(ctx, origin, rawURL, source, body, budget)
+		if dropAsNotFound {
+			norm, _ := NormalizeURL(rawURL)
+			c.deleteSpeculativeEndpoint(rawURL, method, norm)
+			return nil
 		}
-		discovered = append(discovered, ExtractFromHTML(pageURL, body)...)
-		discovered = append(discovered, ExtractManifestAndServiceWorker(pageURL, body)...)
-		// Inline <script> blocks frequently contain fetch/axios/XHR calls.
-		discovered = append(discovered, ExtractASTFromJSBundle(pageURL, body)...)
+		doc, parseErr := html.Parse(strings.NewReader(body))
+		if parseErr != nil {
+			doc = nil
+		}
+		htmlEps, scriptRefs, inlineScripts := ExtractFromHTMLDoc(pageURL, body, doc)
+		c.scanSupplyChainRefs(rawURL, body, scriptRefs)
+		c.scanThirdPartyScriptIntegrityRefs(rawURL, body, scriptRefs)
+		if !isSoft404Match {
+			if rr.Response.StatusCode >= 200 && rr.Response.StatusCode < 300 {
+				c.adoptPassiveBrowserDependencies(pageURL, body, rr.Response.Headers)
+			}
+			discovered = append(discovered, htmlEps...)
+			// Inline <script> blocks frequently contain fetch/axios/XHR calls.
+			for _, block := range inlineScripts {
+				discovered = append(discovered, ExtractASTFromJSBundle(pageURL, block)...)
+			}
+		}
+	} else if responseUsable && docHasScriptTags(body) {
+		c.scanSupplyChain(rawURL, body)
+		c.scanThirdPartyScriptIntegrity(rawURL, body)
 	}
 	if isJS {
 		discovered = append(discovered, ExtractFromJSBundle(pageURL, body)...)
 		// AST pass complements the regex pass for multiline/template-literal calls.
 		discovered = append(discovered, ExtractASTFromJSBundle(pageURL, body)...)
 	}
-	if strings.Contains(strings.ToLower(rawURL), "robots.txt") {
+	if isRobots {
 		discovered = append(discovered, ExtractFromRobots(rawURL, body)...)
 	}
-	if strings.Contains(strings.ToLower(rawURL), "sitemap") {
-		discovered = append(discovered, ExtractFromSitemap(body)...)
+	if isSitemap {
+		const (
+			maxSitemapFiles      = 10
+			maxSitemapCandidates = 250
+		)
+		c.mu.Lock()
+		c.sitemapFilesCrawled++
+		filesCrawled := c.sitemapFilesCrawled
+		c.mu.Unlock()
+		if !c.discoveryIsBounded(budget) || filesCrawled <= maxSitemapFiles {
+			sitemapEps := ExtractFromSitemap(body)
+			if c.discoveryIsBounded(budget) {
+				sitemapEps = c.capBoundedSitemapEntries(sitemapEps, maxSitemapCandidates)
+			}
+			discovered = append(discovered, sitemapEps...)
+		}
 	}
 	// Publish links from the received response before Chromium navigation.
 	// Browser rendering can take tens of seconds; delaying these observed URLs
 	// made a running scan appear empty and left no inventory if it was stopped.
 	staticDiscoveryCount := len(discovered)
-	for _, ep := range discovered {
-		c.enqueueCandidate(ep.URL, ep.Method, depth+1, ep.Source, ep.Confidence, ep.WhyDiscovered, budget, ep.RequestTemplate, rawURL)
-	}
+	c.enqueueCandidatesBatch(discovered, depth+1, budget, rawURL)
 
 	var browserState *BrowserSnapshot
 	if recoveredSnapshot != nil {
 		browserState = recoveredSnapshot
 		discovered = append(discovered, recoveredSnapshot.NetworkCalls...)
+		discovered = append(discovered, endpointsFromBrowserSPA(pageURL, recoveredSnapshot)...)
 	}
 	// Retry browser-only authentication and anti-bot responses once through the
-	// configured browser. Do not launch browsers for speculative API-doc probes.
-	deniedDocument := browserRecoverableDocumentStatus(rr.Response.StatusCode) && method == http.MethodGet &&
-		(source == SourceSeed || source == SourceSeedIngest || source == SourceLink || source == SourceBrowserXHR)
+	// configured browser. Do not launch browsers for speculative API-doc probes
+	// or non-seed 429 rate-limit responses.
+	isSeedSource := source == SourceSeed || source == SourceSeedIngest
+	deniedDocument := false
+	if browserRecoverableDocumentStatus(rr.Response.StatusCode) && method == http.MethodGet {
+		if isSeedSource {
+			deniedDocument = true
+		} else if rr.Response.StatusCode != http.StatusTooManyRequests &&
+			(source == SourceLink || source == SourceBrowserXHR) &&
+			c.cfg.EnableHeadlessCrawler && c.browserAvailable() &&
+			c.allowDeniedBrowserAttempt(origin) {
+			deniedDocument = true
+		}
+	}
 	// A script tag alone is not evidence that Chromium will reveal anything new:
 	// analytics, widgets and progressively-enhanced multi-page sites all have
 	// scripts. Rendering every such page doubled the network work and made the
 	// crawler wait on browser navigation for otherwise static documents. Always
 	// render scripted entry pages, but render linked pages only when their HTML
-	// has an application-shell/runtime signal.
-	needsRuntimeRender := isHTML && shouldRenderWithBrowser(body, source, method, rr.Response.StatusCode)
+	// has an application-shell/runtime signal and stays within per-route/origin caps.
+	needsRuntimeRender := isHTML && shouldRenderWithBrowser(body, source, method, rr.Response.StatusCode) &&
+		c.allowBrowserRender(rawURL, origin, source, budget)
 	if recoveredSnapshot == nil && (needsRuntimeRender || deniedDocument) && c.cfg.EnableHeadlessCrawler && c.browser != nil {
 		if !c.browserAvailable() {
 			if deniedDocument {
@@ -951,6 +1025,7 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 					if snapshot.URL != "" && c.scope.IsInScope(snapshot.URL) {
 						base = snapshot.URL
 					}
+					discovered = append(discovered, endpointsFromBrowserSPA(base, &snapshot)...)
 					discovered = append(discovered, ExtractFromHTML(base, snapshot.DOM)...)
 				}
 			} else if !deniedDocument {
@@ -1002,12 +1077,76 @@ func (c *Crawler) visit(ctx context.Context, item queue.Item, budget Budget, req
 			strings.ToLower(method)+" "+string(source),
 			map[string]interface{}{"method": method, "url": visitURL, "headers": crawlerMetadataHeaders(reqHeaders)},
 			nil, nil, method == http.MethodGet || method == http.MethodHead)
+		if browserState != nil && len(browserState.StateTransitions) > 0 {
+			for _, tr := range browserState.StateTransitions {
+				if !tr.DOMChanged && (tr.ToURL == "" || tr.ToURL == tr.FromURL) && len(tr.TriggeredAPIs) == 0 {
+					continue
+				}
+				targetURL := tr.ToURL
+				if targetURL == "" {
+					targetURL = rawURL
+				}
+				childAPIs := append(append([]string(nil), apiCalls...), tr.TriggeredAPIs...)
+				childHTML := graphHTML + "<!--akca-ui-state:" + tr.Action + ":" + tr.Selector + "-->"
+				childNode, childErr := c.stateGraph.ObserveInstrumentedPage(c.scanID, targetURL, childHTML, identity,
+					cookies, sessionStorage, localStorage, actions, forms, childAPIs, webSockets, serviceWorkers, domSinkEvents)
+				if childErr == nil {
+					_, _ = c.stateGraph.AddTransition(c.scanID, node.ID, childNode.ID,
+						"ui_click:"+tr.Action,
+						map[string]interface{}{
+							"selector":       tr.Selector,
+							"from_url":       tr.FromURL,
+							"to_url":         targetURL,
+							"triggered_apis": tr.TriggeredAPIs,
+						},
+						nil, tr.TriggeredAPIs, true)
+				}
+			}
+		}
 	}
 
-	for _, ep := range discovered[staticDiscoveryCount:] {
-		c.enqueueCandidate(ep.URL, ep.Method, depth+1, ep.Source, ep.Confidence, ep.WhyDiscovered, budget, ep.RequestTemplate, rawURL)
-	}
+	c.enqueueCandidatesBatch(discovered[staticDiscoveryCount:], depth+1, budget, rawURL)
 	return nil
+}
+
+func endpointsFromBrowserSPA(baseURL string, snapshot *BrowserSnapshot) []DiscoveredEndpoint {
+	if snapshot == nil {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	var out []DiscoveredEndpoint
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		resolved, err := ResolveReference(baseURL, raw)
+		if err != nil || resolved == "" || resolved == baseURL {
+			return
+		}
+		if _, dup := seen[resolved]; dup {
+			return
+		}
+		seen[resolved] = struct{}{}
+		out = append(out, DiscoveredEndpoint{
+			URL:           resolved,
+			Method:        http.MethodGet,
+			NormalizedURL: resolved,
+			Source:        SourceBrowserXHR,
+			Confidence:    0.9,
+			WhyDiscovered: "browser SPA route transition",
+		})
+	}
+	for _, r := range snapshot.SPARoutes {
+		add(r)
+	}
+	for _, tr := range snapshot.StateTransitions {
+		add(tr.ToURL)
+		for _, link := range tr.NewLinks {
+			add(link)
+		}
+	}
+	return out
 }
 
 func (c *Crawler) browserAvailable() bool {
@@ -1052,7 +1191,7 @@ func shouldRenderWithBrowser(body string, source DiscoverySource, method string,
 	for _, marker := range []string{
 		`id="root"`, `id='root'`, `id="app"`, `id='app'`, `id="__next"`, `id='__next'`,
 		"__next_data__", "data-reactroot", "ng-version", "webpack", "vite/client",
-		`type="module"`, `type='module'`, "xmlhttprequest", "fetch(", "axios.",
+		`type="module"`, `type='module'`,
 	} {
 		if strings.Contains(lower, marker) {
 			return true
@@ -1154,18 +1293,21 @@ func headerContentType(headers map[string]string) string {
 }
 
 func (c *Crawler) fetchSpecialPaths(_ context.Context, seeds []string, budget Budget) {
+	pressureClient, hasPressure := c.client.(interface{ HostUnderPressure(string) bool })
 	for _, seed := range seeds {
 		base := strings.TrimRight(seed, "/")
 		origin := base
 		if u, err := url.Parse(seed); err == nil && u.Scheme != "" && u.Host != "" {
 			origin = u.Scheme + "://" + u.Host
 		}
-		for _, ep := range CommonAPIDocPaths(origin) {
-			c.enqueueCandidate(ep.URL, ep.Method, 0, ep.Source, ep.Confidence, ep.WhyDiscovered, budget, nil, "")
-		}
-		if origin != base {
-			for _, ep := range CommonAPIDocPaths(base) {
+		if !hasPressure || !pressureClient.HostUnderPressure(seed) {
+			for _, ep := range CommonAPIDocPaths(origin) {
 				c.enqueueCandidate(ep.URL, ep.Method, 0, ep.Source, ep.Confidence, ep.WhyDiscovered, budget, nil, "")
+			}
+			if origin != base {
+				for _, ep := range CommonAPIDocPaths(base) {
+					c.enqueueCandidate(ep.URL, ep.Method, 0, ep.Source, ep.Confidence, ep.WhyDiscovered, budget, nil, "")
+				}
 			}
 		}
 		c.enqueueCandidate(origin+"/robots.txt", http.MethodGet, 0, SourceRobots, 0.9, "well-known robots.txt", budget, nil, "")
@@ -1187,9 +1329,7 @@ func (c *Crawler) CrawlEndpointSeeds(ctx context.Context, seeds []DiscoveredEndp
 	if budget.MaxDepth <= 0 && c.cfg.MaxDepth > 0 {
 		budget.MaxDepth = c.cfg.MaxDepth
 	}
-	for _, ep := range seeds {
-		c.enqueueCandidate(ep.URL, ep.Method, 0, ep.Source, ep.Confidence, ep.WhyDiscovered, budget, ep.RequestTemplate, "")
-	}
+	c.enqueueCandidatesBatch(seeds, 0, budget, "")
 	_ = c.emit("scan_progress", "validating JS API requests", map[string]interface{}{
 		"scan_id": c.scanID, "phase": c.progressPhase, "queue_size": c.q.Len(), "seeds": len(seeds),
 	})
@@ -1205,8 +1345,65 @@ func (c *Crawler) CrawlEndpointSeeds(ctx context.Context, seeds []DiscoveredEndp
 }
 
 func (c *Crawler) enqueueCandidate(rawURL, method string, depth int, source DiscoverySource, confidence float64, why string, budget Budget, tmpl *RequestTemplate, parentURL string) {
-	if rawURL == "" || !urlutil.IsPlausibleEndpointURL(rawURL) {
+	item, recordEp, staticDirs := c.prepareCandidate(rawURL, method, depth, source, confidence, why, budget, tmpl, parentURL)
+	if recordEp != nil {
+		c.recordEndpoint(recordEp.URL, recordEp.Method, recordEp.Source, recordEp.Confidence, recordEp.Depth, recordEp.WhyDiscovered, recordEp.RequestTemplate)
+	}
+	if item != nil {
+		c.q.Enqueue(*item)
+	}
+	for _, directoryURL := range staticDirs {
+		c.enqueueCandidate(directoryURL, http.MethodGet, depth+1, SourceStaticRoot, 0.75,
+			"parent directory inferred from observed static asset", budget, nil, rawURL)
+	}
+}
+
+func (c *Crawler) enqueueCandidatesBatch(eps []DiscoveredEndpoint, depth int, budget Budget, parentURL string) {
+	if len(eps) == 0 {
 		return
+	}
+	toRecord := make([]DiscoveredEndpoint, 0, len(eps))
+	toQueue := make([]queue.Item, 0, len(eps))
+	type staticParentJob struct {
+		dirURL string
+		parent string
+	}
+	var staticDirs []staticParentJob
+	for _, ep := range eps {
+		item, recordEp, dirs := c.prepareCandidate(ep.URL, ep.Method, depth, ep.Source, ep.Confidence, ep.WhyDiscovered, budget, ep.RequestTemplate, parentURL)
+		if recordEp != nil {
+			toRecord = append(toRecord, *recordEp)
+		}
+		if item != nil {
+			toQueue = append(toQueue, *item)
+		}
+		for _, dirURL := range dirs {
+			staticDirs = append(staticDirs, staticParentJob{dirURL: dirURL, parent: ep.URL})
+		}
+	}
+	if len(toRecord) > 0 {
+		c.recordEndpointsBatch(toRecord)
+	}
+	for _, item := range toQueue {
+		c.q.Enqueue(item)
+	}
+	for _, job := range staticDirs {
+		c.enqueueCandidate(job.dirURL, http.MethodGet, depth+1, SourceStaticRoot, 0.75,
+			"parent directory inferred from observed static asset", budget, nil, job.parent)
+	}
+}
+
+func speculativePreRecordSkipped(source DiscoverySource, method, why string) bool {
+	if method != http.MethodGet {
+		return false
+	}
+	return source == SourceStaticRoot ||
+		(source == SourceAPIDoc && strings.Contains(why, "common API/OIDC/AsyncAPI discovery path"))
+}
+
+func (c *Crawler) prepareCandidate(rawURL, method string, depth int, source DiscoverySource, confidence float64, why string, budget Budget, tmpl *RequestTemplate, parentURL string) (*queue.Item, *DiscoveredEndpoint, []string) {
+	if rawURL == "" || !urlutil.IsPlausibleEndpointURL(rawURL) {
+		return nil, nil, nil
 	}
 	if method == "" {
 		method = "GET"
@@ -1216,27 +1413,79 @@ func (c *Crawler) enqueueCandidate(rawURL, method string, depth int, source Disc
 		rawURL = tmpl.URL
 	}
 	if !c.scope.IsInScope(rawURL) {
-		return
+		return nil, nil, nil
 	}
 	if c.seedRequestsOnly && urlutil.HasPathTemplate(rawURL) {
-		return
+		return nil, nil, nil
+	}
+	if budget.MaxDepth > 0 && depth > budget.MaxDepth {
+		c.mu.Lock()
+		if c.omissions != nil {
+			c.omissions["depth_limit"]++
+		}
+		c.mu.Unlock()
+		return nil, nil, nil
+	}
+	// Low confidence candidates (< 0.35) or low-confidence SPA guesses (< 0.50)
+	// are skipped before touching seen/DB to prevent crawling arbitrary noise.
+	if confidence < 0.35 || (source == SourceSPARoute && confidence < 0.50) {
+		return nil, nil, nil
 	}
 	if IsCrawlerTrap(rawURL) {
-		c.recordEndpoint(rawURL, method, source, confidence, depth, "discovered; excluded by structural URL limit", tmpl)
+		c.mu.Lock()
+		if c.omissions != nil {
+			c.omissions["crawler_trap"]++
+		}
+		c.mu.Unlock()
 		if c.emit != nil {
 			_ = c.emit("url_skipped", fmt.Sprintf("bounded by crawler trap heuristic: %s", rawURL), map[string]interface{}{
 				"url":    rawURL,
 				"reason": "skipped_crawler_trap",
 			})
 		}
-		return
+		return nil, nil, nil
 	}
 	if c.seedRequestsOnly && c.db != nil {
 		var status int
 		_ = c.db.Conn().QueryRow(`SELECT COALESCE(json_extract(discovery_trail_json, '$.request_template.response_status'), 0) FROM endpoints WHERE scan_id = ? AND url = ? AND method = ?`, c.scanID, rawURL, method).Scan(&status)
 		if status > 0 {
-			return
+			return nil, nil, nil
 		}
+	}
+
+	// Skip static binary assets (images, fonts, media, binary downloads, css)
+	// without recording them as endpoints or counting them against MaxEndpoints.
+	if isStaticMediaAsset(rawURL) {
+		if c.seedRequestsOnly || source == SourceStaticRoot || depth > 2 {
+			return nil, nil, nil
+		}
+		origin := DiagnosticOrigin(rawURL)
+		if c.isSoft404Origin(origin) {
+			return nil, nil, nil
+		}
+		var dirs []string
+		c.mu.Lock()
+		if c.staticDirsByOrigin == nil {
+			c.staticDirsByOrigin = make(map[string]int)
+		}
+		if c.staticDirsByOrigin[origin] < 16 {
+			for _, directoryURL := range staticAssetDirectoryURLs(rawURL, 1) {
+				if c.staticDirsByOrigin[origin] >= 16 {
+					break
+				}
+				normDir, normErr := NormalizeURL(directoryURL)
+				if normErr != nil {
+					continue
+				}
+				if _, alreadySeen := c.seen[crawlDedupeKey(http.MethodGet, normDir)]; alreadySeen {
+					continue
+				}
+				c.staticDirsByOrigin[origin]++
+				dirs = append(dirs, directoryURL)
+			}
+		}
+		c.mu.Unlock()
+		return nil, nil, dirs
 	}
 
 	// When a newly discovered linked host/subdomain is encountered, probe its API docs & robots.txt
@@ -1262,18 +1511,23 @@ func (c *Crawler) enqueueCandidate(rawURL, method string, depth int, source Disc
 
 	norm, err := NormalizeURL(rawURL)
 	if err != nil {
-		return
+		return nil, nil, nil
 	}
-	key := dedupeKey(method, norm)
+	key := crawlDedupeKey(method, norm)
 	c.mu.Lock()
 	if _, ok := c.seen[key]; ok {
 		c.mu.Unlock()
 		// A visited URL may later acquire a captured request. Deduplicate work,
 		// not the richer evidence needed to replay it in subsequent phases.
 		if tmpl != nil {
-			c.recordEndpoint(rawURL, method, source, confidence, depth, why, previewTemplate(rawURL, method, tmpl))
+			rec := DiscoveredEndpoint{
+				URL: rawURL, Method: method, NormalizedURL: norm, Source: source,
+				Confidence: confidence, Depth: depth, WhyDiscovered: why,
+				RequestTemplate: previewTemplate(rawURL, method, tmpl),
+			}
+			return nil, &rec, nil
 		}
-		return
+		return nil, nil, nil
 	}
 	// The hard endpoint cap applies to queued candidates, not only successfully
 	// visited endpoints. Counting only c.discovered allowed a single page with a
@@ -1284,17 +1538,26 @@ func (c *Crawler) enqueueCandidate(rawURL, method string, depth int, source Disc
 			c.omissions["endpoint_limit"]++
 		}
 		c.mu.Unlock()
-		return
+		return nil, nil, nil
 	}
-	// Explicitly bounded crawls retain a per-route variant guard so a faceted
-	// route cannot consume the entire user-selected budget. Exhaustive Full Scan
-	// has no implicit variant cap.
-	if c.discoveryIsBounded(budget) && !c.acceptQueryVariantLocked(norm, method) {
-		if c.omissions != nil {
-			c.omissions["variant_limit"]++
+	// Explicitly bounded crawls retain a per-route variant guard and route-family
+	// clustering so faceted or repetitive routes cannot consume the budget.
+	if c.discoveryIsBounded(budget) {
+		acceptedQuery, isNewQueryKey := c.acceptQueryVariantWithKeyFlagLocked(norm, method)
+		if !acceptedQuery {
+			if c.omissions != nil {
+				c.omissions["variant_limit"]++
+			}
+			c.mu.Unlock()
+			return nil, nil, nil
 		}
-		c.mu.Unlock()
-		return
+		if !c.acceptPathPatternLocked(norm, method, source, isNewQueryKey) {
+			if c.omissions != nil {
+				c.omissions["route_family_limit"]++
+			}
+			c.mu.Unlock()
+			return nil, nil, nil
+		}
 	}
 	c.seen[key] = struct{}{}
 	c.mu.Unlock()
@@ -1302,51 +1565,22 @@ func (c *Crawler) enqueueCandidate(rawURL, method string, depth int, source Disc
 	ep := DiscoveredEndpoint{
 		URL: rawURL, Method: method, NormalizedURL: norm, Source: source,
 		Confidence: confidence, Depth: depth, WhyDiscovered: why,
+		RequestTemplate: previewTemplate(rawURL, method, tmpl),
 	}
 	ep.Priority = ScoreEndpoint(ep)
 	// Fetch entry pages before speculative API-doc paths consume the budget.
 	if source == SourceSeed || source == SourceSeedIngest || why == "redirect landing page" {
 		ep.Priority = 1000
 	}
-	c.recordEndpoint(rawURL, method, source, confidence, depth, why, previewTemplate(rawURL, method, tmpl))
+	var recordEp *DiscoveredEndpoint
+	if !speculativePreRecordSkipped(source, method, why) {
+		copyEp := ep
+		recordEp = &copyEp
+	}
 	if method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions {
-		return
+		return nil, recordEp, nil
 	}
-	// Skip enqueuing static binary assets (images, fonts, media, binary downloads, css) into the active crawl queue.
-	// They do not contain navigable links, HTML, or scripts to parse.
-	if isStaticMediaAsset(rawURL) {
-		if c.seedRequestsOnly {
-			return
-		}
-		// The binary itself is not crawlable, but its parent may expose a web
-		// server directory index. Infer a small, bounded ancestor chain from the
-		// observed asset instead of relying only on a fixed wordlist.
-		for _, directoryURL := range staticAssetDirectoryURLs(rawURL, 1) {
-			c.enqueueCandidate(directoryURL, http.MethodGet, depth, SourceStaticRoot, 0.75,
-				"parent directory inferred from observed static asset", budget, nil, rawURL)
-		}
-		return
-	}
-	// Endpoints discovered beyond the configured depth are still recorded for
-	// reporting, but we do not crawl them further to respect MaxDepth.
-	if budget.MaxDepth > 0 && depth > budget.MaxDepth {
-		c.mu.Lock()
-		if c.omissions != nil {
-			c.omissions["depth_limit"]++
-		}
-		delete(c.seen, key)
-		c.mu.Unlock()
-		return
-	}
-	// Low confidence candidates (< 0.50) or low-confidence SPA guesses are recorded for reporting
-	// but not actively fetched to prevent crawling arbitrary noise.
-	if confidence < 0.35 || (source == SourceSPARoute && confidence < 0.50) {
-		c.mu.Lock()
-		delete(c.seen, key)
-		c.mu.Unlock()
-		return
-	}
-	item := queue.Item{
+	item := &queue.Item{
 		URL: rawURL, Method: method, Priority: ep.Priority, Depth: depth,
 		Source: string(source), Why: why, ParentURL: parentURL,
 	}
@@ -1360,7 +1594,7 @@ func (c *Crawler) enqueueCandidate(rawURL, method string, depth int, source Disc
 			item.URL = tmpl.URL
 		}
 	}
-	c.q.Enqueue(item)
+	return item, recordEp, nil
 }
 
 func (c *Crawler) discoveryIsBounded(budget Budget) bool {
@@ -1369,9 +1603,18 @@ func (c *Crawler) discoveryIsBounded(budget Budget) bool {
 
 // acceptQueryVariantLocked must be called with c.mu held.
 func (c *Crawler) acceptQueryVariantLocked(normalizedURL, method string) bool {
+	accepted, _ := c.acceptQueryVariantWithKeyFlagLocked(normalizedURL, method)
+	return accepted
+}
+
+// acceptQueryVariantWithKeyFlagLocked must be called with c.mu held.
+func (c *Crawler) acceptQueryVariantWithKeyFlagLocked(normalizedURL, method string) (accepted bool, isNewKey bool) {
 	route, variant := routeQueryVariant(normalizedURL, method)
 	if route == "" {
-		return true
+		return true, false
+	}
+	if c.queryVariants == nil {
+		c.queryVariants = make(map[string]map[string]struct{})
 	}
 	variants := c.queryVariants[route]
 	if variants == nil {
@@ -1379,12 +1622,69 @@ func (c *Crawler) acceptQueryVariantLocked(normalizedURL, method string) bool {
 		c.queryVariants[route] = variants
 	}
 	if _, exists := variants[variant]; exists {
-		return true
+		return true, false
 	}
 	if len(variants) >= maxRouteQueryVariants {
+		return false, false
+	}
+
+	basePath, keys := routeBasePathAndKeys(normalizedURL, method)
+	if basePath != "" && len(keys) > 0 {
+		if c.pathQueryCounts == nil {
+			c.pathQueryCounts = make(map[string]int)
+		}
+		if c.pathQueryKeys == nil {
+			c.pathQueryKeys = make(map[string]map[string]struct{})
+		}
+		seenKeys := c.pathQueryKeys[basePath]
+		if seenKeys == nil {
+			seenKeys = make(map[string]struct{})
+			c.pathQueryKeys[basePath] = seenKeys
+		}
+		for _, k := range keys {
+			if _, ok := seenKeys[k]; !ok {
+				isNewKey = true
+				break
+			}
+		}
+		count := c.pathQueryCounts[basePath]
+		if isNewKey {
+			if count >= maxPathQueryHardCap {
+				return false, false
+			}
+		} else if count >= maxPathQueryVariants {
+			return false, false
+		}
+		c.pathQueryCounts[basePath] = count + 1
+		for _, k := range keys {
+			seenKeys[k] = struct{}{}
+		}
+	}
+
+	variants[variant] = struct{}{}
+	return true, isNewKey
+}
+
+// acceptPathPatternLocked must be called with c.mu held.
+func (c *Crawler) acceptPathPatternLocked(normalizedURL, method string, source DiscoverySource, hasNewQueryKey bool) bool {
+	if hasNewQueryKey {
+		return true
+	}
+	switch source {
+	case SourceSeed, SourceSeedIngest, SourceForm, SourceBrowserXHR, SourceGraphQL, SourceWebSocket:
+		return true
+	}
+	family, capLimit, ok := pathFamilyKey(normalizedURL, method)
+	if !ok {
+		return true
+	}
+	if c.pathPatternCounts == nil {
+		c.pathPatternCounts = make(map[string]int)
+	}
+	if c.pathPatternCounts[family] >= capLimit {
 		return false
 	}
-	variants[variant] = struct{}{}
+	c.pathPatternCounts[family]++
 	return true
 }
 
@@ -1511,6 +1811,115 @@ func (c *Crawler) recordEndpoint(rawURL, method string, source DiscoverySource, 
 	}
 }
 
+func (c *Crawler) recordEndpointsBatch(eps []DiscoveredEndpoint) {
+	if len(eps) == 0 {
+		return
+	}
+	if len(eps) == 1 {
+		ep := eps[0]
+		c.recordEndpoint(ep.URL, ep.Method, ep.Source, ep.Confidence, ep.Depth, ep.WhyDiscovered, ep.RequestTemplate)
+		return
+	}
+	type prepared struct {
+		ep  DiscoveredEndpoint
+		key string
+	}
+	var toPersist []prepared
+	c.mu.Lock()
+	for _, ep := range eps {
+		norm := ep.NormalizedURL
+		if norm == "" {
+			var err error
+			norm, err = NormalizeURL(ep.URL)
+			if err != nil {
+				continue
+			}
+			ep.NormalizedURL = norm
+		}
+		if ep.Method == "" {
+			ep.Method = "GET"
+		}
+		if ep.RequestTemplate != nil {
+			copyTmpl := *ep.RequestTemplate
+			copyTmpl.ResponseHeaders = crawlerMetadataHeaders(copyTmpl.ResponseHeaders)
+			if len(copyTmpl.ResponseBody) > 4096 {
+				copyTmpl.ResponseBody = copyTmpl.ResponseBody[:4096] + "...[truncated]"
+			}
+			ep.RequestTemplate = &copyTmpl
+		}
+		key := dedupeKey(ep.Method, norm)
+		_, alreadyRecorded := c.recorded[key]
+		if runtimeDiscoverySource(ep.Source) {
+			if _, seenAtRuntime := c.runtimeSeen[key]; !seenAtRuntime {
+				c.runtimeSeen[key] = struct{}{}
+				c.runtimeFound++
+			}
+		}
+		if alreadyRecorded && ep.RequestTemplate == nil {
+			continue
+		}
+		toPersist = append(toPersist, prepared{ep: ep, key: key})
+	}
+	c.mu.Unlock()
+
+	if len(toPersist) == 0 {
+		return
+	}
+	if c.db != nil {
+		payload := make([]interface{}, len(toPersist))
+		for i, item := range toPersist {
+			payload[i] = item.ep
+		}
+		if err := c.db.SaveDiscoveredEndpointsBatch(c.scanID, payload); err != nil {
+			c.recordFailure()
+			_ = c.emit("scan_error", "crawler endpoints could not be persisted: "+err.Error(), map[string]interface{}{
+				"scan_id": c.scanID, "phase": "crawling", "count": len(toPersist),
+			})
+			return
+		}
+	}
+
+	c.mu.Lock()
+	for _, item := range toPersist {
+		if _, alreadyRecorded := c.recorded[item.key]; !alreadyRecorded {
+			c.recorded[item.key] = struct{}{}
+			c.discovered++
+			c.eventBatch = append(c.eventBatch, map[string]interface{}{
+				"url": item.ep.NormalizedURL, "method": item.ep.Method,
+				"source": string(item.ep.Source), "confidence": item.ep.Confidence,
+			})
+		}
+	}
+	shouldFlush := len(c.eventBatch) >= 25
+	c.mu.Unlock()
+	if shouldFlush {
+		_ = c.flushEndpointEvents()
+	}
+}
+
+func (c *Crawler) deleteSpeculativeEndpoint(rawURL, method, norm string) {
+	if c.db != nil {
+		if _, err := c.db.Conn().Exec(
+			"DELETE FROM endpoints WHERE scan_id = ? AND url = ? AND method = ? AND COALESCE(discovery_source,'') <> 'api_import'",
+			c.scanID, rawURL, method,
+		); err != nil {
+			c.recordFailure()
+		}
+	}
+	if norm == "" {
+		return
+	}
+	key := dedupeKey(method, norm)
+	c.mu.Lock()
+	if _, alreadyRecorded := c.recorded[key]; alreadyRecorded {
+		delete(c.recorded, key)
+		if c.discovered > 0 {
+			c.discovered--
+		}
+	}
+	c.mu.Unlock()
+}
+
 // scanSecrets inspects a response body for leaked credentials and records each
 // unique finding once per scan.
 func (c *Crawler) scanSecrets(sourceURL, body string) {
@@ -1585,8 +1994,15 @@ func (c *Crawler) scanSupplyChain(sourceURL, body string) {
 	if body == "" || len(body) > maxSecretScanBytes {
 		return
 	}
+	c.scanSupplyChainRefs(sourceURL, body, scriptReferences(body))
+}
+
+func (c *Crawler) scanSupplyChainRefs(sourceURL, body string, refs []scriptReference) {
+	if body == "" || len(body) > maxSecretScanBytes || len(refs) == 0 {
+		return
+	}
 	for _, bad := range supplyChainBadDomains {
-		if responseReferencesDomain(body, bad.domain) {
+		if refsReferenceDomain(refs, bad.domain) {
 			key := "supply_chain|" + bad.domain
 			c.mu.Lock()
 			if _, ok := c.secretsSeen[key]; ok {
@@ -1659,11 +2075,18 @@ func (c *Crawler) scanThirdPartyScriptIntegrity(sourceURL, body string) {
 	if body == "" || len(body) > maxSecretScanBytes {
 		return
 	}
+	c.scanThirdPartyScriptIntegrityRefs(sourceURL, body, scriptReferences(body))
+}
+
+func (c *Crawler) scanThirdPartyScriptIntegrityRefs(sourceURL, body string, refs []scriptReference) {
+	if body == "" || len(body) > maxSecretScanBytes || len(refs) == 0 {
+		return
+	}
 	page, err := url.Parse(sourceURL)
 	if err != nil || page.Hostname() == "" {
 		return
 	}
-	for _, ref := range scriptReferences(body) {
+	for _, ref := range refs {
 		if ref.hasIntegrity {
 			continue
 		}
@@ -1734,7 +2157,12 @@ func isKnownSupplyChainDomain(host string) bool {
 // responseReferencesDomain accepts an actual URL reference, not a domain name
 // merely mentioned in prose, a comment, or an example string.
 func responseReferencesDomain(body, domain string) bool {
-	for _, ref := range scriptReferences(body) {
+	return refsReferenceDomain(scriptReferences(body), domain)
+}
+
+func refsReferenceDomain(refs []scriptReference, domain string) bool {
+	domain = strings.ToLower(domain)
+	for _, ref := range refs {
 		raw := ref.src
 		if strings.HasPrefix(raw, "//") {
 			raw = "https:" + raw
@@ -1744,7 +2172,6 @@ func responseReferencesDomain(body, domain string) bool {
 			continue
 		}
 		host := strings.ToLower(u.Hostname())
-		domain = strings.ToLower(domain)
 		if host == domain || strings.HasSuffix(host, "."+domain) {
 			return true
 		}
@@ -1808,6 +2235,127 @@ func (c *Crawler) reserveRequest(budget Budget) bool {
 		return false
 	}
 	c.requestsMade++
+	return true
+}
+
+func isNonHTMLContentType(lowerCT string) bool {
+	if lowerCT == "" {
+		return false
+	}
+	if strings.Contains(lowerCT, "xhtml") {
+		return false
+	}
+	for _, marker := range []string{
+		"javascript", "ecmascript", "json", "text/css", "text/plain",
+		"image/", "font/", "audio/", "video/",
+		"application/octet-stream", "application/pdf", "application/wasm",
+		"xml",
+	} {
+		if strings.Contains(lowerCT, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHTMLContentOrSniff(lowerCT, body string) bool {
+	if strings.Contains(lowerCT, "html") || strings.Contains(lowerCT, "xhtml") {
+		return true
+	}
+	if isNonHTMLContentType(lowerCT) {
+		return false
+	}
+	lowerBody := strings.ToLower(body)
+	for _, marker := range []string{
+		"<html", "<!doctype", "<body", "<head", "<div", "<table",
+		"<form", "<a ", "<a\n", "<a\t", "<script", "<link", "<iframe", "<!--",
+	} {
+		if strings.Contains(lowerBody, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func docHasScriptTags(body string) bool {
+	return strings.Contains(strings.ToLower(body), "<script")
+}
+
+func (c *Crawler) capBoundedSitemapEntries(eps []DiscoveredEndpoint, maxPages int) []DiscoveredEndpoint {
+	if len(eps) == 0 {
+		return nil
+	}
+	out := make([]DiscoveredEndpoint, 0, len(eps))
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, ep := range eps {
+		lower := strings.ToLower(ep.URL)
+		if strings.Contains(lower, "sitemap") && strings.HasSuffix(lower, ".xml") {
+			out = append(out, ep)
+			continue
+		}
+		if c.sitemapURLsAccepted >= maxPages {
+			if c.omissions != nil {
+				c.omissions["sitemap_limit"]++
+			}
+			continue
+		}
+		c.sitemapURLsAccepted++
+		out = append(out, ep)
+	}
+	return out
+}
+
+func (c *Crawler) allowDeniedBrowserAttempt(origin string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if state := c.origins[origin]; state != nil && state.content > 0 {
+		return false
+	}
+	if c.browserDeniedByOrigin == nil {
+		c.browserDeniedByOrigin = make(map[string]int)
+	}
+	if c.browserDeniedByOrigin[origin] >= 3 {
+		return false
+	}
+	c.browserDeniedByOrigin[origin]++
+	return true
+}
+
+func (c *Crawler) allowBrowserRender(rawURL, origin string, source DiscoverySource, budget Budget) bool {
+	if source == SourceSeed || source == SourceSeedIngest || !c.discoveryIsBounded(budget) {
+		return true
+	}
+	const (
+		maxBrowserRendersPerOrigin = 25
+		maxBrowserRendersPerRoute  = 2
+	)
+	routeKey := rawURL
+	if norm, err := NormalizeURL(rawURL); err == nil {
+		if family, _, ok := pathFamilyKey(norm, http.MethodGet); ok {
+			routeKey = family
+		} else if base, _ := routeBasePathAndKeys(norm, http.MethodGet); base != "" {
+			routeKey = base
+		} else {
+			routeKey = norm
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.browserRendersByOrigin == nil {
+		c.browserRendersByOrigin = make(map[string]int)
+	}
+	if c.browserRenderedRoutes == nil {
+		c.browserRenderedRoutes = make(map[string]int)
+	}
+	if c.browserRendersByOrigin[origin] >= maxBrowserRendersPerOrigin {
+		return false
+	}
+	if c.browserRenderedRoutes[routeKey] >= maxBrowserRendersPerRoute {
+		return false
+	}
+	c.browserRendersByOrigin[origin]++
+	c.browserRenderedRoutes[routeKey]++
 	return true
 }
 

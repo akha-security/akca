@@ -46,24 +46,49 @@ const (
 	ReflectionRemoved ReflectionKind = "removed"
 )
 
+type ReflectionOccurrence struct {
+	Context        ContextType       `json:"context"`
+	SubContext     string            `json:"sub_context,omitempty"`
+	QuoteType      string            `json:"quote_type,omitempty"`
+	Tag            string            `json:"tag,omitempty"`
+	AttrName       string            `json:"attr_name,omitempty"`
+	SchemePosition bool              `json:"scheme_position,omitempty"`
+	AvailableChars []string          `json:"available_chars,omitempty"`
+	EncodedChars   map[string]string `json:"encoded_chars,omitempty"`
+	StrippedChars  []string          `json:"stripped_chars,omitempty"`
+}
+
+type HeaderReflection struct {
+	Header  string `json:"header"`
+	Raw     bool   `json:"raw"`
+	Encoded bool   `json:"encoded,omitempty"`
+}
+
 type ReflectionProfile struct {
-	ScanID            string         `json:"scan_id"`
-	EndpointURL       string         `json:"endpoint_url"`
-	Method            string         `json:"method"`
-	NativeMethod      string         `json:"native_method,omitempty"`
-	Parameter         string         `json:"parameter"`
-	ParameterLocation string         `json:"parameter_location"`
-	CanaryID          string         `json:"canary_id"`
-	CanaryValue       string         `json:"canary_value"`
-	ReflectionKind    ReflectionKind `json:"reflection_kind"`
-	Context           ContextType    `json:"context"`
-	QuoteType         string         `json:"quote_type"`
-	AvailableChars    []string       `json:"available_chars,omitempty"`
-	BlockedChars      []string       `json:"blocked_chars,omitempty"`
-	Stable            bool           `json:"stable"`
-	HoneypotSuspected bool           `json:"honeypot_suspected"`
-	ContentType       string         `json:"content_type,omitempty"`
-	Confidence        float64        `json:"confidence"`
+	ScanID              string                 `json:"scan_id"`
+	EndpointURL         string                 `json:"endpoint_url"`
+	Method              string                 `json:"method"`
+	NativeMethod        string                 `json:"native_method,omitempty"`
+	Parameter           string                 `json:"parameter"`
+	ParameterLocation   string                 `json:"parameter_location"`
+	CanaryID            string                 `json:"canary_id"`
+	CanaryValue         string                 `json:"canary_value"`
+	ReflectionKind      ReflectionKind         `json:"reflection_kind"`
+	Context             ContextType            `json:"context"`
+	QuoteType           string                 `json:"quote_type"`
+	AvailableChars      []string               `json:"available_chars,omitempty"`
+	BlockedChars        []string               `json:"blocked_chars,omitempty"`
+	EncodingMap         map[string]string      `json:"encoding_map,omitempty"`
+	StrippedChars       []string               `json:"stripped_chars,omitempty"`
+	SentinelWAFBlocked  bool                   `json:"sentinel_waf_blocked,omitempty"`
+	ReflectionCount     int                    `json:"reflection_count,omitempty"`
+	Occurrences         []ReflectionOccurrence `json:"occurrences,omitempty"`
+	HeaderReflections   []HeaderReflection     `json:"header_reflections,omitempty"`
+	Stable              bool                   `json:"stable"`
+	HoneypotSuspected   bool                   `json:"honeypot_suspected"`
+	ContentType         string                 `json:"content_type,omitempty"`
+	ResponseContentType string                 `json:"response_content_type,omitempty"`
+	Confidence          float64                `json:"confidence"`
 }
 
 type EventSink func(eventType, message string, payload map[string]interface{}) error

@@ -90,6 +90,12 @@ func (r *Runner) probeTemplateForModule(ctx context.Context, module string, targ
 	if payload != nil {
 		headers = r.registerRuntimeProbe(target, *payload, headers)
 	}
+	if r.client == nil {
+		return httpclient.RequestResponse{}, fmt.Errorf("http client is nil")
+	}
+	if err := r.waitForHostHealth(ctx, probeURL); err != nil {
+		return httpclient.RequestResponse{}, err
+	}
 	if module == "sqli" {
 		gate := r.sqliTimingGate(target.EndpointURL)
 		if !sqliTimingIsolated(ctx, gate) {
@@ -98,6 +104,10 @@ func (r *Runner) probeTemplateForModule(ctx context.Context, module string, targ
 		}
 	}
 	rr, err := r.client.Do(ctx, effMethod, probeURL, body, headers)
+	r.recordHostProbeHealth(probeURL, rr, err)
+	if err == nil {
+		r.observeAuthenticatedResponse(module, probeURL, rr)
+	}
 	if err != nil && strings.Contains(err.Error(), "global request budget exhausted") {
 		r.markBudgetExhausted(module, target.EndpointURL)
 	}
@@ -303,6 +313,15 @@ func (r *Runner) verifyAndBuildWithCandidate(ctx context.Context, module string,
 	if mutate != nil {
 		mutate(&candidate)
 	}
+	if r.verifier == nil {
+		var sink verification.EventSink
+		if r.emit != nil {
+			sink = func(eventType, message string, payload map[string]interface{}) error {
+				return r.emit(eventType, message, payload)
+			}
+		}
+		r.verifier = verification.NewEngine(r.db, sink)
+	}
 	result := r.verifier.Verify(candidate)
 	if result.Suppressed || !result.ProofSatisfied {
 		r.recordVerificationOutcome(target, module, signal, result)
@@ -395,12 +414,27 @@ func (r *Runner) recordVerificationOutcome(target ScanTarget, module, signal str
 		switch reason {
 		case verification.ReasonWAFBlockPage:
 			outcome = learning.OutcomeWAFBlocked
-		case verification.ReasonUnstableResponse:
+		case verification.ReasonHoneypotParameter,
+			verification.ReasonNegativeControlHit,
+			verification.ReasonTypedReplayFailed,
+			verification.ReasonSoft404,
+			verification.ReasonSafeTextContainer,
+			verification.ReasonBaselineMatch,
+			verification.ReasonGenericErrorPage:
 			if outcome != learning.OutcomeWAFBlocked {
+				outcome = learning.OutcomeFalsePositive
+			}
+		case verification.ReasonUnstableResponse, verification.ReasonSessionDrift:
+			if outcome != learning.OutcomeWAFBlocked && outcome != learning.OutcomeFalsePositive {
 				outcome = learning.OutcomeUnstable
+			}
+		case verification.ReasonValidationError:
+			if outcome != learning.OutcomeWAFBlocked {
+				outcome = learning.OutcomeFalsePositive
 			}
 		}
 	}
+	r.recordLiveFPOutcome(target.EndpointURL, module, outcome)
 	r.recordLearning(target.EndpointURL, module, outcome)
 	reasons := make([]string, 0, len(result.DowngradeReasons))
 	for _, reason := range result.DowngradeReasons {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/models"
+	"github.com/akha-security/akca/engine/internal/urlutil"
 )
 
 var (
@@ -239,9 +240,5 @@ func headersText(headers map[string]string) string {
 }
 
 func hostFromURL(raw string) string {
-	parts := strings.Split(strings.TrimPrefix(strings.TrimPrefix(raw, "https://"), "http://"), "/")
-	if len(parts) == 0 {
-		return raw
-	}
-	return parts[0]
+	return urlutil.CanonicalHost(raw)
 }

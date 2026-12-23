@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/akha-security/akca/engine/internal/branding"
@@ -13,9 +14,16 @@ import (
 	"github.com/akha-security/akca/engine/internal/storage"
 )
 
+type rootCauseLookupEntry struct {
+	rootCause string
+	endpoints []string
+}
+
 type Builder struct {
-	store *evidencestore.Store
-	db    *storage.DB
+	store           *evidencestore.Store
+	db              *storage.DB
+	rootCauseMu     sync.Mutex
+	rootCauseByScan map[string]map[int64]rootCauseLookupEntry
 }
 
 func NewBuilder(store *evidencestore.Store, db *storage.DB) *Builder {
@@ -66,6 +74,7 @@ func (b *Builder) BuildMeta(opts Options) (Document, error) {
 	if err != nil {
 		return doc, err
 	}
+	b.preloadRootCauseLookup(opts.ScanID)
 	if opts.FastPartial {
 		doc.Metrics = metrics
 	} else {
@@ -143,6 +152,11 @@ func (b *Builder) BuildMeta(opts Options) (Document, error) {
 	}
 	if opts.Template == TemplateAppendix {
 		doc.AppendixNotes = "Technical evidence appendix - raw request/response excerpts are preserved."
+	}
+	if !opts.FastPartial && b.db != nil {
+		if reg, rErr := b.db.ComputeScanRegression(opts.ScanID); rErr == nil && reg != nil {
+			doc.ScanDiff = reg
+		}
 	}
 	return doc, nil
 }
@@ -223,6 +237,7 @@ func (b *Builder) buildManualLeads(opts Options) ([]ManualLeadEntry, error) {
 			}
 		}
 		entry := FindingFromRecord(b.recordForOutput(rec, opts.Redact), opts.Redact)
+		b.enrichFindingRootCause(opts.ScanID, &entry)
 		if reportableFinding(entry, opts.Template) {
 			return nil
 		}
@@ -397,7 +412,58 @@ func FindingFromRecord(rec storage.FindingRecord, redact bool) FindingEntry {
 	if rec.EndpointURL != "" {
 		entry.AffectedInstances = []string{rec.EndpointURL}
 	}
+	entry.VerificationTrace = buildVerificationTrace(entry)
 	return entry
+}
+
+func (b *Builder) preloadRootCauseLookup(scanID string) {
+	if b == nil || b.db == nil || scanID == "" {
+		return
+	}
+	lookup := make(map[int64]rootCauseLookupEntry)
+	if groups, err := b.db.ListFindingGroups(scanID, 500); err == nil {
+		for _, rec := range groups {
+			var g struct {
+				FindingIDs []int64  `json:"finding_ids"`
+				Endpoints  []string `json:"endpoints"`
+				ChainType  string   `json:"chain_type"`
+			}
+			if json.Unmarshal([]byte(rec.GroupJSON), &g) != nil || g.ChainType != "" {
+				continue
+			}
+			for _, fid := range g.FindingIDs {
+				if _, exists := lookup[fid]; !exists {
+					lookup[fid] = rootCauseLookupEntry{
+						rootCause: rec.RootCause,
+						endpoints: append([]string(nil), g.Endpoints...),
+					}
+				}
+			}
+		}
+	}
+	b.rootCauseMu.Lock()
+	if b.rootCauseByScan == nil {
+		b.rootCauseByScan = make(map[string]map[int64]rootCauseLookupEntry)
+	}
+	b.rootCauseByScan[scanID] = lookup
+	b.rootCauseMu.Unlock()
+}
+
+func (b *Builder) enrichFindingRootCause(scanID string, entry *FindingEntry) {
+	if b == nil || entry == nil || entry.ID <= 0 || scanID == "" {
+		return
+	}
+	b.rootCauseMu.Lock()
+	lookup := b.rootCauseByScan[scanID]
+	b.rootCauseMu.Unlock()
+
+	if info, ok := lookup[entry.ID]; ok {
+		entry.RootCause = info.rootCause
+		if len(info.endpoints) > len(entry.AffectedInstances) {
+			entry.AffectedInstances = append([]string(nil), info.endpoints...)
+		}
+		entry.VerificationTrace = buildVerificationTrace(*entry)
+	}
 }
 
 // ReportFinding is the single submission gate used by every output format.
@@ -406,6 +472,7 @@ func FindingFromRecord(rec storage.FindingRecord, redact bool) FindingEntry {
 func (b *Builder) ReportFinding(rec storage.FindingRecord, opts Options) (FindingEntry, bool) {
 	redact := false
 	entry := FindingFromRecord(b.recordForOutput(rec, redact), redact)
+	b.enrichFindingRootCause(opts.ScanID, &entry)
 	return entry, reportableFinding(entry, opts.Template)
 }
 

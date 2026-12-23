@@ -16,11 +16,12 @@ const (
 type LossReason string
 
 const (
-	ReasonHTTP401         LossReason = "http_401_unauthorized"
-	ReasonHTTP403         LossReason = "http_403_forbidden"
-	ReasonLoginRedirect   LossReason = "login_redirect"
-	ReasonTokenExpired    LossReason = "token_expired_json"
-	ReasonSessionDeadlock LossReason = "session_deadlock"
+	ReasonHTTP401             LossReason = "http_401_unauthorized"
+	ReasonHTTP403             LossReason = "http_403_forbidden"
+	ReasonLoginRedirect       LossReason = "login_redirect"
+	ReasonTokenExpired        LossReason = "token_expired_json"
+	ReasonSessionDeadlock     LossReason = "session_deadlock"
+	ReasonSilentGuestFallback LossReason = "silent_guest_fallback"
 )
 
 // SessionCredentials holds active cookies and headers required to maintain authentication.

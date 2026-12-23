@@ -13,6 +13,7 @@ import (
 
 	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/timingblind"
+	"github.com/akha-security/akca/engine/internal/urlutil"
 	"github.com/akha-security/akca/engine/internal/verification"
 )
 
@@ -361,6 +362,8 @@ func medianInt64(vals []int64) int64 {
 	return cp[mid]
 }
 
+const maxSQLiBaselineCacheEntries = 512
+
 func (r *Runner) stableSQLiBaselineAndTiming(ctx context.Context, target ScanTarget) (httpclient.RequestResponse, timingblind.Baseline, bool, string) {
 	key := sqliBaselineCacheKey(target)
 	r.sqliBaselineMu.Lock()
@@ -376,19 +379,32 @@ func (r *Runner) stableSQLiBaselineAndTiming(ctx context.Context, target ScanTar
 			return httpclient.RequestResponse{}, timingblind.Baseline{}, false, ctx.Err().Error()
 		}
 	}
+	if len(r.sqliBaselines) >= maxSQLiBaselineCacheEntries && len(r.sqliBaselineOrder) > 0 {
+		oldest := r.sqliBaselineOrder[0]
+		r.sqliBaselineOrder = r.sqliBaselineOrder[1:]
+		delete(r.sqliBaselines, oldest)
+	}
 	entry := &sqliBaselineCacheEntry{ready: make(chan struct{})}
 	r.sqliBaselines[key] = entry
+	r.sqliBaselineOrder = append(r.sqliBaselineOrder, key)
 	r.sqliBaselineMu.Unlock()
 
+	completed := false
+	defer func() {
+		if !completed || !entry.result.ok {
+			// A follow-up pass can encounter a recovered host. Keep single-flight
+			// sharing for current callers, but let later work obtain a new baseline.
+			r.sqliBaselineMu.Lock()
+			if cur, exists := r.sqliBaselines[key]; exists && cur == entry {
+				delete(r.sqliBaselines, key)
+			}
+			r.sqliBaselineMu.Unlock()
+		}
+		close(entry.ready)
+	}()
+
 	entry.result = r.collectSQLiBaselineAndTiming(ctx, target)
-	if !entry.result.ok {
-		// A follow-up pass can encounter a recovered host. Keep single-flight
-		// sharing for current callers, but let later work obtain a new baseline.
-		r.sqliBaselineMu.Lock()
-		delete(r.sqliBaselines, key)
-		r.sqliBaselineMu.Unlock()
-	}
-	close(entry.ready)
+	completed = true
 	return entry.result.baseline, entry.result.timing, entry.result.ok, entry.result.reason
 }
 
@@ -398,6 +414,7 @@ func (r *Runner) collectSQLiBaselineAndTiming(ctx context.Context, target ScanTa
 	const samplesWanted = 5
 	value := nativeTargetValue(target)
 	samples := make([]int64, 0, samplesWanted)
+	bodies := make([]string, 0, samplesWanted)
 	var first httpclient.RequestResponse
 	haveFirst := false
 
@@ -426,6 +443,7 @@ func (r *Runner) collectSQLiBaselineAndTiming(ctx context.Context, target ScanTa
 			ms = time.Since(start).Milliseconds()
 		}
 		samples = append(samples, ms)
+		bodies = append(bodies, rr.Response.Body)
 
 		if !haveFirst {
 			if !sqliBaselineStatusAllowed(target.Method, rr.Response.StatusCode) {
@@ -450,6 +468,9 @@ func (r *Runner) collectSQLiBaselineAndTiming(ctx context.Context, target ScanTa
 	}
 	if !haveFirst {
 		return sqliBaselineSnapshot{ok: false, reason: "baseline probe failed"}
+	}
+	if len(bodies) >= 2 {
+		r.learnEndpointVolatility(target, bodies)
 	}
 	return sqliBaselineSnapshot{baseline: first, timing: timingblind.Calibrate(samples), ok: true}
 }
@@ -750,9 +771,5 @@ func (r *Runner) techDatabaseHint(endpointURL string) string {
 }
 
 func hostFromModuleURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return ""
-	}
-	return strings.ToLower(u.Hostname())
+	return urlutil.CanonicalHost(raw)
 }

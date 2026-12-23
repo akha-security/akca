@@ -37,6 +37,13 @@ type Engine struct {
 	limits   Limits
 	requests atomic.Int64
 	deferred atomic.Int64
+	unlocked atomic.Int32
+}
+
+// UnlockedCount returns how many accessible endpoint variants were confirmed
+// and fed back into discovery during this bypass pass.
+func (e *Engine) UnlockedCount() int {
+	return int(e.unlocked.Load())
 }
 
 type Limits struct {
@@ -87,6 +94,11 @@ func (e *Engine) Run(ctx context.Context) error {
 	go func() {
 		defer wg.Done()
 		defer close(entryCh)
+		defer func() {
+			if rec := recover(); rec != nil {
+				_ = e.emit("bypass403_producer_recovered", fmt.Sprintf("recovered panic in bypass403 producer: %v", rec), map[string]interface{}{"scan_id": e.scanID})
+			}
+		}()
 		produced := 0
 		for {
 			if produced >= e.limits.MaxEntries {
@@ -234,6 +246,33 @@ func (e *Engine) processEntry(ctx context.Context, entry fuzzing.QueueEntry) {
 		})
 
 		if succeeded {
+			e.unlocked.Add(1)
+			respBody := rr.Response.Body
+			if len(respBody) > 4096 {
+				respBody = respBody[:4096]
+			}
+			method := attempt.Method
+			if strings.TrimSpace(method) == "" {
+				method = entry.Method
+			}
+			if e.db != nil {
+				_ = e.db.SaveDiscoveredEndpoint(e.scanID, map[string]interface{}{
+					"url":            attempt.URL,
+					"method":         method,
+					"normalized_url": attempt.URL,
+					"source":         "bypass403_unlocked",
+					"confidence":     0.98,
+					"why_discovered": "accessible variant unlocked by 403/401 bypass (" + attempt.Label + ")",
+					"request_template": map[string]interface{}{
+						"method":           method,
+						"url":              attempt.URL,
+						"headers":          attempt.Headers,
+						"response_status":  rr.Response.StatusCode,
+						"response_headers": rr.Response.Headers,
+						"response_body":    respBody,
+					},
+				})
+			}
 			successEvent := "four_oh_three_bypass_succeeded"
 			if baseline.StatusCode == http.StatusUnauthorized {
 				successEvent = "four_oh_one_bypass_succeeded"

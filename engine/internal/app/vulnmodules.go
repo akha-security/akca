@@ -219,6 +219,7 @@ func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) (resultE
 		if err != nil {
 			return err
 		}
+		targets, _ = runner.PrioritizeTargetsByAnomaly(targets)
 	}
 	// Save before returning even if the next iteration observes cancellation.
 	defer func() {
@@ -245,7 +246,17 @@ func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) (resultE
 		if !e.session.Config.AllowsModule(item.name) {
 			continue
 		}
-		pending := runner.PendingTargets(item.name, targets)
+		moduleTargets := targets
+		if item.name == "sqli" {
+			moduleTargets = runner.SQLiHeaderTargets(targets)
+		}
+		if item.name == "tenant_isolation" || item.name == "idor" || item.name == "bfla" {
+			runner.PrepareAuthMatrix(ctx, targets)
+			if item.name == "idor" || item.name == "tenant_isolation" {
+				moduleTargets = runner.AuthMatrixTargets(targets)
+			}
+		}
+		pending := runner.PendingTargets(item.name, moduleTargets)
 		if stage == "priority" && capturedContentModule(item.name) {
 			captured := make([]modules.ScanTarget, 0, len(pending))
 			for _, target := range pending {
@@ -271,6 +282,9 @@ func (e *Engine) runVulnModulesStage(ctx context.Context, stage string) (resultE
 			"new_inputs": stage == "followup" && initialModule(item.name),
 		})
 		findings, err := runner.RunModule(ctx, item.name, pending)
+		if len(findings) > 0 {
+			targets = runner.BoostTargetsFromFindings(targets, findings)
+		}
 		status := runner.LastModuleStatus(item.name)
 		var reason string
 		switch {

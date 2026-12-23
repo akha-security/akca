@@ -40,6 +40,69 @@ func TestXSSSignalConfirmedAcceptsExecutableEventHandler(t *testing.T) {
 	}
 }
 
+func TestXSSRejectsPreexistingJavascriptAndEventAttrs(t *testing.T) {
+	base := `<html><body>` +
+		`<a href="javascript:void(0)" onclick="SendEmail('parola')">Forgot</a>` +
+		`<button onclick="window.print()">Print</button>` +
+		`<a href="?act=guest&act2=duyurular&genel=akca-xss-base&frm=0">List</a>` +
+		`</body></html>`
+
+	t.Run("javascript payload reflected in relative query string", func(t *testing.T) {
+		p := payloadgen.Payload{Value: `javascript:alert(1)`}
+		body := `<html><body>` +
+			`<a href="javascript:void(0)" onclick="SendEmail('parola')">Forgot</a>` +
+			`<button onclick="window.print()">Print</button>` +
+			`<a href="?act=guest&act2=duyurular&genel=javascript:alert(1)&frm=0">List</a>` +
+			`</body></html>`
+		if sig := detectXSSSignal(p, body, base); sig != "" {
+			t.Fatalf("expected no XSS signal for relative query reflection, got %q", sig)
+		}
+		if xssExecutableReflection(body, p.Value) {
+			t.Fatal("pre-existing javascript:void(0) must not match unrelated query reflection")
+		}
+		if xssSignalConfirmed(p, body, base, "reflected") {
+			t.Fatal("pre-existing javascript:void(0) must not confirm XSS")
+		}
+	})
+
+	t.Run("onclick payload reflected harmlessly alongside preexisting onclick", func(t *testing.T) {
+		p := payloadgen.Payload{Value: `" onclick=alert(1) "`}
+		body := `<html><body>` +
+			`<button onclick="window.print()">Print</button>` +
+			`<a href='?q=" onclick=alert(1) "'>Link</a>` +
+			`</body></html>`
+		if xssExecutableReflection(body, p.Value) {
+			t.Fatal("pre-existing onclick handler must not match unrelated payload reflection")
+		}
+	})
+
+	t.Run("javascript payload inside JS string literal within preexisting javascript href", func(t *testing.T) {
+		p := payloadgen.Payload{Value: `javascript:alert(1)`}
+		body := `<html><body><a href="javascript:openUrl('?genel=javascript:alert(1)')">Open</a></body></html>`
+		if xssExecutableReflection(body, p.Value) {
+			t.Fatal("javascript payload inside quoted JS string literal in href must not trigger XSS")
+		}
+	})
+
+	t.Run("real executable URL scheme and event handler reflections still confirm", func(t *testing.T) {
+		cases := []struct {
+			payload string
+			body    string
+		}{
+			{`javascript:alert(1)`, `<html><body><a href="javascript:alert(1)">Click</a></body></html>`},
+			{`javascript:alert(1)`, `<html><body><object data="javascript:alert(1)"></object></body></html>`},
+			{`" onclick=alert(1) autofocus="`, `<html><body><input value="" onclick=alert(1) autofocus=""></body></html>`},
+			{`';alert(1)//`, `<html><body><a href="javascript:go('';alert(1)//')">Run</a></body></html>`},
+			{`&#106;&#97;&#118;&#97;&#115;&#99;&#114;&#105;&#112;&#116;&#58;alert(1)`, `<html><body><a href="&#106;&#97;&#118;&#97;&#115;&#99;&#114;&#105;&#112;&#116;&#58;alert(1)">Encoded</a></body></html>`},
+		}
+		for _, tc := range cases {
+			if !xssExecutableReflection(tc.body, tc.payload) {
+				t.Fatalf("expected executable reflection for payload=%q body=%q", tc.payload, tc.body)
+			}
+		}
+	})
+}
+
 func TestCmdInjRequiresMultipleMarkers(t *testing.T) {
 	p := payloadgen.Payload{Value: `|id`}
 	if cmdInjSignalConfirmed(p, "uid=1000 only", "", "separator_output") {

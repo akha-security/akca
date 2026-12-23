@@ -42,6 +42,7 @@ func NewCrawlerBrowserWithSessionAndPoolSize(pool *Pool, do PageFetcher, proxyUR
 	renderer.SetSession(headers, cookies)
 	renderer.persistent = true
 	renderer.interactive = true
+	renderer.skipMediaResources = true
 	return &CrawlerBrowser{do: do, renderer: renderer}
 }
 

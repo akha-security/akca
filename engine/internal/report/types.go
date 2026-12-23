@@ -104,28 +104,35 @@ type HTTPEvidence struct {
 	DOMSnapshotRef    string                                  `json:"dom_snapshot_ref,omitempty"`
 }
 
+type VerificationStep struct {
+	Check  string `json:"check"`
+	Status string `json:"status"`
+	Detail string `json:"detail"`
+}
+
 type FindingEntry struct {
-	ID                int64        `json:"id"`
-	Title             string       `json:"title"`
-	Summary           string       `json:"summary"`
-	Description       string       `json:"description"`
-	Severity          string       `json:"severity"`
-	Confidence        string       `json:"confidence"`
-	ConfidenceScore   float64      `json:"confidence_score"`
-	ConfidenceExplain string       `json:"confidence_explanation"`
-	VulnClass         string       `json:"vuln_class"`
-	CWE               []string     `json:"cwe,omitempty"`
-	OWASPTop102025    []string     `json:"owasp_top_10_2025,omitempty"`
-	EndpointURL       string       `json:"endpoint_url"`
-	Parameter         string       `json:"parameter"`
-	ReproductionSteps []string     `json:"reproduction_steps"`
-	Impact            string       `json:"impact"`
-	Remediation       string       `json:"remediation"`
-	EvidenceSummary   string       `json:"evidence_summary"`
-	HTTPEvidence      HTTPEvidence `json:"http_evidence"`
-	AffectedInstances []string     `json:"affected_instances"`
-	RootCause         string       `json:"root_cause,omitempty"`
-	ReplayCommand     string       `json:"replay_command,omitempty"`
+	ID                int64              `json:"id"`
+	Title             string             `json:"title"`
+	Summary           string             `json:"summary"`
+	Description       string             `json:"description"`
+	Severity          string             `json:"severity"`
+	Confidence        string             `json:"confidence"`
+	ConfidenceScore   float64            `json:"confidence_score"`
+	ConfidenceExplain string             `json:"confidence_explanation"`
+	VulnClass         string             `json:"vuln_class"`
+	CWE               []string           `json:"cwe,omitempty"`
+	OWASPTop102025    []string           `json:"owasp_top_10_2025,omitempty"`
+	EndpointURL       string             `json:"endpoint_url"`
+	Parameter         string             `json:"parameter"`
+	ReproductionSteps []string           `json:"reproduction_steps"`
+	Impact            string             `json:"impact"`
+	Remediation       string             `json:"remediation"`
+	EvidenceSummary   string             `json:"evidence_summary"`
+	HTTPEvidence      HTTPEvidence       `json:"http_evidence"`
+	VerificationTrace []VerificationStep `json:"verification_trace,omitempty"`
+	AffectedInstances []string           `json:"affected_instances"`
+	RootCause         string             `json:"root_cause,omitempty"`
+	ReplayCommand     string             `json:"replay_command,omitempty"`
 }
 
 type ManualLeadEntry struct {
@@ -201,6 +208,7 @@ type Document struct {
 	PathDiscoveries   []PathDiscoveryEntry         `json:"path_discoveries,omitempty"`
 	Coverage          []CoverageEntry              `json:"coverage,omitempty"`
 	ModuleAssessments []storage.ModuleAssessment   `json:"module_assessments,omitempty"`
+	ScanDiff          *storage.ScanRegression      `json:"scan_diff,omitempty"`
 	Warnings          []string                     `json:"warnings,omitempty"`
 	AppendixNotes     string                       `json:"appendix_notes,omitempty"`
 }

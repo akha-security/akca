@@ -55,11 +55,15 @@ func (r *Runner) runNoSQLi(ctx context.Context, target ScanTarget) []ModuleFindi
 		target.Method,
 	)
 	for _, gen := range payloadsForClass(target.Payloads.Payloads, "nosql") {
-		if !gen.WAFAdapted || strings.TrimSpace(gen.Value) == "" {
+		if gen.IsNegativeControl || gen.IsControl || !gen.WAFAdapted || strings.TrimSpace(gen.Value) == "" {
 			continue
 		}
+		mode := "query"
+		if jsonBodySurface(target) {
+			mode = "json"
+		}
 		probes = append(probes, nosql.Probe{
-			Name: gen.Variant, Value: gen.Value, Signal: gen.ExpectedSignal, Mode: "query",
+			Name: gen.Variant, Value: gen.Value, Signal: gen.ExpectedSignal, Mode: mode,
 		})
 	}
 

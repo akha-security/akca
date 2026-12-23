@@ -28,6 +28,7 @@ func (r *Runner) LoadTargetsFromDB(limit int) ([]ScanTarget, error) {
 	if err != nil {
 		return nil, err
 	}
+	targets = deduplicateTargetFamilies(targets, r.cfg.ForceActiveScanURLs)
 	return r.planAndCapTargets(targets, limit)
 }
 
@@ -238,6 +239,7 @@ func (r *Runner) LoadTargetsWithEndpointsFromDB(limit int) ([]ScanTarget, error)
 			targets[i].ObservedComplete = observed.complete
 		}
 	}
+	targets = deduplicateTargetFamilies(targets, r.cfg.ForceActiveScanURLs)
 	selected, err := r.planAndCapBalancedTargets(targets, limit)
 	if err == nil {
 		r.AdjustCategoryBudgetsFromTargets(selected)
@@ -533,6 +535,7 @@ func (r *Runner) loadParameterTargets(limit int) ([]ScanTarget, error) {
 			RequestTemplate: reflection.RequestTemplate{
 				Method: param.Method, URL: param.EndpointURL, Headers: param.Headers,
 				Body: param.BodyTemplate, ContentType: param.ContentType,
+				AllowNewFields: strings.EqualFold(param.Location, "multipart"),
 			},
 		})
 	}
@@ -550,7 +553,7 @@ func (r *Runner) fallbackTargetsFromEndpoints(limit int) ([]ScanTarget, error) {
 	seen := map[string]struct{}{}
 	var targets []ScanTarget
 	headerParams := []string{"User-Agent", "Referer", "X-Forwarded-For", "Cookie"}
-	includeHeaders := r.cfg.Explicit.EnableWAFBypassHeaders
+	includeHeaders := r.cfg.EnableWAFBypassHeaders
 
 	for _, ep := range endpoints {
 		if !r.scope.IsInScope(ep.URL) {
@@ -722,21 +725,162 @@ func pathSegmentLooksLikeIdentifier(segment string) bool {
 	if segment == "" {
 		return false
 	}
-	if segment[0] >= '0' && segment[0] <= '9' {
+	if isAllASCIIDigits(segment) {
 		return true
 	}
 	if loaderPathUUIDRe.MatchString(segment) || loaderPathULIDRe.MatchString(segment) || loaderPathHexRe.MatchString(segment) {
 		return true
 	}
 	if loaderPathB64Re.MatchString(segment) {
-		hasDigit, hasUpper := false, false
+		hasLower, hasDigit, hasUpper := false, false, false
 		for _, char := range segment {
+			hasLower = hasLower || (char >= 'a' && char <= 'z')
 			hasDigit = hasDigit || (char >= '0' && char <= '9')
 			hasUpper = hasUpper || (char >= 'A' && char <= 'Z')
 		}
-		return hasDigit || hasUpper || strings.ContainsAny(segment, "_-")
+		return (hasLower && hasUpper && hasDigit) || ((hasUpper || hasDigit) && strings.HasSuffix(segment, "="))
 	}
 	return false
+}
+
+const maxTargetsPerRouteFamily = 3
+
+var loaderCanonicalHexRe = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalFamilyPath(rawPath string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || trimmed == "/" {
+		return "/"
+	}
+	hasTrailing := strings.HasSuffix(trimmed, "/") && len(trimmed) > 1
+	segs := strings.Split(strings.Trim(trimmed, "/"), "/")
+	for i, seg := range segs {
+		decoded, err := url.PathUnescape(seg)
+		if err != nil {
+			decoded = seg
+		}
+		if decoded == "" {
+			continue
+		}
+		if isAllASCIIDigits(decoded) ||
+			loaderPathUUIDRe.MatchString(decoded) ||
+			loaderPathULIDRe.MatchString(decoded) ||
+			loaderCanonicalHexRe.MatchString(decoded) {
+			segs[i] = ":id"
+		}
+	}
+	out := "/" + strings.Join(segs, "/")
+	if hasTrailing {
+		out += "/"
+	}
+	return out
+}
+
+func targetFamilyKey(t ScanTarget) string {
+	method := strings.ToUpper(strings.TrimSpace(t.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	param := strings.TrimSpace(t.Parameter)
+	loc := strings.ToLower(strings.TrimSpace(t.Location))
+	u, err := url.Parse(t.EndpointURL)
+	if err != nil || u.Host == "" {
+		return method + "|||" + t.EndpointURL + "||" + param + "|" + loc
+	}
+	qKeys := make([]string, 0, len(u.Query()))
+	for k := range u.Query() {
+		qKeys = append(qKeys, k)
+	}
+	sort.Strings(qKeys)
+	return method + "|" + strings.ToLower(u.Scheme) + "|" + strings.ToLower(u.Host) + "|" +
+		canonicalFamilyPath(u.EscapedPath()) + "|" + strings.Join(qKeys, ",") + "|" + param + "|" + loc
+}
+
+func targetRetentionScore(t ScanTarget, forced []string) int {
+	score := t.Priority
+	if targeting.ForcedURL(t.EndpointURL, forced) {
+		score += 10000
+	}
+	if t.ObservedResponse != nil || t.ObservedComplete ||
+		(t.Profile.ReflectionKind != "" && t.Profile.ReflectionKind != reflection.ReflectionRemoved) {
+		score += 500
+	}
+	if len(t.Payloads.Payloads) > 0 || len(t.Payloads.TestCases) > 0 {
+		score += 200
+	}
+	if t.BodyTemplate != "" || t.RequestTemplate.Body != "" {
+		score += 100
+	}
+	return score
+}
+
+func deduplicateTargetFamilies(targets []ScanTarget, forced []string) []ScanTarget {
+	if len(targets) <= 1 {
+		return targets
+	}
+	type indexedTarget struct {
+		idx    int
+		forced bool
+		score  int
+	}
+	familyOrder := make([]string, 0, len(targets))
+	buckets := make(map[string][]indexedTarget)
+	for i, t := range targets {
+		key := targetFamilyKey(t)
+		if _, exists := buckets[key]; !exists {
+			familyOrder = append(familyOrder, key)
+		}
+		buckets[key] = append(buckets[key], indexedTarget{
+			idx:    i,
+			forced: targeting.ForcedURL(t.EndpointURL, forced),
+			score:  targetRetentionScore(t, forced),
+		})
+	}
+	keep := make([]bool, len(targets))
+	for _, key := range familyOrder {
+		bucket := buckets[key]
+		if len(bucket) <= maxTargetsPerRouteFamily {
+			for _, item := range bucket {
+				keep[item.idx] = true
+			}
+			continue
+		}
+		sort.SliceStable(bucket, func(i, j int) bool {
+			if bucket[i].forced != bucket[j].forced {
+				return bucket[i].forced
+			}
+			if bucket[i].score != bucket[j].score {
+				return bucket[i].score > bucket[j].score
+			}
+			return bucket[i].idx < bucket[j].idx
+		})
+		kept := 0
+		for _, item := range bucket {
+			if item.forced || kept < maxTargetsPerRouteFamily {
+				keep[item.idx] = true
+				kept++
+			}
+		}
+	}
+	out := make([]ScanTarget, 0, len(targets))
+	for i, t := range targets {
+		if keep[i] {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 func makeProfileKey(method, endpointURL, param, location string) string {

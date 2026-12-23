@@ -69,13 +69,36 @@ func (e *Engine) Run(ctx context.Context, baseURLs []string) error {
 }
 
 func (e *Engine) RunWithHints(ctx context.Context, baseURLs []string, hintsByHost map[string][]string) error {
+	return e.RunWithHintsAndPaths(ctx, baseURLs, hintsByHost, nil)
+}
+
+func (e *Engine) RunWithHintsAndPaths(ctx context.Context, baseURLs []string, hintsByHost map[string][]string, extraPathsByHost map[string][]string) error {
 	for _, base := range baseURLs {
 		e.soft404.Calibrate(ctx, e.client, base)
 	}
 	var tasks []FuzzTask
 	for _, base := range baseURLs {
-		hints := hintsByHost[hostFromURL(base)]
+		host := hostFromURL(base)
+		hints := hintsByHost[host]
 		tasks = append(tasks, BuildTasksForTech(base, hints)...)
+		if extras := extraPathsByHost[host]; len(extras) > 0 {
+			trimmedBase := strings.TrimRight(base, "/")
+			limit := len(extras)
+			if limit > 24 {
+				limit = 24
+			}
+			for _, p := range extras[:limit] {
+				if !strings.HasPrefix(p, "/") {
+					p = "/" + p
+				}
+				tasks = append(tasks, FuzzTask{
+					URL:      trimmedBase + p,
+					Method:   http.MethodGet,
+					Category: CategoryAPI,
+					Path:     p,
+				})
+			}
+		}
 	}
 	return e.RunTasks(ctx, tasks)
 }

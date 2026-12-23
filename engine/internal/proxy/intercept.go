@@ -45,6 +45,12 @@ func NewInterceptServer(db *storage.DB, scopeEngine *scope.Engine, sessionID str
 	}
 }
 
+func (s *InterceptServer) SetOnCapture(fn func(TrafficRecord)) {
+	s.mu.Lock()
+	s.onCapture = fn
+	s.mu.Unlock()
+}
+
 func (s *InterceptServer) Start(addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -113,8 +119,11 @@ func (s *InterceptServer) handle(w http.ResponseWriter, r *http.Request) {
 	rw := &captureWriter{ResponseWriter: w, record: &rec}
 	proxy.ServeHTTP(rw, r)
 	s.persist(rec)
-	if s.onCapture != nil {
-		s.onCapture(rec)
+	s.mu.Lock()
+	onCapture := s.onCapture
+	s.mu.Unlock()
+	if onCapture != nil {
+		onCapture(rec)
 	}
 }
 

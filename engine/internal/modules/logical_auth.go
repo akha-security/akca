@@ -38,6 +38,6 @@ func (r *Runner) probeAsProfileWithValue(ctx context.Context, profile config.Aut
 	if err != nil {
 		return httpclient.RequestResponse{}, err
 	}
-	headers = mergeHeaders(headers, r.wafHeaders(target.EndpointURL))
+	headers = mergeHeaders(headers, r.wafHeadersForModule("logical_auth", target.EndpointURL))
 	return client.DoWithAuthProfile(ctx, effectiveMethod(method, location), probeURL, body, headers, profile)
 }

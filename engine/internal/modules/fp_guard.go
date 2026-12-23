@@ -1,6 +1,7 @@
 package modules
 
 import (
+	"net/url"
 	"strings"
 
 	"github.com/akha-security/akca/engine/internal/deeptraversal"
@@ -416,6 +417,9 @@ func ssrfSignalConfirmed(p payloadgen.Payload, baseline, probe httpclient.Respon
 	if injectionPayloadReflected(p.Value, probe.Body, baseline.Body) {
 		return false
 	}
+	if ssrfStrippedURLReflected(p.Value, probe.Body, baseline.Body) {
+		return false
+	}
 	if strings.Contains(body, "blocked by policy") || strings.Contains(body, "is blocked") ||
 		strings.Contains(body, "request blocked") || strings.Contains(body, "access denied") {
 		return false
@@ -426,10 +430,7 @@ func ssrfSignalConfirmed(p payloadgen.Payload, baseline, probe httpclient.Respon
 	}
 	switch signal {
 	case "aws_metadata":
-		return newMarkerCount(body, base, []string{
-			"ami-id", "instance-id", "instance-type", "local-hostname",
-			"iam/security-credentials", "security-credentials/", "accesskeyid", "secretaccesskey",
-		}) >= 1
+		return awsMetadataDetected(body, base)
 	case "gcp_metadata":
 		if strings.EqualFold(headerCI(probe.Headers, "Metadata-Flavor"), "Google") {
 			return newMarkerCount(body, base, []string{
@@ -480,26 +481,7 @@ func ssrfSignalConfirmed(p payloadgen.Payload, baseline, probe httpclient.Respon
 		if probe.StatusCode != 0 && (probe.StatusCode < 200 || probe.StatusCode >= 300) {
 			return false
 		}
-		// Check for internal service markers
-		for _, marker := range []string{
-			"docker engine", "kubernetes.io/serviceaccount",
-			"redis_version", "+pong", "root:x:0:0:",
-		} {
-			if strings.Contains(body, marker) && !strings.Contains(base, marker) {
-				return true
-			}
-		}
-		if newMarkerCount(body, base, []string{"apiversion", "goversion", "gitcommit", "kernelversion"}) >= 2 {
-			return true
-		}
-		if newMarkerCount(body, base, []string{"datacenter", "node_name", "node_id", "server_name"}) >= 2 {
-			return true
-		}
-		if newMarkerCount(body, base, []string{"apiversion", `"kind"`, `"items"`}) >= 2 {
-			return true
-		}
-		if strings.Contains(body, "[extensions]") && strings.Contains(body, "for 16-bit app support") &&
-			!strings.Contains(base, "[extensions]") {
+		if ssrfInternalServiceMarker(body, base) {
 			return true
 		}
 		if probe.StatusCode >= 200 && probe.StatusCode < 300 &&
@@ -589,11 +571,124 @@ func canonicalSSRFSignal(p payloadgen.Payload, signal string) string {
 func newMarkerCount(body, baseline string, markers []string) int {
 	count := 0
 	for _, marker := range markers {
-		if strings.Contains(body, marker) && !strings.Contains(baseline, marker) {
+		if containsMarkerToken(body, marker) && !containsMarkerToken(baseline, marker) {
 			count++
 		}
 	}
 	return count
+}
+
+func containsMarkerToken(haystack, marker string) bool {
+	if marker == "" || haystack == "" {
+		return false
+	}
+	needStart := isMarkerWordChar(marker[0])
+	needEnd := isMarkerWordChar(marker[len(marker)-1])
+	for pos := 0; pos <= len(haystack)-len(marker); {
+		idx := strings.Index(haystack[pos:], marker)
+		if idx < 0 {
+			return false
+		}
+		start := pos + idx
+		end := start + len(marker)
+		startOK := !needStart || start == 0 || !isMarkerWordChar(haystack[start-1])
+		endOK := !needEnd || end == len(haystack) || !isMarkerWordChar(haystack[end])
+		if startOK && endOK {
+			return true
+		}
+		pos = start + 1
+	}
+	return false
+}
+
+func isMarkerWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+func ssrfStrippedURLReflected(payload, body, baseline string) bool {
+	u, err := url.Parse(strings.TrimSpace(payload))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	candidates := []string{u.Host + u.RequestURI()}
+	if len(u.Path) >= 12 && strings.Contains(u.Path, "/") {
+		candidates = append(candidates, u.Path)
+	}
+	bodyVariants := reflectionDecodeVariants(body)
+	baselineVariants := reflectionDecodeVariants(baseline)
+	for _, raw := range candidates {
+		needle := strings.ToLower(strings.TrimSpace(raw))
+		if needle == "" {
+			continue
+		}
+		for _, candidate := range bodyVariants {
+			if !strings.Contains(candidate, needle) {
+				continue
+			}
+			inBaseline := false
+			for _, control := range baselineVariants {
+				if strings.Contains(control, needle) {
+					inBaseline = true
+					break
+				}
+			}
+			if !inBaseline {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func awsMetadataDetected(body, base string) bool {
+	if newMarkerCount(body, base, []string{
+		"ami-id", "instance-id", "instance-type", "local-hostname",
+		"iam/security-credentials", "security-credentials/", "accesskeyid", "secretaccesskey",
+	}) >= 1 {
+		return true
+	}
+	return newMarkerCount(body, base, []string{
+		"instanceid", "accountid", "availabilityzone", "imageid", "instancetype", "privateip", "pendingtime",
+	}) >= 2
+}
+
+func ssrfInternalServiceMarker(body, base string) bool {
+	for _, marker := range []string{
+		"docker engine", "kubernetes.io/serviceaccount",
+		"redis_version", "+pong", "root:x:0:0:",
+	} {
+		if strings.Contains(body, marker) && !strings.Contains(base, marker) {
+			return true
+		}
+	}
+	if (strings.Contains(body, "nobody:x:") || strings.Contains(body, "sshd:x:")) &&
+		(strings.Contains(body, "/bin/") || strings.Contains(body, "/sbin/")) &&
+		!strings.Contains(base, "nobody:x:") && !strings.Contains(base, "sshd:x:") {
+		return true
+	}
+	if newMarkerCount(body, base, []string{"apiversion", "goversion", "gitcommit", "kernelversion"}) >= 2 {
+		return true
+	}
+	if newMarkerCount(body, base, []string{"datacenter", "node_name", "node_id", "server_name"}) >= 2 {
+		return true
+	}
+	if newMarkerCount(body, base, []string{"apiversion", `"kind"`, `"items"`}) >= 2 {
+		return true
+	}
+	if newMarkerCount(body, base, []string{"cluster_name", "cluster_uuid", "tagline"}) >= 2 {
+		return true
+	}
+	if strings.Contains(body, "# help ") && strings.Contains(body, "# type ") && !strings.Contains(base, "# help ") {
+		return true
+	}
+	if newMarkerCount(body, base, []string{`"status":"up"`, `"components"`, `"diskspace"`}) >= 2 {
+		return true
+	}
+	if strings.Contains(body, "[extensions]") && strings.Contains(body, "for 16-bit app support") &&
+		!strings.Contains(base, "[extensions]") {
+		return true
+	}
+	return false
 }
 
 func isGenericSSRFErrorBody(lowerBody string) bool {
@@ -602,6 +697,11 @@ func isGenericSSRFErrorBody(lowerBody string) bool {
 		"gateway timeout", "service unavailable", "invalid url", "invalid target",
 		"connection refused", "could not resolve", "name or service not known",
 		"failed to fetch", "unable to connect", "forbidden", "unauthorized",
+		"bad request", "not allowed", "malformed url", "invalid host",
+		"dns lookup failed", "host not allowed",
+		"yetkiniz bulunmamaktadır", "yetkiniz yok", "sayfa bulunamadı",
+		"erişim engellendi", "geçersiz parametre", "geçersiz istek",
+		"geçersiz url", "hata oluştu",
 	} {
 		if strings.Contains(lowerBody, marker) {
 			return true

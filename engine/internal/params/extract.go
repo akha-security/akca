@@ -24,21 +24,33 @@ import (
 var volatileHeaders = map[string]struct{}{
 	"date": {}, "set-cookie": {}, "age": {}, "expires": {},
 	"last-modified": {}, "etag": {}, "keep-alive": {}, "connection": {},
+	"content-length": {}, "content-security-policy": {}, "content-security-policy-report-only": {},
+	"server-timing": {}, "x-ratelimit-limit": {}, "x-ratelimit-remaining": {}, "x-ratelimit-reset": {},
+	"ratelimit-limit": {}, "ratelimit-remaining": {}, "ratelimit-reset": {},
 	"x-request-id": {}, "x-requestid": {}, "request-id": {}, "x-correlation-id": {},
-	"x-trace-id": {}, "cf-ray": {}, "x-amz-cf-id": {}, "x-amz-request-id": {},
-	"x-runtime": {}, "x-response-time": {}, "report-to": {}, "nel": {},
-	"x-served-by": {}, "x-cache": {}, "x-timer": {}, "via": {},
+	"x-trace-id": {}, "x-amzn-trace-id": {}, "traceparent": {}, "tracestate": {},
+	"cf-ray": {}, "cf-cache-status": {}, "x-amz-cf-id": {}, "x-amz-request-id": {},
+	"x-vercel-id": {}, "x-fastly-request-id": {}, "x-varnish": {}, "x-cache-hits": {},
+	"x-runtime": {}, "x-response-time": {}, "x-envoy-upstream-service-time": {},
+	"report-to": {}, "nel": {}, "x-served-by": {}, "x-cache": {}, "x-timer": {}, "via": {},
+	"x-nonce": {}, "x-csrf-token": {},
 }
 
 var (
-	reInputName  = regexp.MustCompile(`(?i)<input[^>]+name=["']([^"']+)["']`)
-	reInputID    = regexp.MustCompile(`(?i)<input[^>]+id=["']([^"']+)["']`)
-	reHidden     = regexp.MustCompile(`(?i)<input[^>]+type=["']hidden["'][^>]+name=["']([^"']+)["']`)
-	reDataAttr   = regexp.MustCompile(`(?i)\sdata-([a-z0-9_-]+)=`)
-	reOAuthParam = regexp.MustCompile(`(?i)(code|state|redirect_uri|client_id|scope)=`)
-	reGraphQLVar = regexp.MustCompile(`(?i)"variables"\s*:\s*\{([^}]+)\}`)
-	reJSParam    = regexp.MustCompile(`(?i)(?:params|query|data)\s*:\s*\{([^}]{1,500})\}`)
-	reStateBlob  = regexp.MustCompile(`(?i)__INITIAL_STATE__|window\.__STATE__|__PRELOADED_STATE__`)
+	reInputName        = regexp.MustCompile(`(?i)<input[^>]+name=["']([^"']+)["']`)
+	reInputID          = regexp.MustCompile(`(?i)<input[^>]+id=["']([^"']+)["']`)
+	reHidden           = regexp.MustCompile(`(?i)<input[^>]+type=["']hidden["'][^>]+name=["']([^"']+)["']`)
+	reHiddenRev        = regexp.MustCompile(`(?i)<input[^>]+name=["']([^"']+)["'][^>]+type=["']hidden["']`)
+	reSelectName       = regexp.MustCompile(`(?i)<select[^>]+name=["']([^"']+)["']`)
+	reTextareaName     = regexp.MustCompile(`(?i)<textarea[^>]+name=["']([^"']+)["']`)
+	reButtonName       = regexp.MustCompile(`(?i)<button[^>]+name=["']([^"']+)["']`)
+	reDataAttr         = regexp.MustCompile(`(?i)\sdata-([a-z0-9_-]+)=`)
+	reOAuthParam       = regexp.MustCompile(`(?i)(code|state|redirect_uri|client_id|scope)=`)
+	reGraphQLVar       = regexp.MustCompile(`(?i)"variables"\s*:\s*\{([^}]+)\}`)
+	reJSParam          = regexp.MustCompile(`(?i)(?:params|query|data)\s*:\s*\{([^}]{1,500})\}`)
+	reURLSearchParamJS = regexp.MustCompile(`(?i)(?:searchParams|URLSearchParams[^;\n]*)\.(?:get|has|set|append)\(\s*["']([^"']+)["']`)
+	reRouterQueryJS    = regexp.MustCompile(`(?i)router\.query\.([A-Za-z_][A-Za-z0-9_]*)`)
+	reStateBlob        = regexp.MustCompile(`(?i)__INITIAL_STATE__|window\.__STATE__|__PRELOADED_STATE__`)
 )
 
 // ExtractPassive discovers parameters from response content without active probing.
@@ -73,7 +85,19 @@ func ExtractPassive(endpointURL, method, contentType, body string, headers map[s
 	for _, m := range reInputName.FindAllStringSubmatch(body, -1) {
 		add(m[1], LocationForm, 75, "html_form_hint")
 	}
+	for _, m := range reSelectName.FindAllStringSubmatch(body, -1) {
+		add(m[1], LocationForm, 75, "html_form_hint")
+	}
+	for _, m := range reTextareaName.FindAllStringSubmatch(body, -1) {
+		add(m[1], LocationForm, 75, "html_form_hint")
+	}
+	for _, m := range reButtonName.FindAllStringSubmatch(body, -1) {
+		add(m[1], LocationForm, 70, "html_form_hint")
+	}
 	for _, m := range reHidden.FindAllStringSubmatch(body, -1) {
+		add(m[1], LocationHidden, 80, "html_form_hint")
+	}
+	for _, m := range reHiddenRev.FindAllStringSubmatch(body, -1) {
 		add(m[1], LocationHidden, 80, "html_form_hint")
 	}
 	for _, m := range reInputID.FindAllStringSubmatch(body, -1) {
@@ -136,6 +160,12 @@ func ExtractPassive(endpointURL, method, contentType, body string, headers map[s
 				add(key, LocationJSBuilder, 72, "js_builder_hint")
 			}
 		}
+	}
+	for _, m := range reURLSearchParamJS.FindAllStringSubmatch(body, -1) {
+		add(m[1], LocationJSBuilder, 82, "js_builder_hint")
+	}
+	for _, m := range reRouterQueryJS.FindAllStringSubmatch(body, -1) {
+		add(m[1], LocationJSBuilder, 82, "js_builder_hint")
 	}
 	if reStateBlob.MatchString(body) {
 		add("__state__", LocationStateBlob, 68, "state_blob_hint")
@@ -310,18 +340,28 @@ func extractPathParamHints(rawURL string) string {
 }
 
 func Fingerprint(status int, body string, durationMs int64, headers map[string]string) ResponseFingerprint {
-	h := sha256.Sum256([]byte(body))
-	// Build a deterministic, stable header signature: drop volatile headers and
-	// sort the rest so the same response always hashes identically (Go map
-	// iteration order is random, which previously made identical headers hash
-	// differently on every call).
+	return FingerprintWithVolatile(status, body, durationMs, headers, nil)
+}
+
+// FingerprintWithVolatile computes a ResponseFingerprint ignoring both built-in
+// volatile headers and per-endpoint dynamic headers observed across baseline retries.
+func FingerprintWithVolatile(status int, body string, durationMs int64, headers map[string]string, extraVolatile map[string]struct{}) ResponseFingerprint {
 	keys := make([]string, 0, len(headers))
 	for k := range headers {
-		if _, vol := volatileHeaders[strings.ToLower(strings.TrimSpace(k))]; vol {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if _, vol := volatileHeaders[lk]; vol {
+			continue
+		}
+		if _, vol := extraVolatile[lk]; vol {
 			continue
 		}
 		keys = append(keys, k)
 	}
+	return fingerprintWithBodyHash(status, body, durationMs, headers, keys)
+}
+
+func fingerprintWithBodyHash(status int, body string, durationMs int64, headers map[string]string, keys []string) ResponseFingerprint {
+	h := sha256.Sum256([]byte(body))
 	sort.Strings(keys)
 	var hb strings.Builder
 	for _, k := range keys {
@@ -338,6 +378,84 @@ func Fingerprint(status int, body string, durationMs int64, headers map[string]s
 		DurationMs: durationMs,
 		HeaderHash: hex.EncodeToString(hh[:]),
 	}
+}
+
+type dynamicMaskSet struct {
+	extraHeaders  map[string]struct{}
+	volatileLines map[string]struct{}
+	active        bool
+}
+
+var (
+	reDynamicUUID  = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+	reDynamicISO   = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?`)
+	reDynamicHex16 = regexp.MustCompile(`\b[0-9a-fA-F]{16,}\b`)
+	reDynamicCSRF  = regexp.MustCompile(`(?i)(<input[^>]+name=["'][^"']*(?:csrf|xsrf|nonce|_token)[^"']*["'][^>]+value=["'])[^"']*`)
+)
+
+func learnDynamicMasks(body1, body2 string, h1, h2 map[string]string) dynamicMaskSet {
+	m := dynamicMaskSet{
+		extraHeaders:  make(map[string]struct{}),
+		volatileLines: make(map[string]struct{}),
+	}
+	lowerH1 := make(map[string]string, len(h1))
+	for k, v := range h1 {
+		lowerH1[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	lowerH2 := make(map[string]string, len(h2))
+	for k, v := range h2 {
+		lowerH2[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	for k, v1 := range lowerH1 {
+		if v2, ok := lowerH2[k]; !ok || v1 != v2 {
+			m.extraHeaders[k] = struct{}{}
+			m.active = true
+		}
+	}
+	for k := range lowerH2 {
+		if _, ok := lowerH1[k]; !ok {
+			m.extraHeaders[k] = struct{}{}
+			m.active = true
+		}
+	}
+	if body1 == body2 {
+		return m
+	}
+	m.active = true
+	lines1 := strings.Split(body1, "\n")
+	lines2 := strings.Split(body2, "\n")
+	maxLines := len(lines1)
+	if len(lines2) < maxLines {
+		maxLines = len(lines2)
+	}
+	for i := 0; i < maxLines && len(m.volatileLines) < 200; i++ {
+		if lines1[i] != lines2[i] {
+			m.volatileLines[strings.TrimSpace(lines1[i])] = struct{}{}
+			m.volatileLines[strings.TrimSpace(lines2[i])] = struct{}{}
+		}
+	}
+	return m
+}
+
+func maskDynamicBody(body string, m dynamicMaskSet) string {
+	if !m.active {
+		return body
+	}
+	if len(m.volatileLines) > 0 {
+		lines := strings.Split(body, "\n")
+		kept := make([]string, 0, len(lines))
+		for _, line := range lines {
+			if _, drop := m.volatileLines[strings.TrimSpace(line)]; !drop {
+				kept = append(kept, line)
+			}
+		}
+		body = strings.Join(kept, "\n")
+	}
+	body = reDynamicCSRF.ReplaceAllString(body, "${1}__CSRF__")
+	body = reDynamicUUID.ReplaceAllString(body, "__UUID__")
+	body = reDynamicISO.ReplaceAllString(body, "__TS__")
+	body = reDynamicHex16.ReplaceAllString(body, "__HEX__")
+	return body
 }
 
 // Differs reports whether a probe response meaningfully differs from the

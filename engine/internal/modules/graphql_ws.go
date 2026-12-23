@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/akha-security/akca/engine/internal/graphqlattack"
 	"github.com/akha-security/akca/engine/internal/httpclient"
@@ -32,6 +33,9 @@ func (r *Runner) runGraphQL(ctx context.Context, target ScanTarget) []ModuleFind
 	}
 	introspection, err := r.probeWithBody(ctx, target, graphQLIntrospectionQuery, "application/json", nil)
 	probes := graphqlattack.DiscoveryProbes()
+	if strings.Contains(target.RequestTemplate.Body, `"query"`) {
+		probes = append([]graphqlattack.Probe{{Name: "js_extracted_operation", Body: target.RequestTemplate.Body}}, probes...)
+	}
 	if (err != nil || !graphqlattack.HasSchema(introspection.Response.Body)) && target.EndpointURL != "" {
 		// Fallback to GET query introspection when POST introspection is filtered.
 		if parsed, pErr := url.Parse(target.EndpointURL); pErr == nil {

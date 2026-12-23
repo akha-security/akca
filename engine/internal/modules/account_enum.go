@@ -233,6 +233,9 @@ func explicitUnknownAccountMessage(body string) bool {
 }
 
 func stableResponseClass(responses []httpclient.RequestResponse) string {
+	if len(responses) == 0 {
+		return ""
+	}
 	counts := map[string]int{}
 	best, bestCount := "", 0
 	for _, rr := range responses {

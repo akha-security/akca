@@ -13,11 +13,13 @@ import (
 
 	"github.com/akha-security/akca/engine/internal/atomicfile"
 	"github.com/akha-security/akca/engine/internal/config"
+	"github.com/akha-security/akca/engine/internal/learning"
 	"github.com/akha-security/akca/engine/internal/modules"
 	"github.com/akha-security/akca/engine/internal/packs"
 	"github.com/akha-security/akca/engine/internal/report"
 	"github.com/akha-security/akca/engine/internal/secrets"
 	"github.com/akha-security/akca/engine/internal/storage"
+	"github.com/akha-security/akca/engine/internal/urlutil"
 )
 
 func (e *Engine) HandleQuery(input CommandInput) error {
@@ -202,9 +204,17 @@ func (e *Engine) HandleQuery(input CommandInput) error {
 		return emit(rows)
 	case "save_annotation":
 		fid := int64Param(params, "finding_id", 0)
-		err := e.db.SaveAnnotation(fid, strParam(params, "annotation_type"), strParam(params, "notes"), strParam(params, "annotated_by"))
+		annType := strParam(params, "annotation_type")
+		err := e.db.SaveAnnotation(fid, annType, strParam(params, "notes"), strParam(params, "annotated_by"))
 		if err != nil {
 			return err
+		}
+		if strings.EqualFold(strings.TrimSpace(annType), "false_positive") && fid > 0 {
+			if ep, vulnClass, fErr := e.db.GetFindingLearningTarget(fid); fErr == nil && ep != "" && vulnClass != "" {
+				if host := urlutil.CanonicalHost(ep); host != "" {
+					_ = learning.NewStore(e.db).RecordOutcome(host, ep, vulnClass, learning.OutcomeFalsePositive)
+				}
+			}
 		}
 		anns, err := e.db.ListAnnotations(fid)
 		if err != nil {

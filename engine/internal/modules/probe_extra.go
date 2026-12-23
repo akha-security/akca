@@ -34,7 +34,15 @@ func (r *Runner) probeWithRawBodyForModule(ctx context.Context, module string, t
 	headers = mergeHeaders(headers, r.wafHeadersForModule(module, target.EndpointURL))
 	headers = sanitizeProbeHeaders(method, body, headers)
 	headers = r.registerRuntimeProbe(target, string(body), headers)
-	return r.client.Do(ctx, method, target.EndpointURL, body, headers)
+	if r.client == nil {
+		return httpclient.RequestResponse{}, errors.New("http client is nil")
+	}
+	if err := r.waitForHostHealth(ctx, target.EndpointURL); err != nil {
+		return httpclient.RequestResponse{}, err
+	}
+	rr, err := r.client.Do(ctx, method, target.EndpointURL, body, headers)
+	r.recordHostProbeHealth(target.EndpointURL, rr, err)
+	return rr, err
 }
 
 func (r *Runner) cachedEmptyProbe(ctx context.Context, target ScanTarget) (httpclient.RequestResponse, error) {
@@ -110,13 +118,30 @@ func (r *Runner) cachedEmptyHeaderProbe(ctx context.Context, target ScanTarget) 
 	return rr, nil
 }
 
+const (
+	maxBaselineCacheEntries = 512
+	maxBaselineCacheBytes   = 512 * 1024
+	maxSecretScanEntries    = 1024
+)
+
 func (r *Runner) cacheBaseline(key string, rr httpclient.RequestResponse) {
 	status := rr.Response.StatusCode
-	if rr.Response.WAFBlocked || status == 429 || status >= 500 {
-		// Transient rejection should not be reused by later target/module work.
+	if rr.Response.WAFBlocked || status == 429 || status >= 500 || len(rr.Response.Body) > maxBaselineCacheBytes {
+		// Transient rejection or oversized body should not be pinned in cache.
 		return
 	}
 	r.baselineMu.Lock()
+	if r.baselineCache == nil {
+		r.baselineCache = make(map[string]httpclient.RequestResponse)
+	}
+	if _, exists := r.baselineCache[key]; !exists {
+		if len(r.baselineCache) >= maxBaselineCacheEntries && len(r.baselineOrder) > 0 {
+			oldest := r.baselineOrder[0]
+			r.baselineOrder = r.baselineOrder[1:]
+			delete(r.baselineCache, oldest)
+		}
+		r.baselineOrder = append(r.baselineOrder, key)
+	}
 	r.baselineCache[key] = rr
 	r.baselineMu.Unlock()
 }
@@ -155,6 +180,9 @@ func (r *Runner) recordFinding(_ context.Context, out *[]ModuleFinding, f *Modul
 			})
 		}
 		return false
+	}
+	if f.Evidence.Payload.WAFAdapted && f.Evidence.Payload.Encoding != "" {
+		r.recordLiveWAFTechnique(f.Endpoint, f.Evidence.Payload.Encoding, true)
 	}
 	*out = append(*out, *f)
 	return true

@@ -405,6 +405,12 @@ func allMigrations() []Migration {
 			Up:          migration017Up,
 			Down:        migration017Down,
 		},
+		{
+			Version:     18,
+			Description: "indexes for reflection, payload generation, learning, and parameter priority queries",
+			Up:          migration018Up,
+			Down:        migration018Down,
+		},
 	}
 }
 
@@ -447,6 +453,22 @@ ALTER TABLE scheduled_scan_runs DROP COLUMN detail;
 ALTER TABLE scheduled_scans DROP COLUMN lease_until;
 ALTER TABLE scheduled_scans DROP COLUMN lease_owner;
 ALTER TABLE scheduled_scans DROP COLUMN config_secret;
+`
+
+const migration018Up = `
+CREATE INDEX IF NOT EXISTS idx_baseline_profiles_scan_id ON baseline_profiles(scan_id);
+CREATE INDEX IF NOT EXISTS idx_payload_library_items_name ON payload_library_items(name);
+CREATE INDEX IF NOT EXISTS idx_learning_profiles_domain_ep ON learning_profiles(domain, endpoint_url);
+CREATE INDEX IF NOT EXISTS idx_waf_learning_profiles_domain ON waf_learning_profiles(domain);
+CREATE INDEX IF NOT EXISTS idx_parameters_priority ON parameters(priority DESC);
+`
+
+const migration018Down = `
+DROP INDEX IF EXISTS idx_parameters_priority;
+DROP INDEX IF EXISTS idx_waf_learning_profiles_domain;
+DROP INDEX IF EXISTS idx_learning_profiles_domain_ep;
+DROP INDEX IF EXISTS idx_payload_library_items_name;
+DROP INDEX IF EXISTS idx_baseline_profiles_scan_id;
 `
 
 const migration004Up = `

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/akha-security/akca/engine/internal/storage"
+	"github.com/akha-security/akca/engine/internal/urlutil"
 )
 
 type EventSink func(eventType, message string, payload map[string]interface{}) error
@@ -95,20 +96,38 @@ func (r *Runner) CalibrateWithOptions(ctx context.Context, targets []string, opt
 			if !opts.AllowProtocolMutations {
 				strategy.Protocol = nil
 			}
-			sample := `<script>alert(1)</script>`
+			sample := strategySamplePayload(strategy)
 			mutated, headers := ApplyStrategy(sample, strategy)
+			if !strategyMutatesMeaningfully(sample, mutated, strategy) {
+				continue
+			}
 			testURL := probeURL
 			if strings.Contains(testURL, "?") {
 				testURL += "&"
 			} else {
 				testURL += "?"
 			}
-			probeVal := mutated
-			if !IsURLSafePayload(mutated) {
-				probeVal = url.QueryEscape(mutated)
+			isHPP := false
+			for _, trick := range strategy.Protocol {
+				if trick == "hpp" {
+					isHPP = true
+					break
+				}
 			}
-			testURL += "akca_waf_probe=" + probeVal
+			if isHPP {
+				baseMutated := strings.TrimSuffix(mutated, "&akca=1")
+				testURL += "akca_waf_probe=" + url.QueryEscape(baseMutated) + "&akca_waf_probe=1"
+			} else {
+				probeVal := mutated
+				if !IsURLSafePayload(mutated) {
+					probeVal = url.QueryEscape(mutated)
+				}
+				testURL += "akca_waf_probe=" + probeVal
+			}
 			status, body := r.probe(ctx, testURL, mutated, headers)
+			if status == 0 || status == http.StatusTooManyRequests {
+				continue
+			}
 			blocked := isWAFBlocked(baselineStatus, baselineBody, status, body)
 			learn = RecordStrategyResult(learn, strategy.ID, !blocked)
 			for _, enc := range strategy.Encodings {
@@ -267,6 +286,9 @@ func (r *Runner) probeCharacterMatrix(ctx context.Context, probeURL string, base
 		}
 		testURL := probeURL + sep + "akca_char_probe=" + url.QueryEscape("akca_"+ct.char)
 		status, body := r.probe(ctx, testURL, ct.char, nil)
+		if status == 0 || status == http.StatusTooManyRequests {
+			continue
+		}
 		blocked := isWAFBlocked(baseStatus, baseBody, status, body)
 		learn = RecordCharResult(learn, ct.token, !blocked)
 
@@ -274,13 +296,13 @@ func (r *Runner) probeCharacterMatrix(ctx context.Context, probeURL string, base
 		if blocked {
 			doubleEscaped := url.QueryEscape(url.QueryEscape("akca_" + ct.char))
 			statusDbl, bodyDbl := r.probe(ctx, probeURL+sep+"akca_char_probe="+doubleEscaped, ct.char, nil)
-			if !isWAFBlocked(baseStatus, baseBody, statusDbl, bodyDbl) {
-				learn = RecordTechniqueResult(learn, "double_url", true)
+			if statusDbl > 0 && statusDbl != http.StatusTooManyRequests {
+				learn = RecordTechniqueResult(learn, "double_url", !isWAFBlocked(baseStatus, baseBody, statusDbl, bodyDbl))
 			}
-			unicodeEscaped := url.QueryEscape(unicodeEscape(ct.char))
+			unicodeEscaped := url.QueryEscape(unicodeEscapeAll(ct.char))
 			statusUni, bodyUni := r.probe(ctx, probeURL+sep+"akca_char_probe="+unicodeEscaped, ct.char, nil)
-			if !isWAFBlocked(baseStatus, baseBody, statusUni, bodyUni) {
-				learn = RecordTechniqueResult(learn, "unicode", true)
+			if statusUni > 0 && statusUni != http.StatusTooManyRequests {
+				learn = RecordTechniqueResult(learn, "unicode", !isWAFBlocked(baseStatus, baseBody, statusUni, bodyUni))
 			}
 		}
 	}
@@ -307,22 +329,28 @@ func calibrationURL(target string) string {
 
 func isWAFBlocked(baseStatus int, baseBody string, status int, body string) bool {
 	if status == 0 {
-		return true
+		return false
 	}
 	switch status {
-	case http.StatusForbidden, http.StatusTooManyRequests, http.StatusNotAcceptable, 418:
+	case http.StatusTooManyRequests, http.StatusNotAcceptable, 418:
 		return true
-	}
-	lower := strings.ToLower(body)
-	if strings.Contains(lower, "access denied") || strings.Contains(lower, "request blocked") ||
-		strings.Contains(lower, "firewall") || strings.Contains(lower, "captcha") ||
-		strings.Contains(lower, "cloudflare") && strings.Contains(lower, "ray id") {
-		baseLower := strings.ToLower(baseBody)
-		if !strings.Contains(baseLower, "access denied") && !strings.Contains(baseLower, "request blocked") {
+	case http.StatusForbidden:
+		if baseStatus != http.StatusForbidden {
 			return true
 		}
 	}
-	if baseStatus >= 200 && baseStatus < 400 && status >= 400 && status != http.StatusNotFound {
+	lower := strings.ToLower(body)
+	baseLower := strings.ToLower(baseBody)
+	for _, marker := range []string{"access denied", "request blocked", "firewall", "captcha"} {
+		if strings.Contains(lower, marker) && !strings.Contains(baseLower, marker) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "cloudflare") && strings.Contains(lower, "ray id") &&
+		!(strings.Contains(baseLower, "cloudflare") && strings.Contains(baseLower, "ray id")) {
+		return true
+	}
+	if baseStatus >= 200 && baseStatus < 400 && status >= 400 && status != http.StatusNotFound && status != http.StatusForbidden {
 		return true
 	}
 	return false
@@ -341,14 +369,5 @@ func (r *Runner) loadWAFLearn(host string) LearningProfile {
 }
 
 func HostFromTarget(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	raw = strings.TrimPrefix(strings.ToLower(raw), "https://")
-	raw = strings.TrimPrefix(raw, "http://")
-	if idx := strings.Index(raw, "/"); idx >= 0 {
-		raw = raw[:idx]
-	}
-	return raw
+	return urlutil.CanonicalHost(raw)
 }

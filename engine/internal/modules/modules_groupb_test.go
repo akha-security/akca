@@ -865,3 +865,89 @@ func TestSSRFReadyEncodedAndEmitsSkipDiagnostics(t *testing.T) {
 		t.Fatal("expected plugin_skipped diagnostic event for 5xx baseline")
 	}
 }
+
+func TestSSRFEngineImprovements(t *testing.T) {
+	t.Run("generic fallback page matching invalid control is suppressed", func(t *testing.T) {
+		fallback := "<html><title>Notice</title><body><p>Upstream resource could not be retrieved right now.</p></body></html>"
+		c := &groupBClient{
+			responses: map[string]string{
+				"__default__":                       "<html><body>ok</body></html>",
+				"http://127.0.0.1/":                 fallback,
+				"http://akca-ssrf-control.invalid/": fallback,
+			},
+			statuses: map[string]int{
+				"__default__":                       200,
+				"http://127.0.0.1/":                 200,
+				"http://akca-ssrf-control.invalid/": 200,
+			},
+		}
+		target := ScanTarget{EndpointURL: "http://example.com/api/fetch", Method: "GET", Parameter: "url"}
+		if findings := groupBRunner(t, c).runSSRF(context.Background(), target); len(findings) != 0 {
+			t.Fatalf("generic fallback matching unroutable control must produce 0 findings, got %d", len(findings))
+		}
+	})
+
+	t.Run("negative control returning 400 invalid URL does not suppress real SSRF", func(t *testing.T) {
+		c := auditDoer(func(_ context.Context, method, rawURL string, body []byte, headers map[string]string) (httpclient.RequestResponse, error) {
+			u, _ := url.Parse(rawURL)
+			val := u.Query().Get("url")
+			status, respBody := 200, "ok"
+			switch {
+			case strings.Contains(val, "169.254.169.254"):
+				respBody = `{"accountId":"123456789012","instanceId":"i-0abc","imageId":"ami-123","region":"us-east-1"}`
+			case strings.Contains(val, ".invalid"):
+				status, respBody = 400, "Invalid URL"
+			}
+			return httpclient.RequestResponse{
+				Request:  httpclient.RequestRecord{Method: method, URL: rawURL, Headers: headers, Body: string(body)},
+				Response: httpclient.ResponseRecord{StatusCode: status, Body: respBody, Headers: map[string]string{"Content-Type": "application/json"}},
+			}, nil
+		})
+		target := ScanTarget{EndpointURL: "http://example.com/api/fetch", Method: "GET", Parameter: "url"}
+		findings := groupBRunner(t, c).runSSRF(context.Background(), target)
+		if len(findings) != 1 {
+			t.Fatalf("400 on .invalid negative control must not suppress real IMDS SSRF, got %d findings", len(findings))
+		}
+	})
+
+	t.Run("HTTP 500 native baseline is still probed while 502 skips", func(t *testing.T) {
+		c := &groupBClient{
+			responses: map[string]string{
+				"__default__": "missing url",
+				"http://169.254.169.254/latest/meta-data/": "ami-id: ami-500base\ninstance-id: i-500base",
+			},
+			statuses: map[string]int{
+				"__default__": 500,
+				"http://169.254.169.254/latest/meta-data/": 200,
+			},
+		}
+		target := ScanTarget{EndpointURL: "http://example.com/api/fetch", Method: "GET", Parameter: "url"}
+		if findings := groupBRunner(t, c).runSSRF(context.Background(), target); len(findings) != 1 {
+			t.Fatalf("HTTP 500 native baseline should still detect real SSRF, got %d findings", len(findings))
+		}
+	})
+
+	t.Run("normalizedSSRFSignal delegates to canonicalSSRFSignal", func(t *testing.T) {
+		for _, p := range []payloadgen.Payload{
+			{Value: "https://kubernetes.default.svc/api/v1/secrets", ExpectedSignal: "k8s_secrets"},
+			{Value: "http://example.internal/status", ExpectedSignal: ""},
+			{Value: "http://169.254.169.254/latest/meta-data/", ExpectedSignal: "cloud_metadata"},
+		} {
+			if got, want := normalizedSSRFSignal(p), canonicalSSRFSignal(p, p.ExpectedSignal); got != want {
+				t.Fatalf("normalizedSSRFSignal(%+v) = %q, want %q", p, got, want)
+			}
+		}
+	})
+
+	t.Run("ssrfReady recognizes expanded fetch hints", func(t *testing.T) {
+		for _, target := range []ScanTarget{
+			{EndpointURL: "http://example.com/oauth", Method: "GET", Parameter: "redirect_uri"},
+			{EndpointURL: "http://example.com/api/oembed", Method: "GET", Parameter: "item"},
+			{EndpointURL: "http://example.com/export/pdf", Method: "GET", Parameter: "ref"},
+		} {
+			if ok, reason := ssrfReady(target); !ok {
+				t.Fatalf("ssrfReady(%+v) = false (%s), want true", target, reason)
+			}
+		}
+	})
+}

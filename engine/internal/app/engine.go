@@ -19,6 +19,7 @@ import (
 	"github.com/akha-security/akca/engine/internal/events"
 	"github.com/akha-security/akca/engine/internal/fuzzing"
 	"github.com/akha-security/akca/engine/internal/httpclient"
+	"github.com/akha-security/akca/engine/internal/models"
 	"github.com/akha-security/akca/engine/internal/modules"
 	"github.com/akha-security/akca/engine/internal/oast"
 	"github.com/akha-security/akca/engine/internal/queue"
@@ -27,6 +28,7 @@ import (
 	"github.com/akha-security/akca/engine/internal/session"
 	"github.com/akha-security/akca/engine/internal/storage"
 	"github.com/akha-security/akca/engine/internal/verification"
+	"github.com/akha-security/akca/engine/internal/waf"
 	"github.com/akha-security/akca/engine/internal/wafintel"
 )
 
@@ -335,6 +337,34 @@ func (e *Engine) startScan(cfg config.ScanConfig, completed map[string]bool) err
 		e.client.OnRequest = func(err bool) {
 			e.platform.health.RecordRequest(err)
 		}
+	}
+	var passiveWAFMu sync.Mutex
+	passiveWAFSeen := make(map[string]string)
+	e.client.OnWAFObserved = func(host string, status int, headers map[string]string, body string) {
+		if !cfg.EnableWAFDetection || host == "" || e.db == nil {
+			return
+		}
+		var profile models.WAFProfile
+		if existing, err := e.db.GetWAFProfile(e.session.ID, host); err == nil {
+			profile = existing
+		} else {
+			profile = models.WAFProfile{Host: host, DetectedAt: models.NowRFC3339()}
+		}
+		waf.ObserveResponse(&profile, headers, body, status)
+		if !profile.CautiousModeRecommended {
+			return
+		}
+		sigKey := fmt.Sprintf("%s|%t|%t", profile.Vendor, profile.ChallengePageDetected, profile.RateLimitDetected)
+		passiveWAFMu.Lock()
+		prevKey := passiveWAFSeen[host]
+		if prevKey != sigKey {
+			passiveWAFSeen[host] = sigKey
+		}
+		passiveWAFMu.Unlock()
+		if prevKey == sigKey {
+			return
+		}
+		_ = e.db.SaveWAFProfile(e.session.ID, profile)
 	}
 	if err := e.resolveLoginSession(&cfg); err != nil {
 		e.mu.Unlock()
@@ -686,11 +716,15 @@ func (e *Engine) runScanPipeline(ctx context.Context, cfg config.ScanConfig, com
 
 		if !done("learning_waf") {
 			if cfg.EnableWAFDetection {
-				timeout := 12 * time.Second
-				opts := wafintel.CalibrationOptions{MaxStrategies: 1}
-				if cfg.ScanIntensity == "fast" {
+				timeout := 25 * time.Second
+				opts := wafintel.CalibrationOptions{MaxStrategies: 3}
+				switch strings.ToLower(strings.TrimSpace(cfg.ScanIntensity)) {
+				case "fast":
 					timeout = 12 * time.Second
 					opts.MaxStrategies = 1
+				case "thorough":
+					timeout = 45 * time.Second
+					opts.MaxStrategies = 6
 				}
 				learnCtx, cancel := context.WithTimeout(ctx, timeout)
 				if err := e.runLearningWAFPhase(learnCtx, targets, opts); err != nil {
@@ -865,11 +899,15 @@ func (e *Engine) runScanPipeline(ctx context.Context, cfg config.ScanConfig, com
 			if e.queue403 == nil {
 				e.hydrateQueue403FromDB(cfg.ScanID)
 			}
-			if err := e.runBypass403Phase(ctx); err != nil {
+			unlockedCount, err := e.runBypass403PhaseWithCount(ctx)
+			if err != nil {
 				_ = e.Emit("scan_error", err.Error(), map[string]interface{}{"phase": "bypass403"})
 				markFailed("bypass403")
 			} else {
 				markSuccess("bypass403")
+			}
+			if unlockedCount > 0 && !cfg.DiscoveryMetadataOnly() && ctx.Err() == nil {
+				e.runClosedLoopDeepening(ctx, unlockedCount)
 			}
 		} else if !done("bypass403") {
 			markSkipped("bypass403")

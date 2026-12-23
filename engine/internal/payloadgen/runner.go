@@ -35,6 +35,10 @@ func (g *Generator) Run(ctx context.Context, profiles []reflection.ReflectionPro
 	budget := g.cfg.PayloadBudgetLimit()
 	store := learning.NewStore(g.db)
 
+	techCache := make(map[string]storage.TechFingerprintData)
+	wafCache := make(map[string]storage.WAFProfileData)
+	wafLearnCache := make(map[string]wafintel.LearningProfile)
+
 	var results []GenerationResult
 	for _, profile := range profiles {
 		profile.ScanID = g.scanID
@@ -42,15 +46,29 @@ func (g *Generator) Run(ctx context.Context, profiles []reflection.ReflectionPro
 			return results, err
 		}
 		host := hostFromURL(profile.EndpointURL)
-		tech, err := g.db.GetTechFingerprint(g.scanID, host)
-		if err != nil && err != sql.ErrNoRows {
-			return nil, fmt.Errorf("database query failure for tech fingerprint on host %s: %w", host, err)
+		tech, ok := techCache[host]
+		if !ok {
+			loadedTech, err := g.db.GetTechFingerprint(g.scanID, host)
+			if err != nil && err != sql.ErrNoRows {
+				return nil, fmt.Errorf("database query failure for tech fingerprint on host %s: %w", host, err)
+			}
+			tech = loadedTech
+			techCache[host] = tech
 		}
-		waf, err := g.db.GetWAFProfile(g.scanID, host)
-		if err != nil && err != sql.ErrNoRows {
-			return nil, fmt.Errorf("database query failure for WAF profile on host %s: %w", host, err)
+		waf, ok := wafCache[host]
+		if !ok {
+			loadedWAF, err := g.db.GetWAFProfile(g.scanID, host)
+			if err != nil && err != sql.ErrNoRows {
+				return nil, fmt.Errorf("database query failure for WAF profile on host %s: %w", host, err)
+			}
+			waf = loadedWAF
+			wafCache[host] = waf
 		}
-		wafLearning := g.wafLearningProfile(host)
+		wafLearning, ok := wafLearnCache[host]
+		if !ok {
+			wafLearning = g.wafLearningProfile(host)
+			wafLearnCache[host] = wafLearning
+		}
 		learnData := store.Load(host, profile.EndpointURL)
 		w, b, n, fp := learnData.ToPayloadGen()
 
@@ -75,9 +93,6 @@ func (g *Generator) Run(ctx context.Context, profiles []reflection.ReflectionPro
 		results = append(results, result)
 		if err := g.db.SaveGeneratedPayloadsContext(ctx, g.scanID, profile.EndpointURL, profile.Parameter, result); err != nil {
 			return nil, fmt.Errorf("failed to save generated payloads for %s (param: %s): %w", profile.EndpointURL, profile.Parameter, err)
-		}
-		if err := store.Save(learnData); err != nil {
-			return nil, fmt.Errorf("failed to save learning store data for host %s: %w", host, err)
 		}
 		if err := g.emit("payloads_generated", profile.Parameter, map[string]interface{}{
 			"scan_id": g.scanID, "endpoint": profile.EndpointURL, "parameter": profile.Parameter,

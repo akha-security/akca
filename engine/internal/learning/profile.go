@@ -47,6 +47,8 @@ func (p Profile) Record(family string, outcome Outcome) Profile {
 	switch outcome {
 	case OutcomeWorked:
 		p.Worked = appendUnique(p.Worked, family)
+		p.Blocked = removeItem(p.Blocked, family)
+		p.Noisy = removeItem(p.Noisy, family)
 	case OutcomeWAFBlocked:
 		p.Blocked = appendUnique(p.Blocked, family)
 		if p.WAFBlocks == nil {
@@ -152,6 +154,19 @@ func Merge(base, overlay Profile) Profile {
 	}
 	if overlay.UpdatedAt.After(out.UpdatedAt) {
 		out.UpdatedAt = overlay.UpdatedAt
+	}
+	return out
+}
+
+func removeItem(items []string, v string) []string {
+	if len(items) == 0 {
+		return items
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if item != v {
+			out = append(out, item)
+		}
 	}
 	return out
 }

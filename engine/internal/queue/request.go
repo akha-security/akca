@@ -63,6 +63,16 @@ func (q *RequestQueue) Enqueue(item Item) bool {
 	return true
 }
 
+// Requeue pushes a previously dequeued item back onto the queue even though
+// it was already recorded in q.seen.
+func (q *RequestQueue) Requeue(item Item) {
+	key := item.Method + " " + item.URL
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.seen[key] = struct{}{}
+	heap.Push(&q.pq, &item)
+}
+
 func (q *RequestQueue) Dequeue() (Item, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()

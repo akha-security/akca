@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 
+	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/payloadgen"
 	"github.com/akha-security/akca/engine/internal/reflection"
 )
@@ -29,12 +30,24 @@ func (e *Engine) runReflectionPayloadStage(ctx context.Context, extended bool) e
 		ra.SetConcurrency(e.session.Config.MaxConcurrency)
 	}
 	limit := e.session.Config.ReflectionProfileLimit()
-	ra.SetMaxParams(limit)
-	if e.session.Config.RequestBudget > 0 && (limit <= 0 || e.session.Config.RequestBudget < limit) {
-		limit = e.session.Config.RequestBudget / 2
-		ra.SetMaxParams(e.session.Config.RequestBudget / 2)
+	if e.session.Config.RequestBudget > 0 {
+		remaining := e.session.Config.RequestBudget
+		if e.client != nil {
+			if rem := e.client.RemainingBudget(); rem > 0 || e.client.NetworkAttempts() > 0 {
+				remaining = rem
+			}
+		}
+		paramBudget := remaining / 12
+		if paramBudget < 1 && remaining > 0 {
+			paramBudget = 1
+		}
+		if paramBudget > 0 && (limit <= 0 || paramBudget < limit) {
+			limit = paramBudget
+		}
 	}
-	profiles, err := ra.Run(ctx, limit)
+	ra.SetMaxParams(limit)
+	activeCtx := httpclient.WithActiveScan(ctx)
+	profiles, err := ra.Run(activeCtx, limit)
 	if err != nil {
 		return err
 	}

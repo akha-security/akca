@@ -2,10 +2,11 @@ package report
 
 import (
 	"encoding/json"
-	"github.com/akha-security/akca/engine/internal/evidencemarkers"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/akha-security/akca/engine/internal/evidencemarkers"
 	"github.com/akha-security/akca/engine/internal/storage"
 )
 
@@ -208,4 +209,76 @@ func compactReportString(value string, limit int) (string, bool) {
 		tailStart++
 	}
 	return value[:head] + marker + value[tailStart:], true
+}
+
+func buildVerificationTrace(entry FindingEntry) []VerificationStep {
+	ev := entry.HTTPEvidence
+	var trace []VerificationStep
+	if ev.ProofType != "" || ev.ProofPolicy != "" {
+		status := "passed"
+		detail := fmt.Sprintf("Satisfied %s under proof policy %s", ev.ProofType, ev.ProofPolicy)
+		if !ev.ProofSatisfied {
+			status = "warn"
+			detail = fmt.Sprintf("Proof policy %s (%s) not fully satisfied; quarantined for review", ev.ProofPolicy, ev.ProofType)
+		}
+		trace = append(trace, VerificationStep{Check: "Proof policy", Status: status, Detail: detail})
+	}
+	if len(ev.Observations) > 0 {
+		var parts []string
+		for _, item := range []struct {
+			n     int
+			label string
+		}{
+			{len(ev.Baseline), "baseline"},
+			{len(ev.Probes), "probe"},
+			{len(ev.Controls), "control"},
+			{len(ev.Replays), "replay"},
+			{len(ev.State), "state"},
+			{len(ev.Identity), "identity"},
+			{len(ev.ExternalProof), "external"},
+		} {
+			if item.n > 0 {
+				parts = append(parts, fmt.Sprintf("%d %s", item.n, item.label))
+			}
+		}
+		if len(parts) > 0 {
+			trace = append(trace, VerificationStep{
+				Check:  "Observation ledger",
+				Status: "info",
+				Detail: strings.Join(parts, ", "),
+			})
+		}
+	}
+	if ev.Signal != "" {
+		trace = append(trace, VerificationStep{Check: "Detection signal", Status: "passed", Detail: ev.Signal})
+	}
+	if len(ev.SemanticDelta) > 0 {
+		var diffs []string
+		for _, k := range []string{"changed_status", "changed_schema", "changed_dom", "changed_headers"} {
+			if v, ok := ev.SemanticDelta[k].(bool); ok && v {
+				diffs = append(diffs, strings.TrimPrefix(k, "changed_"))
+			}
+		}
+		if len(diffs) > 0 {
+			trace = append(trace, VerificationStep{
+				Check:  "Semantic delta",
+				Status: "info",
+				Detail: "Changed: " + strings.Join(diffs, ", "),
+			})
+		}
+	}
+	for _, up := range ev.UpgradeReasons {
+		trace = append(trace, VerificationStep{Check: "Confirmation signal", Status: "passed", Detail: up})
+	}
+	for _, down := range ev.DowngradeReasons {
+		trace = append(trace, VerificationStep{Check: "Caution note", Status: "warn", Detail: down})
+	}
+	if entry.RootCause != "" {
+		detail := entry.RootCause
+		if len(entry.AffectedInstances) > 1 {
+			detail = fmt.Sprintf("%s (%d related instances)", entry.RootCause, len(entry.AffectedInstances))
+		}
+		trace = append(trace, VerificationStep{Check: "Root cause cluster", Status: "info", Detail: detail})
+	}
+	return trace
 }

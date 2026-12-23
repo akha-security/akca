@@ -10,22 +10,34 @@ type BrowserFetcher interface {
 	Fetch(ctx context.Context, url string) (html string, xhrCalls []DiscoveredEndpoint, err error)
 }
 
+type BrowserStateTransition struct {
+	Action        string   `json:"action"`
+	Selector      string   `json:"selector,omitempty"`
+	FromURL       string   `json:"from_url,omitempty"`
+	ToURL         string   `json:"to_url,omitempty"`
+	DOMChanged    bool     `json:"dom_changed,omitempty"`
+	NewLinks      []string `json:"new_links,omitempty"`
+	TriggeredAPIs []string `json:"triggered_apis,omitempty"`
+}
+
 type BrowserSnapshot struct {
-	BlockedResources []string              `json:"blocked_resources,omitempty"`
-	DocumentStatus   int                   `json:"document_status,omitempty"`
-	URL              string                `json:"url"`
-	DOM              string                `json:"dom"`
-	NetworkEvents    []BrowserNetworkEvent `json:"network_events,omitempty"`
-	ConsoleEntries   []BrowserConsoleEntry `json:"console_entries,omitempty"`
-	NetworkCalls     []DiscoveredEndpoint  `json:"network_calls,omitempty"`
-	WebSockets       []string              `json:"websockets,omitempty"`
-	ServiceWorkers   []string              `json:"service_workers,omitempty"`
-	Cookies          map[string]string     `json:"cookies,omitempty"`
-	SessionStorage   map[string]string     `json:"session_storage,omitempty"`
-	LocalStorage     map[string]string     `json:"local_storage,omitempty"`
-	VisibleActions   []string              `json:"visible_actions,omitempty"`
-	Forms            []string              `json:"forms,omitempty"`
-	DOMSinkEvents    []string              `json:"dom_sink_events,omitempty"`
+	BlockedResources []string                 `json:"blocked_resources,omitempty"`
+	DocumentStatus   int                      `json:"document_status,omitempty"`
+	URL              string                   `json:"url"`
+	DOM              string                   `json:"dom"`
+	NetworkEvents    []BrowserNetworkEvent    `json:"network_events,omitempty"`
+	ConsoleEntries   []BrowserConsoleEntry    `json:"console_entries,omitempty"`
+	NetworkCalls     []DiscoveredEndpoint     `json:"network_calls,omitempty"`
+	WebSockets       []string                 `json:"websockets,omitempty"`
+	ServiceWorkers   []string                 `json:"service_workers,omitempty"`
+	Cookies          map[string]string        `json:"cookies,omitempty"`
+	SessionStorage   map[string]string        `json:"session_storage,omitempty"`
+	LocalStorage     map[string]string        `json:"local_storage,omitempty"`
+	VisibleActions   []string                 `json:"visible_actions,omitempty"`
+	Forms            []string                 `json:"forms,omitempty"`
+	DOMSinkEvents    []string                 `json:"dom_sink_events,omitempty"`
+	SPARoutes        []string                 `json:"spa_routes,omitempty"`
+	StateTransitions []BrowserStateTransition `json:"state_transitions,omitempty"`
 }
 
 type BrowserConsoleEntry struct {

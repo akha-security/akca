@@ -10,7 +10,10 @@ import (
 	"github.com/akha-security/akca/engine/internal/browserpool"
 	"github.com/akha-security/akca/engine/internal/config"
 	"github.com/akha-security/akca/engine/internal/crawler"
+	"github.com/akha-security/akca/engine/internal/models"
 	"github.com/akha-security/akca/engine/internal/oast"
+	"github.com/akha-security/akca/engine/internal/urlutil"
+	"github.com/akha-security/akca/engine/internal/waf"
 )
 
 // runPreflightValidation prevents a scan from spending its budget on an
@@ -69,6 +72,15 @@ func (e *Engine) runPreflightValidation(ctx context.Context, cfg config.ScanConf
 		})
 	}
 	_ = e.Emit("preflight_ok", "target and authentication preflight passed", map[string]interface{}{"target": cfg.Targets[0], "status": rr.Response.StatusCode, "authenticated": scanHasConfiguredAuth(cfg)})
+	if cfg.EnableWAFDetection {
+		var wafProfile models.WAFProfile
+		wafProfile.Host = urlutil.CanonicalHost(cfg.Targets[0])
+		wafProfile.DetectedAt = models.NowRFC3339()
+		waf.ObserveResponse(&wafProfile, rr.Response.Headers, rr.Response.Body, rr.Response.StatusCode)
+		if wafProfile.CautiousModeRecommended {
+			e.applyObservedWAFProfile(wafProfile)
+		}
+	}
 	return nil
 }
 

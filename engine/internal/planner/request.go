@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/akha-security/akca/engine/internal/learning"
+	"github.com/akha-security/akca/engine/internal/urlutil"
 )
 
 type RequestItem struct {
@@ -60,14 +61,22 @@ func (p *Planner) score(item RequestItem) int {
 			base -= 20
 		}
 	}
+	if blocks := prof.WAFBlocks[item.Method]; blocks > 0 {
+		base -= minInt(blocks*2, 10)
+	}
+	if instab := prof.Stability[item.Method]; instab > 0 {
+		base -= minInt(instab*2, 10)
+	}
 	return base
 }
 
-func hostFromURL(raw string) string {
-	raw = strings.TrimPrefix(strings.ToLower(raw), "https://")
-	raw = strings.TrimPrefix(raw, "http://")
-	if idx := strings.Index(raw, "/"); idx >= 0 {
-		raw = raw[:idx]
+func minInt(a, b int) int {
+	if a < b {
+		return a
 	}
-	return raw
+	return b
+}
+
+func hostFromURL(raw string) string {
+	return urlutil.CanonicalHost(raw)
 }

@@ -237,13 +237,18 @@ func ssrfReady(t ScanTarget) (bool, string) {
 		"href", "address", "server", "site", "return", "next", "continue",
 		"path", "page_url", "target_url", "dest_url", "file_url", "link_url", "image_src", "avatar_url",
 		"thumbnail", "download", "import_url", "webhook_url", "hook", "ping",
-		"notify",
+		"notify", "img", "icon", "logo", "pdf", "document", "doc_url",
+		"media_url", "endpoint_url", "service_url", "api_url", "base_url",
+		"redirect_uri", "return_url", "callback_url", "rss", "xml_url",
+		"wsdl", "oembed", "export_url", "share_url", "photo", "picture",
 	)(t); ok {
 		return true, ""
 	}
 	if ok, _ := pathContains(
 		"ssrf", "fetch", "proxy", "webhook", "callback", "preview", "import",
 		"image", "avatar", "feed", "redirect", "render", "remote",
+		"oembed", "pdf", "screenshot", "convert", "scrape", "crawl",
+		"download", "unfurl", "link-preview", "metadata",
 	)(t); ok {
 		return true, ""
 	}
@@ -251,9 +256,14 @@ func ssrfReady(t ScanTarget) (bool, string) {
 	if unescaped, err := url.QueryUnescape(raw); err == nil && unescaped != "" {
 		raw = unescaped
 	}
+	if decoded := tolerantPercentUnescape(raw, false); decoded != "" {
+		raw = decoded
+	}
 	value := strings.ToLower(strings.TrimSpace(raw))
 	if strings.HasPrefix(value, "http://") ||
 		strings.HasPrefix(value, "https://") ||
+		strings.Contains(value, "http://") ||
+		strings.Contains(value, "https://") ||
 		strings.HasPrefix(value, "//") ||
 		strings.Contains(value, "localhost") ||
 		strings.Contains(value, "127.0.0.1") ||

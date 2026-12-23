@@ -45,10 +45,16 @@ func (r *Runner) runSQLi(ctx context.Context, target ScanTarget) []ModuleFinding
 		r.emitSkip("sqli", target, baselineReason)
 		return nil
 	}
+	isHeader := isHeaderLocation(target.Location)
+	nativeVal := nativeTargetValue(target)
 	sqliPayloads := payloadsForClass(target.Payloads.Payloads, "sqli")
-	sqliPayloads = appendSQLiClassicFallbacks(sqliPayloads, r.cfg)
-	if r.cfg.FullModuleCoverage() || r.cfg.ScanIntensity != "fast" {
-		sqliPayloads = append(sqliPayloads, sqliFallbackPayloadSet...)
+	if isHeader {
+		sqliPayloads = mergeUniquePayloads(sqliHeaderErrorPayloads(nativeVal), sqliPayloads)
+	} else {
+		sqliPayloads = appendSQLiClassicFallbacks(sqliPayloads, r.cfg)
+		if r.cfg.FullModuleCoverage() || r.cfg.ScanIntensity != "fast" {
+			sqliPayloads = append(sqliPayloads, sqliFallbackPayloadSet...)
+		}
 	}
 	if len(timingBase.Samples) < 3 {
 		timingBase = r.calibrateTargetTimingForModule(ctx, "sqli", target)
@@ -56,8 +62,9 @@ func (r *Runner) runSQLi(ctx context.Context, target ScanTarget) []ModuleFinding
 	sleepSec := timingblind.RecommendSleepSec(timingBase)
 	dbHint := r.techDatabaseHint(target.EndpointURL)
 	isNumeric := isNumericTargetValue(target)
-	nativeVal := nativeTargetValue(target)
-	sqliPayloads = prioritizeSQLiPayloads(sqliPayloads, dbHint, isNumeric, nativeVal)
+	if !isHeader {
+		sqliPayloads = prioritizeSQLiPayloads(sqliPayloads, dbHint, isNumeric, nativeVal)
+	}
 	classicAttempted := 0
 	classicDelivered := 0
 	earlySignalFound := false
@@ -212,7 +219,11 @@ func (r *Runner) runSQLi(ctx context.Context, target ScanTarget) []ModuleFinding
 	// Dynamic probes (boolean-blind, union-based, timing, stacked, OOB) execute
 	// unconditionally for all parameter targets to guarantee zero missed vulnerabilities.
 
-	for _, dyn := range sqliDynamicTimingPayloads(sleepSec, dbHint) {
+	dynamicTiming := sqliDynamicTimingPayloads(sleepSec, dbHint)
+	if isHeader {
+		dynamicTiming = mergeUniquePayloads(sqliHeaderTimingPayloads(nativeVal, sleepSec, dbHint), dynamicTiming)
+	}
+	for _, dyn := range dynamicTiming {
 		for _, runtimeProbe := range r.sqliTimingPayloadVariants(target, dyn, dbHint) {
 			if ctx.Err() != nil {
 				break
@@ -246,6 +257,10 @@ func (r *Runner) runSQLi(ctx context.Context, target ScanTarget) []ModuleFinding
 				}
 			}
 		}
+	}
+
+	if isHeader {
+		return out
 	}
 
 	if findings := r.booleanBlindSQLiProbe(ctx, target, baseline); len(findings) > 0 {

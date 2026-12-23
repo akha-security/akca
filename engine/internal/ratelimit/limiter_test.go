@@ -114,3 +114,31 @@ func TestWAFDecay(t *testing.T) {
 		t.Fatalf("expected WAF multiplier to reset to 1.0, got %f", l.wafMultiplier)
 	}
 }
+
+func TestPerHostWAFSlowDownIsolatedAcrossHosts(t *testing.T) {
+	l := New(50, 50)
+	l.SetHostWAFSlowDown("A.EXAMPLE.COM", 4.0)
+	if got := l.HostWAFMultiplier("a.example.com"); got != 4.0 {
+		t.Fatalf("expected host multiplier 4.0 for a.example.com, got %v", got)
+	}
+	if got := l.HostWAFMultiplier("b.example.com"); got != 1.0 {
+		t.Fatalf("expected unaffected host multiplier 1.0 for b.example.com, got %v", got)
+	}
+	l.DecayHostWAFSlowDown("a.example.com", 1.5)
+	if got := l.HostWAFMultiplier("a.example.com"); got != 2.5 {
+		t.Fatalf("expected decayed host multiplier 2.5, got %v", got)
+	}
+}
+
+func TestStepDownHostWAFSlowDownGradualRecovery(t *testing.T) {
+	l := New(50, 50)
+	l.SetHostWAFSlowDown("api.example.com", 4.0)
+	l.StepDownHostWAFSlowDown("api.example.com", 0.5)
+	if got := l.HostWAFMultiplier("api.example.com"); got != 2.0 {
+		t.Fatalf("expected first step-down to 2.0, got %v", got)
+	}
+	l.StepDownHostWAFSlowDown("api.example.com", 0.5)
+	if got := l.HostWAFMultiplier("api.example.com"); got != 1.0 {
+		t.Fatalf("expected second step-down below threshold to reset to 1.0, got %v", got)
+	}
+}

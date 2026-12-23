@@ -16,7 +16,7 @@ func (r *HeadlessRenderer) SetRequestGuard(guard func(context.Context, string, s
 }
 
 func (r *HeadlessRenderer) guardBrowserRequests(ctx context.Context, c *cdpClient) error {
-	if r.requestGuard == nil && r.credentialGuard == nil {
+	if !r.skipMediaResources && r.requestGuard == nil && r.credentialGuard == nil {
 		return nil
 	}
 	c.mu.Lock()
@@ -31,6 +31,13 @@ func (r *HeadlessRenderer) guardBrowserRequests(ctx context.Context, c *cdpClien
 			} `json:"request"`
 		}
 		if json.Unmarshal(message.Params, &event) != nil {
+			return
+		}
+		if r.skipMediaResources && (event.ResourceType == "Image" || event.ResourceType == "Font" || event.ResourceType == "Media") {
+			_ = c.call(ctx, "Fetch.failRequest", map[string]interface{}{
+				"requestId":   event.RequestID,
+				"errorReason": "BlockedByClient",
+			}, nil)
 			return
 		}
 		method := "Fetch.continueRequest"

@@ -3,12 +3,14 @@ package params
 import (
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
 
 	"github.com/akha-security/akca/engine/internal/storage"
 	"github.com/akha-security/akca/engine/internal/targeting"
+	"github.com/akha-security/akca/engine/internal/urlutil"
 )
 
 type endpointSelectionStats struct {
@@ -35,11 +37,14 @@ func selectDiscoveryEndpoints(all []storage.DiscoveryEndpoint, limit int, overri
 	sort.SliceStable(all, func(i, j int) bool {
 		return likelyParameterEndpoint(all[i]) && !likelyParameterEndpoint(all[j])
 	})
-	selected := make([]storage.DiscoveryEndpoint, 0, len(all))
+	const maxQuerySubsetsPerRoute = 2
+	eligible := make([]storage.DiscoveryEndpoint, 0, len(all))
 	seenFamilies := make(map[string]struct{}, len(all))
+	routeQuerySubsets := make(map[string]int, len(all))
 
 	for _, endpoint := range all {
-		if !discoverableResource(endpoint.URL, endpoint.Method, endpoint.RequestTemplate, targeting.ForcedURL(endpoint.URL, force)) {
+		forced := targeting.ForcedURL(endpoint.URL, force)
+		if !discoverableResource(endpoint.URL, endpoint.Method, endpoint.RequestTemplate, forced) {
 			stats.SkippedLowValue++
 			continue
 		}
@@ -49,13 +54,70 @@ func selectDiscoveryEndpoints(all []storage.DiscoveryEndpoint, limit int, overri
 			continue
 		}
 		seenFamilies[family] = struct{}{}
-		if limit > 0 && len(selected) >= limit {
-			stats.SkippedByLimit++
-			continue
+		if !forced {
+			routeKey := parameterRouteBaseKey(endpoint)
+			if routeQuerySubsets[routeKey] >= maxQuerySubsetsPerRoute {
+				stats.SkippedDuplicate++
+				continue
+			}
+			routeQuerySubsets[routeKey]++
 		}
-		selected = append(selected, endpoint)
+		eligible = append(eligible, endpoint)
 	}
+	if limit <= 0 || len(eligible) <= limit {
+		return eligible, stats
+	}
+	selected := selectBalancedDiscoveryEndpoints(eligible, limit)
+	stats.SkippedByLimit = len(eligible) - len(selected)
 	return selected, stats
+}
+
+func selectBalancedDiscoveryEndpoints(all []storage.DiscoveryEndpoint, limit int) []storage.DiscoveryEndpoint {
+	if limit <= 0 || len(all) <= limit {
+		return all
+	}
+	byHost := make(map[string][]storage.DiscoveryEndpoint)
+	hostOrder := make([]string, 0)
+	for _, ep := range all {
+		host := urlutil.CanonicalHost(ep.URL)
+		if _, ok := byHost[host]; !ok {
+			hostOrder = append(hostOrder, host)
+		}
+		byHost[host] = append(byHost[host], ep)
+	}
+	out := make([]storage.DiscoveryEndpoint, 0, limit)
+	idx := make([]int, len(hostOrder))
+	for len(out) < limit {
+		added := false
+		for i, host := range hostOrder {
+			if idx[i] >= len(byHost[host]) {
+				continue
+			}
+			out = append(out, byHost[host][idx[i]])
+			idx[i]++
+			added = true
+			if len(out) >= limit {
+				break
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	return out
+}
+
+func parameterRouteBaseKey(endpoint storage.DiscoveryEndpoint) string {
+	method := strings.ToUpper(strings.TrimSpace(endpoint.Method))
+	if method == "" {
+		method = http.MethodGet
+	}
+	requestURL, _, _ := nativeRequest(endpoint.URL, method, endpoint.RequestTemplate)
+	u, err := url.Parse(requestURL)
+	if err != nil {
+		return method + "|" + endpoint.URL
+	}
+	return method + "|" + strings.ToLower(u.Scheme) + "|" + urlutil.CanonicalHost(requestURL) + "|" + canonicalParameterPath(u.EscapedPath())
 }
 
 func likelyParameterEndpoint(endpoint storage.DiscoveryEndpoint) bool {
@@ -146,7 +208,14 @@ func parameterEndpointFamily(endpoint storage.DiscoveryEndpoint) string {
 }
 
 func canonicalParameterPath(path string) string {
-	parts := strings.Split(path, "/")
+	trimmed := strings.TrimSpace(path)
+	if trimmed != "/" {
+		trimmed = strings.TrimRight(trimmed, "/")
+	}
+	if trimmed == "" {
+		trimmed = "/"
+	}
+	parts := strings.Split(trimmed, "/")
 	for i, part := range parts {
 		if looksLikePathIdentifier(part) {
 			parts[i] = ":id"
@@ -155,6 +224,8 @@ func canonicalParameterPath(path string) string {
 	return strings.Join(parts, "/")
 }
 
+var ulidPathRe = regexp.MustCompile(`(?i)^[0-9A-HJKMNP-TV-Z]{26}$`)
+
 func looksLikePathIdentifier(value string) bool {
 	if value == "" {
 		return false
@@ -162,8 +233,11 @@ func looksLikePathIdentifier(value string) bool {
 	if allDigits(value) {
 		return true
 	}
+	if ulidPathRe.MatchString(value) {
+		return true
+	}
 	compact := strings.ReplaceAll(value, "-", "")
-	if len(compact) != 24 && len(compact) != 32 && len(compact) != 36 {
+	if len(compact) < 16 || len(compact) > 128 {
 		return false
 	}
 	for _, r := range compact {

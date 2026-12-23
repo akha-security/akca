@@ -95,3 +95,47 @@ func TestBusinessLogicProofRequiresForbiddenStateAndCleanup(t *testing.T) {
 		t.Fatalf("business logic cleanup did not restore state: %d", client.lastTotal)
 	}
 }
+
+type autoJSONBLClient struct {
+	mu    sync.Mutex
+	price float64
+}
+
+func (c *autoJSONBLClient) Do(_ context.Context, method, rawURL string, body []byte, headers map[string]string) (httpclient.RequestResponse, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	status, respBody := http.StatusOK, fmt.Sprintf(`{"price":%.2f}`, c.price)
+	if method == http.MethodPut {
+		if strings.Contains(string(body), `"price":0`) {
+			c.price = 0
+		} else if strings.Contains(string(body), `"price":49.99`) {
+			c.price = 49.99
+		}
+		respBody = fmt.Sprintf(`{"price":%.2f}`, c.price)
+	}
+	return httpclient.RequestResponse{
+		Request:  httpclient.RequestRecord{Method: method, URL: rawURL, Body: string(body), Headers: headers},
+		Response: httpclient.ResponseRecord{StatusCode: status, Body: respBody, Headers: map[string]string{"Content-Type": "application/json"}},
+	}, nil
+}
+
+func TestAutoJSONBusinessLogic_ReversibleMutationAndRestore(t *testing.T) {
+	cfg := config.DefaultScanConfig()
+	cfg.EnableBusinessLogicChecks = true
+	client := &autoJSONBLClient{price: 49.99}
+	runner := NewRunner("scan-auto-bl", client, scope.NewEngine(cfg), nil, verification.NewEngine(nil, nil),
+		nil, func(string, string, map[string]interface{}) error { return nil }, cfg)
+	findings := runner.runBusinessLogic(context.Background(), ScanTarget{
+		EndpointURL:  "http://example.com/api/cart",
+		Method:       http.MethodPut,
+		Location:     "json",
+		Parameter:    "price",
+		BodyTemplate: `{"price":49.99}`,
+	})
+	if len(findings) != 1 {
+		t.Fatalf("expected 1 auto JSON business logic finding, got %d", len(findings))
+	}
+	if client.price != 49.99 {
+		t.Fatalf("expected original price 49.99 restored after test, got %.2f", client.price)
+	}
+}

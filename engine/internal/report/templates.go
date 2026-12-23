@@ -43,8 +43,15 @@ func vulnerabilityOverviewHTML(metrics storage.DashboardMetrics) string {
 		return ""
 	}
 	b.WriteString(`<section class="class-overview"><h2>Finding categories</h2><div class="category-list">`)
+	maxCount := 1
 	for _, item := range items {
-		b.WriteString(`<button type="button" class="category-chip" aria-pressed="false" data-vclass="` + template.HTMLEscapeString(item.Class) + `" onclick="setClassFilter(this.dataset.vclass)">` + template.HTMLEscapeString(item.Label) + `<strong>` + fmt.Sprint(item.Count) + `</strong></button>`)
+		if item.Count > maxCount {
+			maxCount = item.Count
+		}
+	}
+	for _, item := range items {
+		pct := (item.Count * 100) / maxCount
+		b.WriteString(`<button type="button" class="category-chip" style="--pct:` + fmt.Sprint(pct) + `%" aria-pressed="false" data-vclass="` + template.HTMLEscapeString(item.Class) + `" onclick="setClassFilter(this.dataset.vclass)">` + template.HTMLEscapeString(item.Label) + `<strong>` + fmt.Sprint(item.Count) + `</strong></button>`)
 	}
 	b.WriteString(`</div></section>`)
 	return b.String()
@@ -59,8 +66,43 @@ func htmlDocEnd() string {
 <script>
 // Theme Management
 function initTheme() {
-    document.documentElement.setAttribute('data-theme', 'light');
+    let saved = 'light';
+    try { saved = localStorage.getItem('akca-theme') || 'light'; } catch (_) {}
+    document.documentElement.setAttribute('data-theme', saved);
+    const btn = document.getElementById('themeToggle');
+    if (btn) btn.textContent = saved === 'dark' ? 'Light mode' : 'Dark mode';
 }
+
+function toggleTheme() {
+    const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', next);
+    try { localStorage.setItem('akca-theme', next); } catch (_) {}
+    const btn = document.getElementById('themeToggle');
+    if (btn) btn.textContent = next === 'dark' ? 'Light mode' : 'Dark mode';
+}
+
+function resetFilters() {
+    const searchInput = document.getElementById('vulnSearch');
+    if (searchInput) searchInput.value = '';
+    activeClass = 'all';
+    setSeverityFilter('all');
+}
+
+document.addEventListener('keydown', e => {
+    const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
+    const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+    if (e.key === '/' && !typing && !e.ctrlKey && !e.metaKey) {
+        const searchInput = document.getElementById('vulnSearch');
+        if (searchInput) { e.preventDefault(); searchInput.focus(); }
+    } else if (e.key === 'Escape') {
+        const searchInput = document.getElementById('vulnSearch');
+        if (searchInput && document.activeElement === searchInput) {
+            searchInput.value = '';
+            searchInput.blur();
+            applyFilters();
+        }
+    }
+});
 
 // Findings Filtering & Search
 let activeSeverity = 'all';
@@ -207,6 +249,64 @@ window.addEventListener('afterprint', () => {
     printClosedDetails.forEach(detail => { detail.open = false; });
     printClosedDetails = [];
 });
+
+// Progressive enhancement: highlight HTTP start-line and header keys in dark
+// terminal blocks without mutating textContent or existing .vuln-hit spans.
+function enhanceHTTPTerminals() {
+    document.querySelectorAll('.traffic-tab-panel pre.http').forEach(pre => {
+        if (pre.dataset.httpStyled) return;
+        pre.dataset.httpStyled = '1';
+        const lines = pre.innerHTML.split('\n');
+        let inHeaders = true;
+        let sawFirst = false;
+        const out = lines.map(raw => {
+            const line = raw.replace(/\r$/, '');
+            if (!sawFirst && line.trim() !== '') {
+                sawFirst = true;
+                if (/^HTTP\/[0-9.]+ (\d{3})\b/.test(line)) {
+                    const code = parseInt(RegExp.$1, 10);
+                    const cls = code >= 500 ? ' status-5xx' : code >= 400 ? ' status-4xx' : code >= 300 ? ' status-3xx' : '';
+                    return '<span class="http-status-line' + cls + '">' + raw + '</span>';
+                }
+                if (/^[A-Z]+ \S+ HTTP\/[0-9.]+/.test(line)) {
+                    return '<span class="http-req-line">' + raw + '</span>';
+                }
+            }
+            if (inHeaders) {
+                if (line.trim() === '') { inHeaders = false; return raw; }
+                const m = /^([A-Za-z0-9-]+)(:)(.*)$/.exec(raw);
+                if (m) return '<span class="http-hdr-name">' + m[1] + '</span>' + m[2] + m[3];
+            }
+            return raw;
+        });
+        pre.innerHTML = out.join('\n');
+    });
+}
+
+// Highlight active section in the sticky navigation bar while scrolling.
+function initScrollSpy() {
+    const links = Array.from(document.querySelectorAll('.report-nav a[href^="#"]'));
+    if (!links.length || typeof IntersectionObserver === 'undefined') return;
+    const byId = new Map();
+    links.forEach(a => {
+        const id = a.getAttribute('href').slice(1);
+        const sec = document.getElementById(id);
+        if (sec) byId.set(sec, a);
+    });
+    if (!byId.size) return;
+    const io = new IntersectionObserver(entries => {
+        entries.forEach(entry => {
+            if (!entry.isIntersecting) return;
+            links.forEach(l => l.classList.remove('is-active'));
+            const active = byId.get(entry.target);
+            if (active) active.classList.add('is-active');
+        });
+    }, { rootMargin: '-18% 0px -68% 0px', threshold: 0 });
+    byId.forEach((_, sec) => io.observe(sec));
+}
+document.addEventListener('DOMContentLoaded', () => { enhanceHTTPTerminals(); initScrollSpy(); });
+enhanceHTTPTerminals();
+initScrollSpy();
 </script>
 <div id="akca-toast">✓ Copied to clipboard!</div>
 </body></html>`
@@ -285,13 +385,120 @@ func sharedAPIKeysHTML(keys []APIKeySection) string {
 }
 
 func rootCauseHTML(groups []storage.FindingGroupRecord) string {
+	filtered := nonChainRootCauseGroups(groups)
+	if len(filtered) == 0 {
+		return ""
+	}
 	var b strings.Builder
 	b.WriteString("<ul>")
-	for _, g := range groups {
+	for _, g := range filtered {
 		b.WriteString("<li><strong>" + template.HTMLEscapeString(g.RootCause) + "</strong></li>")
 	}
 	b.WriteString("</ul>")
 	return b.String()
+}
+
+func confidenceBadgeClass(confidence string) string {
+	switch strings.ToLower(strings.TrimSpace(confidence)) {
+	case "confirmed":
+		return "badge-conf-confirmed"
+	case "highconfidence", "high confidence", "high":
+		return "badge-conf-high"
+	default:
+		return "badge-conf-potential"
+	}
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func buildCurlCommand(ev HTTPEvidence, fallbackEndpoint string) string {
+	if cmd := strings.TrimSpace(ev.CurlCommand); cmd != "" {
+		return cmd
+	}
+	targetURL := strings.TrimSpace(ev.URL)
+	if targetURL == "" {
+		targetURL = strings.TrimSpace(fallbackEndpoint)
+	}
+	if targetURL == "" {
+		return ""
+	}
+	method := strings.ToUpper(strings.TrimSpace(ev.Method))
+	var headers []string
+	var body string
+	if raw := strings.TrimSpace(ev.RawRequest); raw != "" {
+		normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+		head, rest, hasBody := strings.Cut(normalized, "\n\n")
+		lines := strings.Split(head, "\n")
+		if len(lines) > 0 {
+			if fields := strings.Fields(lines[0]); len(fields) >= 2 && method == "" {
+				method = strings.ToUpper(fields[0])
+			}
+			for _, line := range lines[1:] {
+				name, val, ok := strings.Cut(line, ":")
+				if !ok {
+					continue
+				}
+				lowerName := strings.ToLower(strings.TrimSpace(name))
+				if lowerName == "host" || lowerName == "content-length" || lowerName == "connection" || lowerName == "accept-encoding" {
+					continue
+				}
+				headers = append(headers, strings.TrimSpace(name)+": "+strings.TrimSpace(val))
+			}
+		}
+		if hasBody {
+			body = strings.TrimSpace(rest)
+		}
+	}
+	if method == "" {
+		method = "GET"
+	}
+	var parts []string
+	parts = append(parts, "curl", "-i", "-s", "-k")
+	if method != "GET" {
+		parts = append(parts, "-X", shellSingleQuote(method))
+	}
+	for _, h := range headers {
+		parts = append(parts, "-H", shellSingleQuote(h))
+	}
+	if body != "" {
+		parts = append(parts, "--data-raw", shellSingleQuote(body))
+	}
+	parts = append(parts, shellSingleQuote(targetURL))
+	return strings.Join(parts, " ")
+}
+
+func methodBadgeClass(method string) string {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case "GET", "HEAD":
+		return "method-get"
+	case "POST":
+		return "method-post"
+	case "PUT":
+		return "method-put"
+	case "PATCH":
+		return "method-patch"
+	case "DELETE":
+		return "method-delete"
+	default:
+		return ""
+	}
+}
+
+func httpStatusClass(code int) string {
+	switch {
+	case code >= 500:
+		return "status-5xx"
+	case code >= 400:
+		return "status-4xx"
+	case code >= 300:
+		return "status-3xx"
+	case code >= 200:
+		return "status-2xx"
+	default:
+		return ""
+	}
 }
 
 func findingHTML(f FindingEntry, kind TemplateKind) string {
@@ -299,43 +506,61 @@ func findingHTML(f FindingEntry, kind TemplateKind) string {
 	if sevKey == "" {
 		sevKey = "info"
 	}
+	confClass := confidenceBadgeClass(f.Confidence)
+	curlCmd := buildCurlCommand(f.HTTPEvidence, f.EndpointURL)
 	var b strings.Builder
-	b.WriteString(`<article class="finding sev-` + template.HTMLEscapeString(sevKey) +
+	b.WriteString(`<article id="finding-` + fmt.Sprint(f.ID) + `" class="finding sev-` + template.HTMLEscapeString(sevKey) +
 		`" data-severity="` + template.HTMLEscapeString(sevKey) +
 		`" data-class="` + template.HTMLEscapeString(f.VulnClass) + `">`)
-	b.WriteString(`<div class="finding-header"><div class="finding-title-row"><span class="finding-id">Finding #` + fmt.Sprint(f.ID) + `</span><h3>` +
+	b.WriteString(`<div class="finding-header"><div class="finding-title-row"><div class="finding-id-row"><span class="finding-id">Finding #` + fmt.Sprint(f.ID) + `</span><a class="back-to-summary" href="#summary-table">↑ Summary</a></div><h3>` +
 		template.HTMLEscapeString(f.Title) + `</h3></div><div class="finding-badges"><span class="badge badge-` + template.HTMLEscapeString(sevKey) + `">` +
-		template.HTMLEscapeString(f.Severity) + `</span><span class="badge">` +
+		template.HTMLEscapeString(f.Severity) + `</span><span class="badge ` + template.HTMLEscapeString(confClass) + `">` +
 		template.HTMLEscapeString(f.Confidence) + `</span></div></div>`)
 	if f.EndpointURL != "" || f.HTTPEvidence.URL != "" {
 		method := f.HTTPEvidence.Method
 		if method == "" {
 			method = "HTTP"
 		}
+		mClass := methodBadgeClass(method)
+		if mClass != "" {
+			mClass = " " + mClass
+		}
 		endpoint := f.EndpointURL
 		if endpoint == "" {
 			endpoint = f.HTTPEvidence.URL
 		}
 		displayEndpoint, long := endpointPresentation(endpoint)
-		b.WriteString(`<div class="finding-endpoint"><span class="method">` + template.HTMLEscapeString(method) +
-			`</span><code>` + template.HTMLEscapeString(displayEndpoint) + `</code></div>`)
+		curlBtn := ""
+		if curlCmd != "" {
+			curlBtn = `<button type="button" class="copy-btn curl-btn" data-copy="` + template.HTMLEscapeString(curlCmd) + `" onclick="copyToClipboard(this)">Copy as cURL</button>`
+		}
+		b.WriteString(`<div class="finding-endpoint"><span class="method` + mClass + `">` + template.HTMLEscapeString(method) +
+			`</span><code>` + template.HTMLEscapeString(displayEndpoint) + `</code>` + curlBtn + `</div>`)
 		if long {
 			b.WriteString(`<details class="endpoint-details"><summary>Full endpoint URL</summary><pre class="http">` + template.HTMLEscapeString(endpoint) + `</pre></details>`)
 		}
 	}
 	if f.Parameter != "" {
-		b.WriteString(`<p class="finding-context"><span>Parameter <code>` + template.HTMLEscapeString(f.Parameter) + `</code></span><span>` + template.HTMLEscapeString(f.HTTPEvidence.Location) + `</span></p>`)
+		locHTML := ""
+		if f.HTTPEvidence.Location != "" {
+			locHTML = `<span class="context-chip">Location <code>` + template.HTMLEscapeString(f.HTTPEvidence.Location) + `</code></span>`
+		}
+		b.WriteString(`<p class="finding-context"><span class="context-chip">Parameter <code>` + template.HTMLEscapeString(f.Parameter) + `</code></span>` + locHTML + `</p>`)
+	}
+	if f.RootCause != "" {
+		b.WriteString(`<p class="root-cause-pill">Root cause cluster: ` + template.HTMLEscapeString(f.RootCause) + `</p>`)
 	}
 	var classification strings.Builder
 	if len(f.CWE) > 0 || len(f.OWASPTop102025) > 0 {
 		classification.WriteString(`<div class="classification-strip">`)
-		if len(f.CWE) > 0 {
-			classification.WriteString(`<span>CWE: ` + template.HTMLEscapeString(strings.Join(f.CWE, ", ")) + `</span>`)
+		for _, cwe := range f.CWE {
+			classification.WriteString(`<span class="tax-pill">` + template.HTMLEscapeString(cwe) + `</span>`)
 		}
-		if len(f.OWASPTop102025) > 0 {
-			classification.WriteString(`<span>OWASP: ` + template.HTMLEscapeString(strings.Join(f.OWASPTop102025, ", ")) + `</span>`)
+		for _, ow := range f.OWASPTop102025 {
+			classification.WriteString(`<span class="tax-pill">` + template.HTMLEscapeString(ow) + `</span>`)
 		}
 		classification.WriteString(`</div>`)
+		b.WriteString(classification.String())
 	}
 
 	b.WriteString(`<div class="finding-section-grid">`)
@@ -364,8 +589,19 @@ func findingHTML(f FindingEntry, kind TemplateKind) string {
 	}
 	b.WriteString(`<details class="finding-evidence"><summary>Technical evidence</summary>`)
 	b.WriteString(findingMetaHTML(f))
-	b.WriteString(classification.String())
 	b.WriteString(httpEvidenceHTML(f.HTTPEvidence))
+	if len(f.VerificationTrace) > 0 {
+		b.WriteString(`<div class="verification-trace"><h4>Verification decision trace</h4><ul>`)
+		for _, step := range f.VerificationTrace {
+			st := strings.ToLower(strings.TrimSpace(step.Status))
+			b.WriteString(fmt.Sprintf(`<li><span class="trace-status trace-%s">%s</span><strong>%s:</strong> %s</li>`,
+				template.HTMLEscapeString(st),
+				template.HTMLEscapeString(strings.ToUpper(step.Status)),
+				template.HTMLEscapeString(step.Check),
+				template.HTMLEscapeString(step.Detail)))
+		}
+		b.WriteString(`</ul></div>`)
+	}
 	if f.ConfidenceExplain != "" {
 		b.WriteString(`<p class="verification-note">` + template.HTMLEscapeString(f.ConfidenceExplain) + `</p>`)
 	}
@@ -525,7 +761,11 @@ func httpEvidenceHTML(ev HTTPEvidence) string {
 			if method == "" {
 				method = "HTTP"
 			}
-			b.WriteString(`<div class="traffic-tab-panel compact` + active + `" data-evidence-panel="request"><div class="evidence-toolbar"><div class="evidence-context"><span class="evidence-direction">OUTBOUND</span><span class="evidence-method">` + template.HTMLEscapeString(method) + `</span><span>Captured transaction · Request</span></div>` + evidenceActionsHTML() + `</div><pre class="http">` +
+			reqActions := evidenceActionsHTML()
+			if curlCmd := buildCurlCommand(ev, ""); curlCmd != "" {
+				reqActions = `<div class="evidence-actions"><button type="button" class="copy-btn" data-copy="` + template.HTMLEscapeString(curlCmd) + `" onclick="copyToClipboard(this)">Copy as cURL</button><button type="button" class="copy-btn" aria-expanded="false" onclick="toggleEvidenceSize(this)">Show full content</button><button type="button" class="copy-btn" onclick="copyToClipboard(this)">Copy</button></div>`
+			}
+			b.WriteString(`<div class="traffic-tab-panel compact` + active + `" data-evidence-panel="request"><div class="evidence-toolbar"><div class="evidence-context"><span class="evidence-direction">OUTBOUND</span><span class="evidence-method">` + template.HTMLEscapeString(method) + `</span><span>Captured transaction · Request</span></div>` + reqActions + `</div><pre class="http">` +
 				highlightEvidence(template.HTMLEscapeString(ev.RawRequest), requestEvidenceMarkers(ev)) + `</pre>` + proofHTML + `</div>`)
 		}
 		if responseEvidence != "" {
@@ -534,10 +774,14 @@ func httpEvidenceHTML(ev HTTPEvidence) string {
 				active = " active"
 			}
 			status := "Response"
+			statusCls := ""
 			if ev.StatusCode > 0 {
 				status = fmt.Sprintf("Status %d", ev.StatusCode)
+				if c := httpStatusClass(ev.StatusCode); c != "" {
+					statusCls = " " + c
+				}
 			}
-			b.WriteString(`<div class="traffic-tab-panel compact` + active + `" data-evidence-panel="response"><div class="evidence-toolbar"><div class="evidence-context"><span class="evidence-direction">INBOUND</span><span class="evidence-status">` + template.HTMLEscapeString(status) + `</span><span>` + template.HTMLEscapeString(responseLabel) + `</span></div>` + evidenceActionsHTML() + `</div><pre class="http">` +
+			b.WriteString(`<div class="traffic-tab-panel compact` + active + `" data-evidence-panel="response"><div class="evidence-toolbar"><div class="evidence-context"><span class="evidence-direction">INBOUND</span><span class="evidence-status` + statusCls + `">` + template.HTMLEscapeString(status) + `</span><span>` + template.HTMLEscapeString(responseLabel) + `</span></div>` + evidenceActionsHTML() + `</div><pre class="http">` +
 				highlightEvidence(template.HTMLEscapeString(responseEvidence), markers) + `</pre></div>`)
 		}
 		b.WriteString(`</div>`)
@@ -592,9 +836,26 @@ func pathDiscoveryHTML(entries []PathDiscoveryEntry) string {
 		if entry.IsArchive && signal == "" {
 			signal = "archive_exposure"
 		}
-		b.WriteString(fmt.Sprintf("<tr><td>%s</td><td><code>%s</code></td><td>%d</td><td>%s</td><td>%s</td><td>%d</td></tr>",
+		mClass := methodBadgeClass(entry.Method)
+		if mClass != "" {
+			mClass = " " + mClass
+		}
+		stClass := "status-pill-muted"
+		switch {
+		case entry.StatusCode >= 500:
+			stClass = "status-pill-err"
+		case entry.StatusCode >= 400:
+			stClass = "status-pill-warn"
+		case entry.StatusCode >= 300:
+			stClass = "status-pill-info"
+		case entry.StatusCode >= 200:
+			stClass = "status-pill-ok"
+		}
+		b.WriteString(fmt.Sprintf(`<tr><td><span class="method%s">%s</span></td><td><code>%s</code></td><td><span class="status-pill %s">%d</span></td><td>%s</td><td>%s</td><td>%d</td></tr>`,
+			mClass,
 			template.HTMLEscapeString(entry.Method),
 			template.HTMLEscapeString(entry.URL),
+			stClass,
 			entry.StatusCode,
 			template.HTMLEscapeString(entry.Category),
 			template.HTMLEscapeString(signal),
@@ -663,9 +924,17 @@ func moduleAssessmentReason(code string) string {
 
 func moduleAssessmentsHTML(rows []storage.ModuleAssessment) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, `<p class="meta-line">%s</p><table><thead><tr><th>Module</th><th>Outcome</th><th>Tested / received</th><th>Eligible</th><th>Skipped</th><th>Recorded findings</th></tr></thead><tbody>`, moduleAssessmentNote)
+	fmt.Fprintf(&b, `<p class="meta-line">%s</p><table class="data"><thead><tr><th>Module</th><th>Outcome</th><th>Tested / received</th><th>Eligible</th><th>Skipped</th><th>Recorded findings</th></tr></thead><tbody>`, moduleAssessmentNote)
 	for _, row := range rows {
-		fmt.Fprintf(&b, "<tr><th>%s</th><td>%s", moduleAssessmentName(row.Module), moduleAssessmentState(row))
+		pillCls := "status-pill-muted"
+		if row.State == "tested" {
+			if row.RecordedFindings > 0 {
+				pillCls = "status-pill-warn"
+			} else {
+				pillCls = "status-pill-ok"
+			}
+		}
+		fmt.Fprintf(&b, `<tr><th>%s</th><td><span class="status-pill %s">%s</span>`, moduleAssessmentName(row.Module), pillCls, moduleAssessmentState(row))
 		for _, item := range row.SkipReasons {
 			fmt.Fprintf(&b, "<br><small>%s: %d</small>", moduleAssessmentReason(item.Reason), item.Count)
 		}
@@ -674,7 +943,7 @@ func moduleAssessmentsHTML(rows []storage.ModuleAssessment) string {
 			moduleAssessmentCount(row, row.InputsSkipped), row.RecordedFindings)
 	}
 	b.WriteString("</tbody></table>")
-	return b.String()
+	return scrollTableHTML(b.String())
 }
 
 func coverageDiagnosticsHTML(entries []CoverageEntry) string {
@@ -728,7 +997,14 @@ func coverageTableHTML(entries []CoverageEntry) string {
 		if entry.Confidence != "" {
 			decision += fmt.Sprintf(" · confidence=%s (%.2f)", entry.Confidence, entry.Score)
 		}
-		b.WriteString(`<tr><td>` + template.HTMLEscapeString(entry.EventType) + `</td><td>` +
+		evCls := "status-pill-muted"
+		switch entry.EventType {
+		case "scan_error":
+			evCls = "status-pill-err"
+		case "coverage_gap", "resource_limit_reached":
+			evCls = "status-pill-warn"
+		}
+		b.WriteString(`<tr><td><span class="status-pill ` + evCls + `">` + template.HTMLEscapeString(entry.EventType) + `</span></td><td>` +
 			template.HTMLEscapeString(owner) + `</td><td>` + template.HTMLEscapeString(entry.Summary) +
 			`</td><td><code>` + template.HTMLEscapeString(entry.Endpoint) + `</code></td><td>` +
 			template.HTMLEscapeString(decision) + `</td></tr>`)
@@ -742,10 +1018,10 @@ func manualLeadsHTML(entries []ManualLeadEntry, kind TemplateKind) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString(`<div class="card"><p><strong>` + fmt.Sprintf("%d", len(entries)) +
+	b.WriteString(`<div class="manual-lead-banner"><p><strong>` + fmt.Sprintf("%d", len(entries)) +
 		` passive or manually reviewable finding(s).</strong> These records are preserved in the comprehensive report, but must not be submitted as bug-bounty findings without manual proof.</p></div>`)
 	for _, entry := range entries {
-		b.WriteString(`<div class="card"><p><strong>Manual-review warning:</strong> ` +
+		b.WriteString(`<div class="manual-lead-warning"><p><strong>Manual-review warning:</strong> ` +
 			template.HTMLEscapeString(entry.Warning) + `</p></div>`)
 		b.WriteString(findingHTML(entry.Finding, kind))
 	}
@@ -812,6 +1088,10 @@ func highlightEvidence(escaped string, markers []string) string {
 }
 
 func findingMarkdown(f FindingEntry) string {
+	return findingMarkdownForTemplate(f, TemplateInternal)
+}
+
+func findingMarkdownForTemplate(f FindingEntry, kind TemplateKind) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("## [%s] %s\n\n", strings.ToUpper(f.Severity), f.Title))
 	b.WriteString(fmt.Sprintf("- **Vulnerability Class:** `%s`\n", f.VulnClass))
@@ -828,33 +1108,66 @@ func findingMarkdown(f FindingEntry) string {
 	if f.Parameter != "" {
 		b.WriteString(fmt.Sprintf("- **Vulnerable Parameter:** `%s`\n", f.Parameter))
 	}
+	if f.RootCause != "" {
+		b.WriteString(fmt.Sprintf("- **Root Cause:** %s\n", f.RootCause))
+	}
 	if f.HTTPEvidence.Signal != "" {
 		b.WriteString(fmt.Sprintf("- **Verification Signal:** `%s`\n", f.HTTPEvidence.Signal))
 	}
-
-	b.WriteString("\n### Summary\n\n" + f.Description + "\n\n")
-
-	b.WriteString("### Steps To Reproduce\n\n")
-	if f.HTTPEvidence.CurlCommand != "" {
-		b.WriteString("Run the following cURL command to reproduce the vulnerability:\n\n" + markdownCodeBlock("bash", f.HTTPEvidence.CurlCommand))
-	} else if f.HTTPEvidence.Payload != "" {
-		b.WriteString(fmt.Sprintf("1. Send a request to `%s`.\n2. Inject the payload `%s` into parameter `%s`.\n3. Observe the confirmed response.\n\n", f.EndpointURL, f.HTTPEvidence.Payload, f.Parameter))
-	} else {
-		b.WriteString(fmt.Sprintf("1. Navigate to `%s`.\n2. Observe the security finding.\n\n", f.EndpointURL))
+	if len(f.VerificationTrace) > 0 {
+		b.WriteString("\n### Verification Decision Trace\n\n")
+		for _, step := range f.VerificationTrace {
+			b.WriteString(fmt.Sprintf("- **[%s] %s:** %s\n", strings.ToUpper(step.Status), step.Check, step.Detail))
+		}
+		b.WriteString("\n")
 	}
 
-	if f.HTTPEvidence.Payload != "" {
-		b.WriteString("### Applied Payload\n\n" + markdownCodeBlock("", f.HTTPEvidence.Payload))
+	curlCmd := buildCurlCommand(f.HTTPEvidence, f.EndpointURL)
+	writeRepro := func() {
+		if curlCmd != "" {
+			b.WriteString("Run the following cURL command to reproduce the vulnerability:\n\n" + markdownCodeBlock("bash", curlCmd))
+		} else if f.HTTPEvidence.Payload != "" {
+			b.WriteString(fmt.Sprintf("1. Send a request to `%s`.\n2. Inject the payload `%s` into parameter `%s`.\n3. Observe the confirmed response.\n\n", f.EndpointURL, f.HTTPEvidence.Payload, f.Parameter))
+		} else {
+			b.WriteString(fmt.Sprintf("1. Navigate to `%s`.\n2. Observe the security finding.\n\n", f.EndpointURL))
+		}
 	}
-	if f.HTTPEvidence.RawRequest != "" {
-		b.WriteString("### HTTP Request Proof\n\n" + markdownCodeBlock("http", f.HTTPEvidence.RawRequest))
-	}
-	if f.HTTPEvidence.RawResponse != "" {
-		b.WriteString("### HTTP Response Proof\n\n" + markdownCodeBlock("http", f.HTTPEvidence.RawResponse))
+	writeEvidenceBlocks := func() {
+		if f.HTTPEvidence.Payload != "" {
+			b.WriteString("### Applied Payload\n\n" + markdownCodeBlock("", f.HTTPEvidence.Payload))
+		}
+		if f.HTTPEvidence.RawRequest != "" {
+			b.WriteString("### HTTP Request Proof\n\n" + markdownCodeBlock("http", f.HTTPEvidence.RawRequest))
+		}
+		if f.HTTPEvidence.RawResponse != "" {
+			b.WriteString("### HTTP Response Proof\n\n" + markdownCodeBlock("http", f.HTTPEvidence.RawResponse))
+		}
 	}
 
-	b.WriteString("### Impact\n\n" + f.Impact + "\n\n")
-	b.WriteString("### Remediation\n\n" + f.Remediation + "\n\n")
+	switch kind {
+	case TemplateHackerOne:
+		b.WriteString("\n### Weakness\n\n" + f.Description + "\n\n")
+		b.WriteString("### Steps To Reproduce\n\n")
+		writeRepro()
+		b.WriteString("### Impact\n\n" + f.Impact + "\n\n")
+		b.WriteString("### Supporting Material / References\n\n")
+		writeEvidenceBlocks()
+		b.WriteString("### Remediation\n\n" + f.Remediation + "\n\n")
+	case TemplateBugcrowd:
+		b.WriteString("\n### Description\n\n" + f.Description + "\n\n")
+		b.WriteString("### Proof of Concept\n\n")
+		writeRepro()
+		writeEvidenceBlocks()
+		b.WriteString("### Impact\n\n" + f.Impact + "\n\n")
+		b.WriteString("### Remediation\n\n" + f.Remediation + "\n\n")
+	default:
+		b.WriteString("\n### Summary\n\n" + f.Description + "\n\n")
+		b.WriteString("### Steps To Reproduce\n\n")
+		writeRepro()
+		writeEvidenceBlocks()
+		b.WriteString("### Impact\n\n" + f.Impact + "\n\n")
+		b.WriteString("### Remediation\n\n" + f.Remediation + "\n\n")
+	}
 	b.WriteString("---\n\n")
 	return b.String()
 }

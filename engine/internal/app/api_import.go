@@ -106,7 +106,7 @@ func (e *Engine) runAPIImportPhase(ctx context.Context, files []string, baseURL 
 				for _, parameter := range operation.Parameters {
 					priority := 60
 					if parameter.Required {
-						priority = 80
+						priority = 85
 					}
 					_ = e.db.SaveParameter(endpointID, parameter.Name, parameter.In, priority)
 				}
@@ -147,7 +147,7 @@ func (e *Engine) runAPIImportPhase(ctx context.Context, files []string, baseURL 
 			for _, parameter := range result.Operation.Parameters {
 				priority := 60
 				if parameter.Required {
-					priority = 80
+					priority = 85
 				}
 				_ = e.db.SaveParameter(endpointID, parameter.Name, parameter.In, priority)
 			}

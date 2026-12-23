@@ -511,6 +511,8 @@ func printShortUsage() {
 		{"-m, --mode <mode>", "Scan mode: sql, xss, api, graphql, rce, php2shell, ssrf, auth, passive, full"},
 		{"-o, --output <file>", "Report output file path"},
 		{"-f, --format <type>", "html, json, markdown, csv or sarif (default: html)"},
+		{"-t, --template <kind>", "internal, hackerone (h1), bugcrowd (bc), executive or appendix"},
+		{"--ui <addr>", "Start loopback live scan dashboard (e.g. 127.0.0.1:8787)"},
 		{"-c, --cookie <str>", "Authentication cookie string"},
 		{"-H, --header <hdr>", "Custom HTTP header (repeatable)"},
 		{"-p, --proxy <url>", "Upstream HTTP/S proxy (e.g. http://127.0.0.1:8080)"},
@@ -590,7 +592,14 @@ func printDetailedUsage() {
 		{"--force-active-url <url>", "Include an exact static/ambiguous URL in active tests (repeatable; scope and unavailable-resource checks still apply)"},
 		{"--no-oast", "Disable DNS/HTTP out-of-band probes"},
 		{"--oast-server <urls>", "Custom OAST server APIs in priority order"},
+		{"--oast-domain <domain>", "Enable built-in self-hosted OAST listener for this domain"},
+		{"--oast-http-addr <addr>", "Self-hosted OAST HTTP bind address (default: :8080)"},
+		{"--oast-dns-addr <addr>", "Self-hosted OAST DNS bind address (optional)"},
 		{"--oast-wait <seconds>", "Final callback collection window (default: 60)"},
+		{"--role-b-cookie <cookie>", "Secondary user cookies for automatic IDOR cross-replay"},
+		{"--role-b-header <k:v>", "Secondary user header for automatic IDOR (repeatable)"},
+		{"--admin-cookie <cookie>", "Admin cookies for automatic BFLA privilege matrix"},
+		{"--admin-header <k:v>", "Admin header for automatic BFLA (repeatable)"},
 		{"--no-fuzzing", "Disable path and directory fuzzing"},
 		{"--no-js", "Disable JavaScript and AST analysis"},
 	})
@@ -598,6 +607,8 @@ func printDetailedUsage() {
 	printHelpSection("Output", []helpEntry{
 		{"-o, --output <path>", "Report destination; use - to write the report to stdout"},
 		{"-f, --format <type>", "html, json, markdown, csv or sarif (default: html)"},
+		{"-t, --template <kind>", "internal, hackerone (h1), bugcrowd (bc), executive or appendix"},
+		{"--ui <addr>", "Start loopback live scan dashboard (e.g. 127.0.0.1:8787)"},
 		{"--no-redact", "Export full unmasked data/tokens in reports (always enabled)"},
 		{"--redact", "Accepted for compatibility; redaction is disabled"},
 		{"--notify-webhook <url>", "Send confirmed finding alerts to a webhook after scan completion"},
@@ -613,6 +624,7 @@ func printDetailedUsage() {
 
 	printHelpSection("Commands", []helpEntry{
 		{"report [--scan-id <id>]", "Export report or --integration payload (jira, github_issues, defectdojo, slack, teams, waf)"},
+		{"proxy --target <url>", "Start scope-enforced intercepting proxy recording to the local DB"},
 		{"diff <scan1> <scan2>", "Compare findings between two recorded scans"},
 		{"history [--limit <n>]", "List recent scans from the local SQLite database"},
 		{"replay --finding <id>", "Replay and re-verify stored evidence"},

@@ -10,6 +10,7 @@ var (
 	browserFormRE   = regexp.MustCompile(`(?is)<form[^>]*action=["']([^"']*)["']`)
 	storageSetRE    = regexp.MustCompile(`(?i)(localStorage|sessionStorage)\.setItem\s*\(\s*["']([^"']+)["']\s*,\s*["']([^"']*)["']`)
 	domSinkRE       = regexp.MustCompile(`(?i)\.(innerHTML|outerHTML)\s*=|document\.write\s*\(|eval\s*\(|setTimeout\s*\(\s*["']`)
+	spaRouteAttrRE  = regexp.MustCompile(`(?is)(?:routerlink|data-route|data-href|data-nav|ng-reflect-router-link)\s*=\s*["']([^"']+)["']`)
 )
 
 func BuildBrowserSnapshot(rawURL, dom string, calls []DiscoveredEndpoint) BrowserSnapshot {
@@ -42,11 +43,22 @@ func BuildBrowserSnapshot(rawURL, dom string, calls []DiscoveredEndpoint) Browse
 	for _, match := range domSinkRE.FindAllStringSubmatch(dom, -1) {
 		snapshot.DOMSinkEvents = append(snapshot.DOMSinkEvents, strings.TrimSpace(match[0]))
 	}
+	for _, match := range spaRouteAttrRE.FindAllStringSubmatch(dom, -1) {
+		val := strings.TrimSpace(match[1])
+		if strings.HasPrefix(val, "/") || strings.HasPrefix(val, "#/") {
+			if resolved, err := ResolveReference(rawURL, val); err == nil && resolved != "" {
+				snapshot.SPARoutes = append(snapshot.SPARoutes, resolved)
+			} else {
+				snapshot.SPARoutes = append(snapshot.SPARoutes, val)
+			}
+		}
+	}
 	snapshot.VisibleActions = uniqueStrings(snapshot.VisibleActions)
 	snapshot.Forms = uniqueStrings(snapshot.Forms)
 	snapshot.WebSockets = uniqueStrings(snapshot.WebSockets)
 	snapshot.ServiceWorkers = uniqueStrings(snapshot.ServiceWorkers)
 	snapshot.DOMSinkEvents = uniqueStrings(snapshot.DOMSinkEvents)
+	snapshot.SPARoutes = uniqueStrings(snapshot.SPARoutes)
 	return snapshot
 }
 

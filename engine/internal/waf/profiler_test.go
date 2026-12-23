@@ -115,3 +115,44 @@ func TestApplyCautiousModeDynamicSlowdown(t *testing.T) {
 		t.Fatalf("expected multiplier to decay, got %f", decayedMult)
 	}
 }
+
+func TestSetCookieAndModernChallengeDetection(t *testing.T) {
+	p := models.WAFProfile{Host: "cf.example.com"}
+	ObserveResponse(&p, map[string]string{
+		"Set-Cookie":   "__cf_bm=abc123; Path=/; HttpOnly",
+		"CF-Mitigated": "challenge",
+		"CF-Ray":       "12345678-IST",
+	}, "challenge", 403)
+	if p.Vendor != "Cloudflare" || !p.ChallengePageDetected {
+		t.Fatalf("expected Cloudflare challenge detection, got %+v", p)
+	}
+
+	imp := models.WAFProfile{Host: "imp.example.com"}
+	ObserveResponse(&imp, map[string]string{
+		"Set-Cookie": "visid_incap_999=xyz; Path=/",
+	}, "blocked", 403)
+	if imp.Vendor != "Imperva" {
+		t.Fatalf("expected Imperva from visid_incap cookie, got %+v", imp)
+	}
+
+	aws := models.WAFProfile{Host: "aws.example.com"}
+	ObserveResponse(&aws, map[string]string{
+		"X-Amzn-Waf-Action": "challenge",
+	}, "", 202)
+	if aws.Vendor != "AWS WAF" || !aws.ChallengePageDetected {
+		t.Fatalf("expected AWS WAF 202 challenge detection, got %+v", aws)
+	}
+}
+
+func TestOverbroadBodyDoesNotFalsePositiveOn200(t *testing.T) {
+	p := models.WAFProfile{Host: "blog.example.com"}
+	ObserveResponse(&p, map[string]string{
+		"Content-Type": "text/html",
+	}, "<html><body><p>Troubleshooting Cloudflare access denied errors in nginx</p></body></html>", 200)
+	if p.Vendor != "" {
+		t.Fatalf("expected 200 informational HTML not to fingerprint WAF vendor, got %q", p.Vendor)
+	}
+	if p.ChallengePageDetected {
+		t.Fatalf("expected 200 informational HTML not to flag ChallengePageDetected")
+	}
+}

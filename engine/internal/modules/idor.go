@@ -19,9 +19,14 @@ func (r *Runner) runIDOR(ctx context.Context, target ScanTarget) []ModuleFinding
 		r.emitSkip("idor", target, reason)
 		return nil
 	}
-	if len(r.cfg.RoleProfiles) >= 2 {
+	if len(r.effectiveRoleProfiles()) >= 2 {
 		if len(r.cfg.ObjectAuthorizationPolicies) > 0 {
 			if out := r.runIDORRoleCompare(ctx, target); len(out) > 0 {
+				return out
+			}
+		}
+		if r.authMatrix != nil && r.authMatrix.HasExclusiveIDs() {
+			if out := r.runAutoMultiRoleIDOR(ctx, target); len(out) > 0 {
 				return out
 			}
 		}
@@ -29,10 +34,12 @@ func (r *Runner) runIDOR(ctx context.Context, target ScanTarget) []ModuleFinding
 			return out
 		}
 		r.runIDORHeuristicCoverage(ctx, target)
-		r.emitOnce("coverage_gap:idor:ownership_contract", "coverage_gap", "BOLA ownership proof contract unavailable or unsatisfied", map[string]interface{}{
-			"module": "idor", "endpoint": target.EndpointURL, "required_role_profiles": 2,
-			"configured_role_profiles": len(r.cfg.RoleProfiles), "ownership_policies": len(r.cfg.ObjectAuthorizationPolicies),
-		})
+		if len(r.cfg.ObjectAuthorizationPolicies) == 0 && (r.authMatrix == nil || !r.authMatrix.HasExclusiveIDs()) {
+			r.emitOnce("coverage_gap:idor:ownership_contract", "coverage_gap", "BOLA ownership proof contract unavailable or unsatisfied", map[string]interface{}{
+				"module": "idor", "endpoint": target.EndpointURL, "required_role_profiles": 2,
+				"configured_role_profiles": len(r.effectiveRoleProfiles()), "ownership_policies": len(r.cfg.ObjectAuthorizationPolicies),
+			})
+		}
 		return nil
 	}
 	if out := r.runIDORHeuristic(ctx, target); len(out) > 0 {
@@ -384,7 +391,11 @@ func (r *Runner) runBFLAReadOnlyHeuristic(ctx context.Context, target ScanTarget
 	if method == "" {
 		method = http.MethodGet
 	}
-	if method != http.MethodGet && method != http.MethodHead || !looksLikePrivilegedRoute(target.EndpointURL) {
+	if method != http.MethodGet && method != http.MethodHead {
+		return nil
+	}
+	isPrivRoute := looksLikePrivilegedRoute(target.EndpointURL)
+	if !isPrivRoute && (r.authMatrix == nil || !r.authMatrix.HasPrivilegePairs() || isPublicAuthExclusionPath(target.EndpointURL)) {
 		return nil
 	}
 	client, profileCapable := r.client.(profiledHTTPDoer)
@@ -392,76 +403,85 @@ func (r *Runner) runBFLAReadOnlyHeuristic(ctx context.Context, target ScanTarget
 	if !profileCapable || !anonymousCapable {
 		return nil
 	}
-	privileged, unprivileged, ok := r.heuristicPrivilegeProfiles()
-	if !ok {
+	pairs := r.resolvePrivilegePairs()
+	if len(pairs) == 0 {
 		return nil
 	}
-	high, err := client.DoWithAuthProfile(ctx, method, target.EndpointURL, nil, nil, privileged)
-	if err != nil || !successfulResourceResponse(high.Response) || !privateAuthResourceEvidence(high.Response.Body) {
+	if !r.endpointModuleOnce("bfla_read_heuristic", target) {
 		return nil
 	}
-	low, err := client.DoWithAuthProfile(ctx, method, target.EndpointURL, nil, nil, unprivileged)
-	if err != nil || !successfulResourceResponse(low.Response) ||
-		!sameResourceFingerprint(high.Response.Body, low.Response.Body) {
-		return nil
-	}
-	anonymous, err := anonymousClient.DoWithoutSession(ctx, method, target.EndpointURL, nil, nil)
-	if err != nil || anonymousExposesSameResource(anonymous.Response, high.Response) {
-		return nil
-	}
-	highReplay, err := client.DoWithAuthProfile(ctx, method, target.EndpointURL, nil, nil, privileged)
-	if err != nil || !sameResourceFingerprint(high.Response.Body, highReplay.Response.Body) {
-		return nil
-	}
-	lowReplay, err := client.DoWithAuthProfile(ctx, method, target.EndpointURL, nil, nil, unprivileged)
-	if err != nil || !sameResourceFingerprint(low.Response.Body, lowReplay.Response.Body) {
-		return nil
+	if len(pairs) > maxAutoBFLAPairs {
+		pairs = pairs[:maxAutoBFLAPairs]
 	}
 
-	payload := defaultPayload("bfla", "read_only_role_boundary", unprivileged.ID, "privileged_read_access")
-	finding := r.verifyAndBuildWithCandidate(ctx, "bfla", target, payload, anonymous, low,
-		"privileged_read_access", false, false, "", "", func(candidate *verification.Candidate) {
-			candidate.RequestedProofType = verification.ProofIdentityBoundary
-			candidate.NegativeControlSet, candidate.NegativeControlOK = true, true
-			candidate.TypedReplayHits = []bool{true, true}
-			candidate.Observations = append(candidate.Observations,
-				r.identityObservation("bfla", target, verification.RoleIdentityA, 1, privileged.ID, high),
-				r.identityObservation("bfla", target, verification.RoleIdentityA, 2, privileged.ID, highReplay),
-				r.identityObservation("bfla", target, verification.RoleIdentityB, 1, unprivileged.ID, low),
-				r.identityObservation("bfla", target, verification.RoleIdentityB, 2, unprivileged.ID, lowReplay),
-				r.identityObservation("bfla", target, verification.RoleAnonymousControl, 1, "anonymous", anonymous))
-		})
-	if finding == nil {
-		return nil
+	for _, pair := range pairs {
+		if ctx.Err() != nil {
+			break
+		}
+		privileged, unprivileged := pair.High.Auth, pair.Low.Auth
+		high, err := client.DoWithAuthProfile(ctx, method, target.EndpointURL, nil, nil, privileged)
+		if err != nil || !successfulResourceResponse(high.Response) {
+			continue
+		}
+		if isPrivRoute {
+			if !privateAuthResourceEvidence(high.Response.Body) {
+				continue
+			}
+		} else if !adminCollectionEvidence(high.Response.Body) {
+			continue
+		}
+		low, err := client.DoWithAuthProfile(ctx, method, target.EndpointURL, nil, nil, unprivileged)
+		if err != nil || !successfulResourceResponse(low.Response) ||
+			!sameResourceFingerprint(high.Response.Body, low.Response.Body) {
+			continue
+		}
+		anonymous, err := anonymousClient.DoWithoutSession(ctx, method, target.EndpointURL, nil, nil)
+		if err != nil || anonymousExposesSameResource(anonymous.Response, high.Response) {
+			continue
+		}
+		highReplay, err := client.DoWithAuthProfile(ctx, method, target.EndpointURL, nil, nil, privileged)
+		if err != nil || !sameResourceFingerprint(high.Response.Body, highReplay.Response.Body) {
+			continue
+		}
+		lowReplay, err := client.DoWithAuthProfile(ctx, method, target.EndpointURL, nil, nil, unprivileged)
+		if err != nil || !sameResourceFingerprint(low.Response.Body, lowReplay.Response.Body) {
+			continue
+		}
+
+		payload := defaultPayload("bfla", "read_only_role_boundary", unprivileged.ID, "privileged_read_access")
+		payload.SelectionReason = pair.Reason
+		finding := r.verifyAndBuildWithCandidate(ctx, "bfla", target, payload, anonymous, low,
+			"privileged_read_access", false, false, "", "", func(candidate *verification.Candidate) {
+				candidate.RequestedProofType = verification.ProofIdentityBoundary
+				candidate.NegativeControlSet, candidate.NegativeControlOK = true, true
+				candidate.TypedReplayHits = []bool{true, true}
+				candidate.Observations = append(candidate.Observations,
+					r.identityObservation("bfla", target, verification.RoleIdentityA, 1, privileged.ID, high),
+					r.identityObservation("bfla", target, verification.RoleIdentityA, 2, privileged.ID, highReplay),
+					r.identityObservation("bfla", target, verification.RoleIdentityB, 1, unprivileged.ID, low),
+					r.identityObservation("bfla", target, verification.RoleIdentityB, 2, unprivileged.ID, lowReplay),
+					r.identityObservation("bfla", target, verification.RoleAnonymousControl, 1, "anonymous", anonymous))
+			})
+		if finding == nil {
+			continue
+		}
+		finding.Title = "BFLA: low-privilege role read a privileged endpoint"
+		finding.Severity = "high"
+		finding.Description = "Role " + pair.Low.Role.Name + " retrieved the same stable privileged resource as " + pair.High.Role.Name +
+			" across independent GET/HEAD replays while the anonymous control was denied (boundary source: " + pair.Reason + "). No state-changing request was sent."
+		var out []ModuleFinding
+		r.recordFinding(ctx, &out, finding, "bfla", "privileged_read_access")
+		return out
 	}
-	finding.Title = "BFLA: low-privilege role read a privileged endpoint"
-	finding.Severity = "high"
-	finding.Description = "A role explicitly identified as non-privileged retrieved the same stable private resource as the privileged role across independent GET/HEAD replays, while the anonymous control was denied. No state-changing request was sent."
-	var out []ModuleFinding
-	r.recordFinding(ctx, &out, finding, "bfla", "privileged_read_access")
-	return out
+	return nil
 }
 
 func (r *Runner) heuristicPrivilegeProfiles() (config.AuthProfile, config.AuthProfile, bool) {
-	var privileged, unprivileged config.AuthProfile
-	for _, role := range r.cfg.RoleProfiles {
-		profile, ok := r.resolveAuthProfile(role.AuthProfileID)
-		if !ok {
-			continue
-		}
-		label := strings.ToLower(role.ID + " " + role.Name + " " + profile.ID + " " + profile.Name)
-		if strings.Contains(label, "admin") || strings.Contains(label, "superuser") ||
-			strings.Contains(label, "privileged") || strings.Contains(label, "high") {
-			if privileged.ID == "" {
-				privileged = profile
-			}
-			continue
-		}
-		if unprivileged.ID == "" {
-			unprivileged = profile
-		}
+	pairs := r.resolvePrivilegePairs()
+	if len(pairs) > 0 {
+		return pairs[0].High.Auth, pairs[0].Low.Auth, true
 	}
-	return privileged, unprivileged, privileged.ID != "" && unprivileged.ID != "" && privileged.ID != unprivileged.ID
+	return config.AuthProfile{}, config.AuthProfile{}, false
 }
 
 func looksLikePrivilegedRoute(rawURL string) bool {
@@ -470,7 +490,12 @@ func looksLikePrivilegedRoute(rawURL string) bool {
 		return false
 	}
 	path := strings.ToLower(parsed.Path)
-	for _, marker := range []string{"/admin", "/manage", "/management", "/internal", "/staff", "/superuser"} {
+	for _, marker := range []string{
+		"/admin", "/manage", "/management", "/internal", "/staff", "/superuser",
+		"/moderator", "/operator", "/backoffice", "/console", "/sysadmin", "/system",
+		"/audit", "/roles", "/permissions", "/rbac", "/iam", "/tenants", "/organizations",
+		"/impersonate", "/export", "/metrics", "/debug",
+	} {
 		if strings.Contains(path, marker) {
 			return true
 		}

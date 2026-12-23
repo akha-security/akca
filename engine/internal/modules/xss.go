@@ -3,12 +3,14 @@ package modules
 import (
 	"context"
 	"fmt"
+	stdhtml "html"
 	"mime"
 	"strings"
 
 	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/oast"
 	"github.com/akha-security/akca/engine/internal/payloadgen"
+	"github.com/akha-security/akca/engine/internal/reflection"
 	"golang.org/x/net/html"
 )
 
@@ -35,7 +37,11 @@ func (r *Runner) runXSS(ctx context.Context, target ScanTarget) []ModuleFinding 
 	if len(probes) == 0 {
 		probes = defaultXSSProbes()
 	} else {
-		probes = mergeUniquePayloads(probes, defaultXSSProbes())
+		fallback := defaultXSSProbes()
+		if profileEncodesTagsOnly(target.Profile) {
+			fallback = filterNonTagXSSProbes(fallback)
+		}
+		probes = mergeUniquePayloads(probes, fallback)
 	}
 	if r.browser != nil {
 		if finding := r.browserXSSProof(ctx, target, baseline); finding != nil {
@@ -53,6 +59,9 @@ func (r *Runner) runXSS(ctx context.Context, target ScanTarget) []ModuleFinding 
 			continue
 		}
 		rr := attempt.RR
+		if rr.Response.WAFBlocked && p.WAFAdapted && p.Encoding != "" {
+			r.recordLiveWAFTechnique(target.EndpointURL, p.Encoding, false)
+		}
 		if !xssRenderableResponse(rr.Response) {
 			continue
 		}
@@ -74,6 +83,29 @@ func (r *Runner) runXSS(ctx context.Context, target ScanTarget) []ModuleFinding 
 				return out
 			}
 		}
+	}
+	return out
+}
+
+func profileEncodesTagsOnly(p reflection.ReflectionProfile) bool {
+	if p.ReflectionKind == "" || p.ReflectionKind == reflection.ReflectionRemoved || p.SentinelWAFBlocked || len(p.EncodingMap) == 0 {
+		return false
+	}
+	for _, ch := range p.AvailableChars {
+		if ch == "<" || ch == ">" {
+			return false
+		}
+	}
+	return p.EncodingMap["<"] != "" && p.EncodingMap[">"] != ""
+}
+
+func filterNonTagXSSProbes(probes []payloadgen.Payload) []payloadgen.Payload {
+	out := make([]payloadgen.Payload, 0, len(probes))
+	for _, p := range probes {
+		if strings.Contains(p.Value, "<") || strings.Contains(p.Value, ">") {
+			continue
+		}
+		out = append(out, p)
 	}
 	return out
 }
@@ -127,6 +159,7 @@ func xssExecutableReflection(body, payload string) bool {
 		return false
 	}
 	lowerPayload := strings.ToLower(payload)
+	decodedPayload := strings.ToLower(stdhtml.UnescapeString(payload))
 	var walk func(*html.Node) bool
 	walk = func(n *html.Node) bool {
 		if n.Type == html.ElementNode {
@@ -148,7 +181,7 @@ func xssExecutableReflection(body, payload string) bool {
 				scriptText := strings.ToLower(nodeText(n))
 				if strings.Contains(lowerPayload, "<script") {
 					trimmedScript := strings.TrimSpace(scriptText)
-					if trimmedScript != "" && strings.Contains(lowerPayload, trimmedScript) {
+					if trimmedScript != "" && xssExecutableJSSyntax(trimmedScript) && strings.Contains(lowerPayload, trimmedScript) {
 						return true
 					}
 					for _, attr := range n.Attr {
@@ -172,13 +205,15 @@ func xssExecutableReflection(body, payload string) bool {
 				name := strings.ToLower(attr.Key)
 				value := strings.ToLower(attr.Val)
 				if strings.HasPrefix(name, "on") {
-					if strings.Contains(value, lowerPayload) || strings.Contains(lowerPayload, name+"=") || (len(value) >= 4 && strings.Contains(lowerPayload, value)) {
+					if scriptPayloadExecutable(attr.Val, lowerPayload) ||
+						(decodedPayload != lowerPayload && scriptPayloadExecutable(attr.Val, decodedPayload)) ||
+						payloadIntroducesEventAttr(lowerPayload, name, value) ||
+						(decodedPayload != lowerPayload && payloadIntroducesEventAttr(decodedPayload, name, value)) {
 						return true
 					}
 				}
-				if (name == "href" || name == "src" || name == "action" || name == "formaction" || name == "data" || name == "xlink:href" || name == "srcdoc") &&
-					(strings.HasPrefix(strings.TrimSpace(value), "javascript:") || strings.HasPrefix(strings.TrimSpace(value), "data:text/html")) {
-					if strings.Contains(value, lowerPayload) || strings.Contains(lowerPayload, "javascript:") || strings.Contains(lowerPayload, "data:text/html") {
+				if name == "href" || name == "src" || name == "action" || name == "formaction" || name == "data" || name == "xlink:href" || name == "srcdoc" {
+					if urlSchemeAttrExecutable(attr.Val, lowerPayload, decodedPayload) {
 						return true
 					}
 				}
@@ -192,6 +227,89 @@ func xssExecutableReflection(body, payload string) bool {
 		return false
 	}
 	return walk(doc)
+}
+
+func payloadIntroducesEventAttr(lowerPayload, attrName, attrValue string) bool {
+	if !strings.HasPrefix(attrName, "on") || len(attrName) < 4 {
+		return false
+	}
+	isNameChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+	}
+	isASCIIWS := func(b byte) bool {
+		return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+	}
+	for pos := 0; pos <= len(lowerPayload)-len(attrName); {
+		idx := strings.Index(lowerPayload[pos:], attrName)
+		if idx < 0 {
+			break
+		}
+		start := pos + idx
+		pos = start + 1
+		if start > 0 && isNameChar(lowerPayload[start-1]) {
+			continue
+		}
+		i := start + len(attrName)
+		for i < len(lowerPayload) && isASCIIWS(lowerPayload[i]) {
+			i++
+		}
+		if i >= len(lowerPayload) || lowerPayload[i] != '=' {
+			continue
+		}
+		i++
+		for i < len(lowerPayload) && isASCIIWS(lowerPayload[i]) {
+			i++
+		}
+		if i >= len(lowerPayload) {
+			continue
+		}
+		var rhs string
+		if quote := lowerPayload[i]; quote == '\'' || quote == '"' {
+			i++
+			end := i
+			for end < len(lowerPayload) && lowerPayload[end] != quote {
+				end++
+			}
+			rhs = lowerPayload[i:end]
+		} else {
+			end := i
+			for end < len(lowerPayload) && !isASCIIWS(lowerPayload[end]) && lowerPayload[end] != '>' && lowerPayload[end] != '/' {
+				end++
+			}
+			rhs = lowerPayload[i:end]
+		}
+		rhs = strings.TrimSpace(rhs)
+		if len(rhs) >= 4 && strings.Contains(attrValue, rhs) {
+			return true
+		}
+	}
+	return false
+}
+
+func urlSchemeAttrExecutable(rawVal, lowerPayload, decodedPayload string) bool {
+	trimmedVal := strings.TrimSpace(strings.ToLower(rawVal))
+	if strings.HasPrefix(trimmedVal, "javascript:") {
+		if strings.HasPrefix(trimmedVal, lowerPayload) || strings.HasPrefix(trimmedVal, decodedPayload) {
+			return true
+		}
+		if len(trimmedVal) > len("javascript:") &&
+			(strings.Contains(lowerPayload, trimmedVal) || strings.Contains(decodedPayload, trimmedVal)) {
+			return true
+		}
+		jsBody := strings.TrimPrefix(trimmedVal, "javascript:")
+		return scriptPayloadExecutable(jsBody, lowerPayload) ||
+			(decodedPayload != lowerPayload && scriptPayloadExecutable(jsBody, decodedPayload))
+	}
+	if strings.HasPrefix(trimmedVal, "data:text/html") {
+		if strings.HasPrefix(trimmedVal, lowerPayload) || strings.HasPrefix(trimmedVal, decodedPayload) {
+			return true
+		}
+		if len(trimmedVal) > len("data:text/html") &&
+			(strings.Contains(lowerPayload, trimmedVal) || strings.Contains(decodedPayload, trimmedVal)) {
+			return true
+		}
+	}
+	return false
 }
 
 // scriptPayloadExecutable checks whether at least one occurrence of lowerPayload

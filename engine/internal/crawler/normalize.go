@@ -36,8 +36,16 @@ func NormalizeURL(raw string) (string, error) {
 	if u.Scheme == "" {
 		u.Scheme = "https"
 	}
+	u.Scheme = strings.ToLower(u.Scheme)
 	u.Fragment = ""
 	u.Host = strings.ToLower(u.Host)
+	if (u.Scheme == "http" && strings.HasSuffix(u.Host, ":80")) ||
+		(u.Scheme == "https" && strings.HasSuffix(u.Host, ":443")) {
+		u.Host = u.Hostname()
+		if strings.Contains(u.Host, ":") {
+			u.Host = "[" + u.Host + "]"
+		}
+	}
 	if u.Path == "" {
 		u.Path = "/"
 	}
@@ -59,6 +67,67 @@ func NormalizeURL(raw string) (string, error) {
 		u.RawQuery = clean.Encode()
 	}
 	return u.String(), nil
+}
+
+var trackingQueryParams = map[string]struct{}{
+	"utm_source":   {},
+	"utm_medium":   {},
+	"utm_campaign": {},
+	"utm_term":     {},
+	"utm_content":  {},
+	"utm_id":       {},
+	"fbclid":       {},
+	"gclid":        {},
+	"dclid":        {},
+	"msclkid":      {},
+	"yclid":        {},
+	"mc_cid":       {},
+	"mc_eid":       {},
+	"_ga":          {},
+	"_gl":          {},
+	"_hsenc":       {},
+	"_hsmi":        {},
+	"ref_src":      {},
+	"ref_url":      {},
+	"replytocom":   {},
+}
+
+// crawlDedupeKey strips pure tracking/analytics query parameters from a
+// normalized URL copy so tracking variants do not trigger duplicate crawls,
+// while preserving real application parameters and exact URLs for replay.
+func crawlDedupeKey(method, normalized string) string {
+	u, err := url.Parse(normalized)
+	if err != nil || u.RawQuery == "" {
+		return dedupeKey(method, normalized)
+	}
+	q := u.Query()
+	changed := false
+	for k := range q {
+		if _, drop := trackingQueryParams[strings.ToLower(k)]; drop {
+			delete(q, k)
+			changed = true
+		}
+	}
+	if !changed {
+		return dedupeKey(method, normalized)
+	}
+	if len(q) == 0 {
+		u.RawQuery = ""
+	} else {
+		keys := make([]string, 0, len(q))
+		for k := range q {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		clean := url.Values{}
+		for _, k := range keys {
+			for _, v := range q[k] {
+				clean.Add(k, v)
+			}
+		}
+		u.RawQuery = clean.Encode()
+	}
+	return dedupeKey(method, u.String())
 }
 
 // NormalizeRouteTemplate converts dynamic route patterns to a canonical /{name} form while preserving parameter names.

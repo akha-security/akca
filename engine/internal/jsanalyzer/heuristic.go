@@ -25,8 +25,10 @@ var (
 	reApiRoute         = regexp.MustCompile(`(?i)["'](/api/(?:v[0-9]+/|v[0-9]+)?[a-zA-Z0-9_./:-]{2,100})["']`)
 	reRouterPath       = regexp.MustCompile(`(?i)(?:path|route)\s*:\s*["'](/[a-zA-Z][a-zA-Z0-9_./:-]{1,100})["']`)
 	reTemplateRoute    = regexp.MustCompile("`(/[a-zA-Z0-9_./:-]*\\$\\{[^}]+\\}[a-zA-Z0-9_./:-]*)`")
-	reParamPlaceholder = regexp.MustCompile(`\$\{[^}]+\}`)
-	reViteAsset        = regexp.MustCompile(`(?i)["'](/assets/[a-zA-Z0-9_-]+\.js)["']`)
+	reParamPlaceholder = regexp.MustCompile(`\$\{([^}]+)\}`)
+	reBracePlaceholder = regexp.MustCompile(`\{[a-zA-Z_][a-zA-Z0-9_]*\}`)
+	reCleanIdent       = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+	reViteAsset        = regexp.MustCompile(`(?i)["']((?:/)?assets/[a-zA-Z0-9._-]+\.m?js)["']`)
 	reReactRoute       = regexp.MustCompile(`(?i)<(?:Route|NavLink|Link)\s+[^>]*to=["'](/[^"']+)["']|<Route\s+[^>]*path=["'](/[^"']+)["']`)
 )
 
@@ -78,10 +80,19 @@ func ExtractHeuristic(js string) []ExtractedEndpoint {
 		}
 	}
 	for _, m := range reTemplateRoute.FindAllStringSubmatch(js, -1) {
-		// Replace ${param} with {param} to normalize template literals
-		tRoute := reParamPlaceholder.ReplaceAllString(m[1], "{param}")
-		if routeLooksValid(tRoute) {
-			add(NormalizeTemplate(tRoute), "GET", "template_literal", "heuristic template literal route")
+		// Replace ${ident} with {ident} (or {param} for complex expressions)
+		// and validate a placeholder-stripped copy so routeLooksValid doesn't
+		// reject legitimate {param} placeholders.
+		tRoute := reParamPlaceholder.ReplaceAllStringFunc(m[1], func(match string) string {
+			expr := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(match, "${"), "}"))
+			if reCleanIdent.MatchString(expr) {
+				return "{" + expr + "}"
+			}
+			return "{param}"
+		})
+		tRoute = normalizeHeuristicRoute(tRoute)
+		if routeLooksValid(reBracePlaceholder.ReplaceAllString(tRoute, "param")) {
+			add(tRoute, "GET", "template_literal", "heuristic template literal route")
 		}
 	}
 	for _, m := range reReactRoute.FindAllStringSubmatch(js, -1) {
@@ -90,22 +101,22 @@ func ExtractHeuristic(js string) []ExtractedEndpoint {
 			rPath = m[2]
 		}
 		if routeLooksValid(rPath) {
-			add(NormalizeTemplate(rPath), "GET", "react_route", "heuristic react route path")
+			add(normalizeHeuristicRoute(rPath), "GET", "react_route", "heuristic react route path")
 		}
 	}
 	for _, m := range reApiRoute.FindAllStringSubmatch(js, -1) {
 		if routeLooksValid(m[1]) {
-			add(NormalizeTemplate(m[1]), "GET", "api_route", "heuristic api route")
+			add(normalizeHeuristicRoute(m[1]), "GET", "api_route", "heuristic api route")
 		}
 	}
 	for _, m := range reRouterPath.FindAllStringSubmatch(js, -1) {
 		if routeLooksValid(m[1]) {
-			add(NormalizeTemplate(m[1]), "GET", "spa_router", "heuristic spa router definition")
+			add(normalizeHeuristicRoute(m[1]), "GET", "spa_router", "heuristic spa router definition")
 		}
 	}
 	for _, m := range reRoutes.FindAllStringSubmatch(js, -1) {
 		if routeLooksValid(m[1]) {
-			add(NormalizeTemplate(m[1]), "GET", "router", "heuristic router path")
+			add(normalizeHeuristicRoute(m[1]), "GET", "router", "heuristic router path")
 		}
 	}
 	if m := reNextData.FindStringSubmatch(js); len(m) > 1 {
@@ -207,4 +218,29 @@ func routeLooksValid(path string) bool {
 	}
 
 	return true
+}
+
+// normalizeHeuristicRoute converts :param and [param] segments into {param}
+// form so discovered route templates remain compatible with urlutil validation.
+func normalizeHeuristicRoute(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	parts := strings.Split(raw, "/")
+	for i, part := range parts {
+		if len(part) > 1 && part[0] == ':' {
+			name := part[1:]
+			if reCleanIdent.MatchString(name) {
+				parts[i] = "{" + name + "}"
+				continue
+			}
+		}
+		if len(part) > 2 && part[0] == '[' && part[len(part)-1] == ']' {
+			name := strings.TrimPrefix(part[1:len(part)-1], "...")
+			if reCleanIdent.MatchString(name) {
+				parts[i] = "{" + name + "}"
+			}
+		}
+	}
+	return strings.Join(parts, "/")
 }

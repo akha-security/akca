@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 
+	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/params"
 )
 
@@ -21,7 +22,8 @@ func (e *Engine) runParameterDiscoveryPhase(ctx context.Context) error {
 	limit := e.session.Config.ParameterDiscoveryEndpointLimit()
 	// Run the configured GET and body-method discovery once, before the
 	// vulnerability modules need its inputs.
-	if err := d.Run(ctx, limit); err != nil {
+	bgCtx := httpclient.WithBackgroundDiscovery(ctx)
+	if err := d.Run(bgCtx, limit); err != nil {
 		return err
 	}
 	_ = e.Emit("phase_finished", "parameter discovery", map[string]interface{}{"phase": phase})

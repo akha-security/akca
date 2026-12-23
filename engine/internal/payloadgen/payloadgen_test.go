@@ -963,3 +963,30 @@ func TestContextXSSGeneratesMultipleCandidatesPerContext(t *testing.T) {
 		}
 	}
 }
+
+func TestRawPayloadBlockedCharPenaltyApplies(t *testing.T) {
+	base := Payload{Family: "xss", Value: "<script>alert(1)</script>", Encoding: "none", Priority: 80}
+	unblocked := rankForWAFLearning(base, WAFHints{})
+	blocked := rankForWAFLearning(base, WAFHints{BlockedChars: []string{"angle_bracket"}})
+	if blocked.Priority != unblocked.Priority-15 {
+		t.Fatalf("expected raw blocked char to apply -15 penalty (unblocked=%d blocked=%d)", unblocked.Priority, blocked.Priority)
+	}
+}
+
+func TestWAFAdaptedSurvivesFamilyBlock(t *testing.T) {
+	raw := Payload{Family: "xss", Value: "<script>alert(1)</script>", WAFAdapted: false}
+	adapted := Payload{Family: "xss", Value: "%3cscript%3ealert(1)%3c/script%3e", WAFAdapted: true, Encoding: "selective_url"}
+	kept := applyLearning([]Payload{raw, adapted}, LearningProfile{Blocked: []string{"xss"}})
+	if len(kept) != 1 || !kept[0].WAFAdapted {
+		t.Fatalf("expected only WAFAdapted payload to survive family block, got %+v", kept)
+	}
+}
+
+func TestSelectiveURLNotDoubleEncoded(t *testing.T) {
+	orig := "<script>alert(1)</script>"
+	transformed := "%3Cscript%3Ealert(1)%3C/script%3E"
+	got, enc := adjustWAFForTransport(orig, transformed, "selective_url", "query")
+	if enc != "selective_url" || got != orig {
+		t.Fatalf("expected selective_url on query transport to return raw original so query builder encodes once, got val=%q enc=%q", got, enc)
+	}
+}

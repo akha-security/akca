@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 
+	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/learning"
 	"github.com/akha-security/akca/engine/internal/wafintel"
 )
@@ -27,7 +28,8 @@ func (e *Engine) runLearningWAFPhase(ctx context.Context, targets []string, opts
 	runner.SetClient(wafHTTPAdapter{client: e.client})
 	opts.DisablePayloadAdaptation = !e.session.Config.WAFPayloadsEnabled()
 	opts.AllowProtocolMutations = e.session.Config.EnableWAFBypassHeaders && !e.session.Config.PassiveMode
-	if err := runner.CalibrateWithOptions(ctx, targets, opts); err != nil {
+	activeCtx := httpclient.WithActiveScan(ctx)
+	if err := runner.CalibrateWithOptions(activeCtx, targets, opts); err != nil {
 		return err
 	}
 

@@ -113,7 +113,17 @@ func (r *Runner) runRaceConditionProof(ctx context.Context, target ScanTarget) [
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			sentReady := false
+			defer func() {
+				if rec := recover(); rec != nil {
+					if !sentReady {
+						ready <- struct{}{}
+					}
+					errors <- fmt.Errorf("race probe panic: %v", rec)
+				}
+			}()
 			ready <- struct{}{}
+			sentReady = true
 			select {
 			case <-start:
 			case <-ctx.Done():

@@ -2,26 +2,126 @@ package ratelimit
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 )
 
 type Limiter struct {
-	mu            sync.Mutex
-	globalRPS     float64
-	perHostRPS    float64
-	globalNext    time.Time
-	hostNext      map[string]time.Time
-	wafMultiplier float64
+	mu              sync.Mutex
+	globalRPS       float64
+	perHostRPS      float64
+	globalNext      time.Time
+	hostNext        map[string]time.Time
+	wafMultiplier   float64
+	hostMultipliers map[string]float64
 }
 
 func New(globalRPS, perHostRPS float64) *Limiter {
 	return &Limiter{
-		globalRPS:     globalRPS,
-		perHostRPS:    perHostRPS,
-		hostNext:      make(map[string]time.Time),
-		wafMultiplier: 1,
+		globalRPS:       globalRPS,
+		perHostRPS:      perHostRPS,
+		hostNext:        make(map[string]time.Time),
+		wafMultiplier:   1,
+		hostMultipliers: make(map[string]float64),
 	}
+}
+
+func normalizeLimiterHost(host string) string {
+	return strings.ToLower(strings.TrimSpace(host))
+}
+
+func clampMultiplier(multiplier float64) float64 {
+	if multiplier < 1 {
+		return 1
+	}
+	if multiplier > 50.0 {
+		return 50.0
+	}
+	return multiplier
+}
+
+// SetHostWAFSlowDown raises a host-specific slowdown multiplier without
+// lowering an existing stronger backoff or throttling unrelated hosts.
+func (l *Limiter) SetHostWAFSlowDown(host string, multiplier float64) {
+	key := normalizeLimiterHost(host)
+	if key == "" {
+		l.SetWAFSlowDown(multiplier)
+		return
+	}
+	multiplier = clampMultiplier(multiplier)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.hostMultipliers == nil {
+		l.hostMultipliers = make(map[string]float64)
+	}
+	if existing := l.hostMultipliers[key]; existing > multiplier {
+		multiplier = existing
+	}
+	if multiplier > 1 {
+		l.hostMultipliers[key] = multiplier
+	}
+}
+
+// DecayHostWAFSlowDown linearly relaxes a host's WAF multiplier toward 1.0.
+func (l *Limiter) DecayHostWAFSlowDown(host string, amount float64) {
+	key := normalizeLimiterHost(host)
+	if key == "" || amount <= 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cur := l.hostMultipliers[key]
+	if cur <= 1.0 {
+		delete(l.hostMultipliers, key)
+		return
+	}
+	cur -= amount
+	if cur <= 1.0 {
+		delete(l.hostMultipliers, key)
+		return
+	}
+	l.hostMultipliers[key] = cur
+}
+
+// StepDownHostWAFSlowDown multiplicatively eases a host's WAF multiplier after
+// ban recovery instead of dropping straight back to full speed.
+func (l *Limiter) StepDownHostWAFSlowDown(host string, factor float64) {
+	key := normalizeLimiterHost(host)
+	if key == "" {
+		return
+	}
+	if factor <= 0 || factor >= 1 {
+		factor = 0.5
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	cur := l.hostMultipliers[key]
+	if cur <= 1.0 {
+		delete(l.hostMultipliers, key)
+		return
+	}
+	cur *= factor
+	if cur <= 1.05 {
+		delete(l.hostMultipliers, key)
+		return
+	}
+	l.hostMultipliers[key] = cur
+}
+
+// HostWAFMultiplier returns the effective slowdown multiplier for host.
+func (l *Limiter) HostWAFMultiplier(host string) float64 {
+	key := normalizeLimiterHost(host)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	mult := l.wafMultiplier
+	if mult < 1 {
+		mult = 1
+	}
+	if key != "" && l.hostMultipliers[key] > mult {
+		mult = l.hostMultipliers[key]
+	}
+	return mult
 }
 
 func (l *Limiter) SetWAFSlowDown(multiplier float64) {
@@ -128,7 +228,14 @@ func (l *Limiter) reserveWait(host string) time.Duration {
 	}
 
 	if l.perHostRPS > 0 && host != "" {
-		interval := time.Duration(float64(time.Second) / (l.perHostRPS / l.wafMultiplier))
+		hostMult := l.wafMultiplier
+		if key := normalizeLimiterHost(host); key != "" && l.hostMultipliers[key] > hostMult {
+			hostMult = l.hostMultipliers[key]
+		}
+		if hostMult < 1 {
+			hostMult = 1
+		}
+		interval := time.Duration(float64(time.Second) / (l.perHostRPS / hostMult))
 		jitterRange := int64(maxInt(int(interval/20), 1))
 		jitterNanos := (now.UnixNano() % jitterRange)
 		if jitterNanos < 0 {

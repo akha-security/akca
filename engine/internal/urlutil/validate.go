@@ -1,6 +1,7 @@
 package urlutil
 
 import (
+	"net"
 	"net/url"
 	"regexp"
 	"strings"
@@ -127,4 +128,41 @@ func isPlausibleQueryURLValue(v string) bool {
 		return false
 	}
 	return true
+}
+
+// CanonicalHost normalizes a URL or host[:port] into a lowercase host identifier,
+// stripping default ports (:80 for HTTP, :443 for HTTPS) while preserving
+// non-default ports and wrapping bare IPv6 addresses cleanly.
+func CanonicalHost(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	hadScheme := strings.Contains(trimmed, "://")
+	toParse := trimmed
+	if !hadScheme {
+		toParse = "https://" + trimmed
+	}
+	u, err := url.Parse(toParse)
+	if err != nil {
+		return ""
+	}
+	hostname := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if hostname == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	port := strings.TrimSpace(u.Port())
+	if port != "" {
+		if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") || (!hadScheme && (port == "80" || port == "443")) {
+			port = ""
+		}
+	}
+	if port != "" {
+		return net.JoinHostPort(hostname, port)
+	}
+	if strings.Contains(hostname, ":") {
+		return "[" + hostname + "]"
+	}
+	return hostname
 }

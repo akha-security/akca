@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -8,7 +9,45 @@ import (
 
 const maxTrailResponseBytes = 4096
 
+type sqlExecutor interface {
+	QueryRow(query string, args ...interface{}) *sql.Row
+	Exec(query string, args ...interface{}) (sql.Result, error)
+}
+
 func (db *DB) SaveDiscoveredEndpoint(scanID string, ep interface{}) error {
+	if err := db.EnsureScan(scanID); err != nil {
+		return fmt.Errorf("ensure scan: %w", err)
+	}
+	return db.saveDiscoveredEndpointExec(db.conn, scanID, ep)
+}
+
+// SaveDiscoveredEndpointsBatch persists multiple discovered endpoints in a
+// single SQLite transaction. EnsureScan runs before opening the transaction to
+// avoid deadlocking on the single-connection SQLite pool.
+func (db *DB) SaveDiscoveredEndpointsBatch(scanID string, eps []interface{}) error {
+	if len(eps) == 0 {
+		return nil
+	}
+	if len(eps) == 1 {
+		return db.SaveDiscoveredEndpoint(scanID, eps[0])
+	}
+	if err := db.EnsureScan(scanID); err != nil {
+		return fmt.Errorf("ensure scan: %w", err)
+	}
+	tx, err := db.conn.Begin()
+	if err != nil {
+		return fmt.Errorf("begin endpoint batch tx: %w", err)
+	}
+	for _, ep := range eps {
+		if err := db.saveDiscoveredEndpointExec(tx, scanID, ep); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (db *DB) saveDiscoveredEndpointExec(exec sqlExecutor, scanID string, ep interface{}) error {
 	b, err := json.Marshal(ep)
 	if err != nil {
 		return err
@@ -32,12 +71,9 @@ func (db *DB) SaveDiscoveredEndpoint(scanID string, ep interface{}) error {
 	if fields.NormalizedURL == "" {
 		fields.NormalizedURL = fields.URL
 	}
-	if err := db.EnsureScan(scanID); err != nil {
-		return fmt.Errorf("ensure scan: %w", err)
-	}
 
 	var existingTrail string
-	_ = db.conn.QueryRow(`SELECT discovery_trail_json FROM endpoints WHERE scan_id = ? AND url = ? AND method = ?`,
+	_ = exec.QueryRow(`SELECT discovery_trail_json FROM endpoints WHERE scan_id = ? AND url = ? AND method = ?`,
 		scanID, fields.URL, fields.Method).Scan(&existingTrail)
 
 	existingTrail, err = db.openDiscoveryTrail(existingTrail)
@@ -49,7 +85,7 @@ func (db *DB) SaveDiscoveredEndpoint(scanID string, ep interface{}) error {
 	if err != nil {
 		return err
 	}
-	_, err = db.conn.Exec(`
+	_, err = exec.Exec(`
 INSERT OR IGNORE INTO endpoints (scan_id, url, method, normalized_url, discovery_source, discovery_confidence, discovery_trail_json)
 VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		scanID, fields.URL, fields.Method, fields.NormalizedURL,
@@ -58,7 +94,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 	if err != nil {
 		return fmt.Errorf("save discovered endpoint: %w", err)
 	}
-	_, err = db.conn.Exec(`
+	_, err = exec.Exec(`
 UPDATE endpoints SET discovery_trail_json = ?, discovery_confidence = MAX(discovery_confidence, ?)
 WHERE scan_id = ? AND url = ? AND method = ?`,
 		trail, fields.Confidence, scanID, fields.URL, fields.Method,
@@ -66,7 +102,7 @@ WHERE scan_id = ? AND url = ? AND method = ?`,
 	if err != nil {
 		return fmt.Errorf("update endpoint trail: %w", err)
 	}
-	_, err = db.conn.Exec(`
+	_, err = exec.Exec(`
 INSERT OR IGNORE INTO endpoint_observation_sources (scan_id, url, method, source)
 VALUES (?, ?, ?, ?)`, scanID, fields.URL, fields.Method, fields.Source)
 	if err != nil {
@@ -80,6 +116,10 @@ VALUES (?, ?, ?, ?)`, scanID, fields.URL, fields.Method, fields.Source)
 func (db *DB) SaveEndpointResponseStatus(endpointID int64, status int) error {
 	var trailJSON string
 	if err := db.conn.QueryRow(`SELECT COALESCE(discovery_trail_json, '') FROM endpoints WHERE id = ?`, endpointID).Scan(&trailJSON); err != nil {
+		return err
+	}
+	trailJSON, err := db.openDiscoveryTrail(trailJSON)
+	if err != nil {
 		return err
 	}
 	trail := map[string]interface{}{}
@@ -98,7 +138,82 @@ func (db *DB) SaveEndpointResponseStatus(endpointID int64, status int) error {
 	if err != nil {
 		return err
 	}
-	_, err = db.conn.Exec(`UPDATE endpoints SET discovery_trail_json = ? WHERE id = ?`, string(updated), endpointID)
+	protected, err := db.protectDiscoveryTrail(string(updated))
+	if err != nil {
+		return err
+	}
+	_, err = db.execWrite(`UPDATE endpoints SET discovery_trail_json = ? WHERE id = ?`, protected, endpointID)
+	return err
+}
+
+// SaveEndpointRequestTemplate merges a repaired or enriched request template
+// into an endpoint's stored discovery trail without dropping existing metadata.
+func (db *DB) SaveEndpointRequestTemplate(endpointID int64, tmpl DiscoveryRequestTemplate) error {
+	var trailJSON string
+	if err := db.conn.QueryRow(`SELECT COALESCE(discovery_trail_json, '') FROM endpoints WHERE id = ?`, endpointID).Scan(&trailJSON); err != nil {
+		return err
+	}
+	trailJSON, err := db.openDiscoveryTrail(trailJSON)
+	if err != nil {
+		return err
+	}
+	trail := map[string]interface{}{}
+	if trailJSON != "" {
+		if err := json.Unmarshal([]byte(trailJSON), &trail); err != nil {
+			return err
+		}
+	}
+	existing, ok := trail["request_template"].(map[string]interface{})
+	if !ok {
+		existing = map[string]interface{}{}
+	}
+	if tmpl.Method != "" {
+		existing["method"] = tmpl.Method
+	}
+	if tmpl.URL != "" {
+		existing["url"] = tmpl.URL
+	}
+	if tmpl.Body != "" {
+		existing["body"] = tmpl.Body
+	}
+	if tmpl.ContentType != "" {
+		existing["content_type"] = tmpl.ContentType
+	}
+	if len(tmpl.Headers) > 0 {
+		hdrs, ok := existing["headers"].(map[string]interface{})
+		if !ok {
+			hdrs = map[string]interface{}{}
+		}
+		for k, v := range tmpl.Headers {
+			if k != "" && v != "" {
+				hdrs[k] = v
+			}
+		}
+		existing["headers"] = hdrs
+	}
+	if tmpl.ResponseStatus > 0 {
+		existing["response_status"] = tmpl.ResponseStatus
+	}
+	if len(tmpl.ResponseHeaders) > 0 {
+		rh := make(map[string]interface{}, len(tmpl.ResponseHeaders))
+		for k, v := range tmpl.ResponseHeaders {
+			rh[k] = v
+		}
+		existing["response_headers"] = rh
+	}
+	if tmpl.ResponseBody != "" {
+		existing["response_body"] = tmpl.ResponseBody
+	}
+	trail["request_template"] = existing
+	updated, err := json.Marshal(trail)
+	if err != nil {
+		return err
+	}
+	protected, err := db.protectDiscoveryTrail(string(updated))
+	if err != nil {
+		return err
+	}
+	_, err = db.execWrite(`UPDATE endpoints SET discovery_trail_json = ? WHERE id = ?`, protected, endpointID)
 	return err
 }
 

@@ -1218,7 +1218,7 @@ func (db *DB) ListBypass403UI(scanID string, limit int) ([]Bypass403Row, error) 
 		limit = 100
 	}
 	rows, err := db.conn.Query(`
-SELECT result_json FROM waf_bypass_results WHERE scan_id = ? ORDER BY id DESC LIMIT ?`, scanID, limit)
+SELECT result_json FROM waf_bypass_results WHERE scan_id = ? AND json_extract(result_json, '$.url') IS NOT NULL ORDER BY id DESC LIMIT ?`, scanID, limit)
 	if err != nil {
 		return nil, err
 	}

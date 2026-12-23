@@ -9,7 +9,9 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -97,7 +99,10 @@ func (c *cdpClient) readLoop() {
 		handler := c.requestHandler
 		c.mu.Unlock()
 		if message.Method == "Fetch.requestPaused" && handler != nil {
-			go handler(message)
+			go func(m cdpMessage) {
+				defer func() { _ = recover() }()
+				handler(m)
+			}(message)
 			continue
 		}
 		select {
@@ -166,6 +171,7 @@ func (c *cdpClient) close() {
 
 type cdpCapture struct {
 	network        map[string]*crawler.BrowserNetworkEvent
+	inflight       map[string]struct{}
 	websockets     map[string]struct{}
 	serviceWorkers map[string]struct{}
 	console        []crawler.BrowserConsoleEntry
@@ -175,6 +181,7 @@ type cdpCapture struct {
 func newCDPCapture() *cdpCapture {
 	return &cdpCapture{
 		network:    make(map[string]*crawler.BrowserNetworkEvent),
+		inflight:   make(map[string]struct{}),
 		websockets: make(map[string]struct{}), serviceWorkers: make(map[string]struct{}),
 	}
 }
@@ -200,6 +207,7 @@ func (c *cdpCapture) handle(message cdpMessage) {
 				ResourceType: event.Type, RequestHeaders: stringMap(event.Request.Headers),
 				RequestBody: event.Request.PostData,
 			}
+			c.inflight[event.RequestID] = struct{}{}
 		}
 	case "Network.responseReceived":
 		var event struct {
@@ -220,6 +228,13 @@ func (c *cdpCapture) handle(message cdpMessage) {
 			record.StatusCode = int(event.Response.Status)
 			record.ResourceType = event.Type
 			record.ResponseHeaders = stringMap(event.Response.Headers)
+		}
+	case "Network.loadingFinished", "Network.loadingFailed":
+		var event struct {
+			RequestID string `json:"requestId"`
+		}
+		if json.Unmarshal(message.Params, &event) == nil && event.RequestID != "" {
+			delete(c.inflight, event.RequestID)
 		}
 	case "Network.webSocketCreated":
 		var event struct {
@@ -415,7 +430,7 @@ func (r *HeadlessRenderer) Capture(ctx context.Context, rawURL string) (crawler.
 			return crawler.BrowserSnapshot{}, ctx.Err()
 		}
 	}
-	captureCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	captureCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	session := r.session
 	if session == nil {
@@ -470,14 +485,27 @@ func (r *HeadlessRenderer) Capture(ctx context.Context, rawURL string) (crawler.
 	if err := r.guardBrowserRequests(captureCtx, client); err != nil {
 		return crawler.BrowserSnapshot{}, err
 	}
+drain:
+	for {
+		select {
+		case _, ok := <-client.events:
+			if !ok {
+				break drain
+			}
+		default:
+			break drain
+		}
+	}
 	if err := client.call(captureCtx, "Page.navigate", map[string]interface{}{"url": rawURL}, nil); err != nil {
 		return crawler.BrowserSnapshot{}, err
 	}
-	idle := time.NewTimer(1500 * time.Millisecond)
+	idle := time.NewTimer(600 * time.Millisecond)
 	defer idle.Stop()
 	settle := idle.C
 	actionsRun := !r.interactive
-	maxWait := time.NewTimer(12 * time.Second)
+	var actionResult smartActionEvalResult
+	var preActionIDs map[string]struct{}
+	maxWait := time.NewTimer(8 * time.Second)
 	defer maxWait.Stop()
 collect:
 	for {
@@ -488,13 +516,36 @@ collect:
 			break collect
 		case <-settle:
 			if !state.loaded {
-				idle.Reset(1500 * time.Millisecond)
+				idle.Reset(600 * time.Millisecond)
+				continue
+			}
+			if len(state.inflight) > 0 {
+				idle.Reset(400 * time.Millisecond)
 				continue
 			}
 			if !actionsRun {
 				actionsRun = true
-				_ = client.call(captureCtx, "Runtime.evaluate", map[string]interface{}{"expression": crawler.GenerateSmartActionScript(crawler.DefaultSmartActionConfig()), "returnByValue": true, "awaitPromise": true}, nil)
-				idle.Reset(1500 * time.Millisecond)
+				preActionIDs = make(map[string]struct{}, len(state.network))
+				for id := range state.network {
+					preActionIDs[id] = struct{}{}
+				}
+				var evalOut struct {
+					Result struct {
+						Value json.RawMessage `json:"value"`
+					} `json:"result"`
+				}
+				if err := client.call(captureCtx, "Runtime.evaluate", map[string]interface{}{
+					"expression":    crawler.GenerateSmartActionScript(crawler.DefaultSmartActionConfig()),
+					"returnByValue": true, "awaitPromise": true,
+				}, &evalOut); err == nil {
+					actionResult = parseSmartActionResult(evalOut.Result.Value)
+				}
+				// Opt-in benign live-search probe (exits immediately if no search/filter inputs exist).
+				_ = client.call(captureCtx, "Runtime.evaluate", map[string]interface{}{
+					"expression":    crawler.GenerateSafeFilterProbeScript(4),
+					"returnByValue": true, "awaitPromise": true,
+				}, nil)
+				idle.Reset(400 * time.Millisecond)
 				continue
 			}
 			break collect
@@ -510,11 +561,11 @@ collect:
 					default:
 					}
 				}
-				idle.Reset(1500 * time.Millisecond)
+				idle.Reset(600 * time.Millisecond)
 			}
 		}
 	}
-	snapshot, err := r.buildCDPSnapshot(captureCtx, client, rawURL, state)
+	snapshot, err := r.buildCDPSnapshotWithActions(captureCtx, client, rawURL, state, actionResult, preActionIDs)
 	if err == nil {
 		captured = true
 	}
@@ -599,16 +650,43 @@ func waitPageDebuggerURL(ctx context.Context, port int) (string, error) {
 	}
 }
 
+type smartActionEvalResult struct {
+	Links       []string                         `json:"links"`
+	SPARoutes   []string                         `json:"spa_routes"`
+	Transitions []crawler.BrowserStateTransition `json:"transitions"`
+}
+
+func parseSmartActionResult(raw json.RawMessage) smartActionEvalResult {
+	var res smartActionEvalResult
+	if len(raw) == 0 {
+		return res
+	}
+	if json.Unmarshal(raw, &res) == nil {
+		return res
+	}
+	var legacyLinks []string
+	if json.Unmarshal(raw, &legacyLinks) == nil {
+		res.Links = legacyLinks
+	}
+	return res
+}
+
 type cdpPageState struct {
 	URL            string            `json:"url"`
 	DOM            string            `json:"dom"`
 	LocalStorage   map[string]string `json:"localStorage"`
 	SessionStorage map[string]string `json:"sessionStorage"`
 	DOMSinkEvents  []string          `json:"domSinkEvents"`
+	SPARoutes      []string          `json:"spaRoutes"`
 }
 
 func (r *HeadlessRenderer) buildCDPSnapshot(ctx context.Context, client *cdpClient, rawURL string,
 	capture *cdpCapture) (crawler.BrowserSnapshot, error) {
+	return r.buildCDPSnapshotWithActions(ctx, client, rawURL, capture, smartActionEvalResult{}, nil)
+}
+
+func (r *HeadlessRenderer) buildCDPSnapshotWithActions(ctx context.Context, client *cdpClient, rawURL string,
+	capture *cdpCapture, actionResult smartActionEvalResult, preActionIDs map[string]struct{}) (crawler.BrowserSnapshot, error) {
 	var evaluated struct {
 		Result struct {
 			Value json.RawMessage `json:"value"`
@@ -648,6 +726,8 @@ func (r *HeadlessRenderer) buildCDPSnapshot(ctx context.Context, client *cdpClie
 	}
 	sort.Strings(ids)
 	networkEvents := make([]crawler.BrowserNetworkEvent, 0, len(ids))
+	seenGraphQLURLs := map[string]bool{}
+	var postActionAPIs []string
 	var calls []crawler.DiscoveredEndpoint
 	for _, id := range ids {
 		event := capture.network[id]
@@ -663,7 +743,7 @@ func (r *HeadlessRenderer) buildCDPSnapshot(ctx context.Context, client *cdpClie
 				!body.Base64Encoded {
 				event.ResponseBody = truncateString(redactCDPBody(body.Body), 4096)
 			}
-			if event.RequestBody == "" && (event.Method == "POST" || event.Method == "PUT" || event.Method == "PATCH") {
+			if event.RequestBody == "" && (event.Method == "POST" || event.Method == "PUT" || event.Method == "PATCH" || event.Method == "DELETE") {
 				var postData struct {
 					PostData string `json:"postData"`
 				}
@@ -671,7 +751,13 @@ func (r *HeadlessRenderer) buildCDPSnapshot(ctx context.Context, client *cdpClie
 					event.RequestBody = postData.PostData
 				}
 			}
-			calls = append(calls, endpointFromNetwork(*event))
+			ep := endpointFromNetworkWithGraphQLDedup(*event, seenGraphQLURLs)
+			calls = append(calls, ep)
+			if preActionIDs != nil {
+				if _, existed := preActionIDs[id]; !existed {
+					postActionAPIs = append(postActionAPIs, ep.URL)
+				}
+			}
 		}
 		redactedEvent := *event
 		redactedEvent.RequestHeaders = event.RequestHeaders
@@ -711,9 +797,123 @@ func (r *HeadlessRenderer) buildCDPSnapshot(ctx context.Context, client *cdpClie
 	snapshot.LocalStorage = page.LocalStorage
 	snapshot.SessionStorage = page.SessionStorage
 	snapshot.DOMSinkEvents = uniqueSorted(append(snapshot.DOMSinkEvents, page.DOMSinkEvents...))
+	snapshot.SPARoutes = uniqueSorted(append(snapshot.SPARoutes, page.SPARoutes...))
 	snapshot.WebSockets = uniqueSorted(mapKeys(capture.websockets))
 	snapshot.ServiceWorkers = uniqueSorted(mapKeys(capture.serviceWorkers))
+	mergeSmartActionResult(&snapshot, actionResult, uniqueSorted(postActionAPIs), pageURL)
 	return snapshot, nil
+}
+
+func mergeSmartActionResult(snapshot *crawler.BrowserSnapshot, actionResult smartActionEvalResult, postActionAPIs []string, pageURL string) {
+	if snapshot == nil {
+		return
+	}
+	if len(actionResult.SPARoutes) > 0 {
+		snapshot.SPARoutes = uniqueSorted(append(snapshot.SPARoutes, actionResult.SPARoutes...))
+	}
+	if len(actionResult.Transitions) > 0 {
+		var extraRoutes []string
+		transitions := make([]crawler.BrowserStateTransition, len(actionResult.Transitions))
+		for i, tr := range actionResult.Transitions {
+			if tr.ToURL != "" {
+				extraRoutes = append(extraRoutes, tr.ToURL)
+			}
+			if (tr.DOMChanged || (tr.ToURL != "" && tr.ToURL != tr.FromURL)) && len(postActionAPIs) > 0 {
+				tr.TriggeredAPIs = uniqueSorted(append(tr.TriggeredAPIs, postActionAPIs...))
+			}
+			transitions[i] = tr
+		}
+		if len(extraRoutes) > 0 {
+			snapshot.SPARoutes = uniqueSorted(append(snapshot.SPARoutes, extraRoutes...))
+		}
+		snapshot.StateTransitions = transitions
+	}
+	if len(actionResult.Links) > 0 {
+		seen := make(map[string]struct{}, len(snapshot.NetworkCalls))
+		for _, call := range snapshot.NetworkCalls {
+			seen[call.URL] = struct{}{}
+		}
+		for _, rawLink := range actionResult.Links {
+			resolved, err := crawler.ResolveReference(pageURL, rawLink)
+			if err != nil || resolved == "" {
+				continue
+			}
+			if _, exists := seen[resolved]; exists {
+				continue
+			}
+			seen[resolved] = struct{}{}
+			snapshot.NetworkCalls = append(snapshot.NetworkCalls, crawler.DiscoveredEndpoint{
+				URL:           resolved,
+				Method:        http.MethodGet,
+				NormalizedURL: resolved,
+				Source:        crawler.SourceLink,
+				Confidence:    0.9,
+				WhyDiscovered: "discovered after SPA UI interaction",
+			})
+		}
+	}
+}
+
+var reGraphQLQueryOpName = regexp.MustCompile(`\b(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)`)
+
+func extractGraphQLOperationName(body string) (string, bool) {
+	trimmed := strings.TrimSpace(body)
+	if trimmed == "" {
+		return "", false
+	}
+	type gqlDoc struct {
+		OperationName string `json:"operationName"`
+		Query         string `json:"query"`
+	}
+	extractOp := func(doc gqlDoc) (string, bool) {
+		if strings.TrimSpace(doc.Query) == "" {
+			return "", false
+		}
+		op := strings.TrimSpace(doc.OperationName)
+		if op == "" {
+			if m := reGraphQLQueryOpName.FindStringSubmatch(doc.Query); len(m) > 1 {
+				op = m[1]
+			}
+		}
+		return op, true
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var docs []gqlDoc
+		if json.Unmarshal([]byte(trimmed), &docs) != nil || len(docs) == 0 {
+			return "", false
+		}
+		var names []string
+		seen := make(map[string]struct{}, len(docs))
+		foundGQL := false
+		for _, doc := range docs {
+			op, ok := extractOp(doc)
+			if !ok {
+				continue
+			}
+			foundGQL = true
+			if op != "" {
+				if _, dup := seen[op]; !dup {
+					seen[op] = struct{}{}
+					names = append(names, op)
+					if len(names) >= 3 {
+						break
+					}
+				}
+			}
+		}
+		if !foundGQL {
+			return "", false
+		}
+		return strings.Join(names, ","), true
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return "", false
+	}
+	var doc gqlDoc
+	if json.Unmarshal([]byte(trimmed), &doc) != nil {
+		return "", false
+	}
+	return extractOp(doc)
 }
 
 func endpointFromNetwork(event crawler.BrowserNetworkEvent) crawler.DiscoveredEndpoint {
@@ -736,14 +936,55 @@ func endpointFromNetwork(event crawler.BrowserNetworkEvent) crawler.DiscoveredEn
 	}
 }
 
+func endpointFromNetworkWithGraphQLDedup(event crawler.BrowserNetworkEvent, seenGraphQLURLs map[string]bool) crawler.DiscoveredEndpoint {
+	ep := endpointFromNetwork(event)
+	opName, isGQL := extractGraphQLOperationName(event.RequestBody)
+	if !isGQL {
+		return ep
+	}
+	ep.Source = crawler.SourceGraphQL
+	baseURL := event.URL
+	if seenGraphQLURLs != nil {
+		if seenGraphQLURLs[baseURL] && opName != "" && !strings.Contains(baseURL, "operationName=") {
+			sep := "?"
+			if strings.Contains(baseURL, "?") {
+				sep = "&"
+			}
+			distinct := baseURL + sep + "operationName=" + url.QueryEscape(opName)
+			ep.URL = distinct
+			ep.NormalizedURL = distinct
+			if ep.RequestTemplate != nil {
+				ep.RequestTemplate.URL = distinct
+			}
+		}
+		seenGraphQLURLs[baseURL] = true
+	}
+	return ep
+}
+
 func browserAPICall(event crawler.BrowserNetworkEvent) bool {
-	switch strings.ToLower(event.ResourceType) {
-	case "xhr", "fetch", "websocket", "eventsource":
+	if parsed, err := url.Parse(event.URL); err == nil {
+		switch strings.ToLower(path.Ext(parsed.Path)) {
+		case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".css", ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".mp3", ".wasm":
+			return false
+		}
+	}
+	resType := strings.ToLower(event.ResourceType)
+	switch resType {
+	case "xhr", "fetch", "websocket", "eventsource", "beacon":
 		return true
 	}
 	if method := strings.ToUpper(event.Method); method != "" && method != http.MethodGet &&
 		method != http.MethodHead && method != http.MethodOptions {
 		return true
+	}
+	if resType != "document" {
+		ct := strings.ToLower(headerLookup(event.ResponseHeaders, "Content-Type"))
+		for _, apiCT := range []string{"application/json", "application/graphql", "application/problem+json", "application/vnd.api+json", "text/event-stream"} {
+			if strings.Contains(ct, apiCT) {
+				return true
+			}
+		}
 	}
 	parsed, err := url.Parse(event.URL)
 	if err != nil {
@@ -825,9 +1066,38 @@ const domInstrumentationScript = `(() => {
   const install = () => {
     if (window.__akcaDOMSinkEvents) return;
     Object.defineProperty(window, "__akcaDOMSinkEvents", {value: [], configurable: false});
+    Object.defineProperty(window, "__akcaSPARoutes", {value: [], configurable: false});
     const push = value => {
       if (window.__akcaDOMSinkEvents.length < 200) window.__akcaDOMSinkEvents.push(value);
     };
+    const pushRoute = raw => {
+      if (!raw || window.__akcaSPARoutes.length >= 100) return;
+      try {
+        const resolved = new URL(String(raw), location.href).href;
+        if (!window.__akcaSPARoutes.includes(resolved)) window.__akcaSPARoutes.push(resolved);
+      } catch (_) {}
+    };
+    try {
+      const origPush = history.pushState.bind(history);
+      history.pushState = function(state, title, url) {
+        if (url !== undefined && url !== null) pushRoute(url);
+        return origPush(state, title, url);
+      };
+      const origReplace = history.replaceState.bind(history);
+      history.replaceState = function(state, title, url) {
+        if (url !== undefined && url !== null) pushRoute(url);
+        return origReplace(state, title, url);
+      };
+      window.addEventListener("hashchange", () => pushRoute(location.href));
+      window.addEventListener("popstate", () => pushRoute(location.href));
+    } catch (_) {}
+    try {
+      const origAdd = window.addEventListener.bind(window);
+      window.addEventListener = function(type, listener, options) {
+        if (type === "message") push("dom_sink:postmessage_listener");
+        return origAdd(type, listener, options);
+      };
+    } catch (_) {}
     new MutationObserver(records => {
       for (const record of records) push("dom_mutation:" + record.type);
     }).observe(document.documentElement, {subtree: true, childList: true, attributes: true, characterData: true});
@@ -838,10 +1108,32 @@ const domInstrumentationScript = `(() => {
 
 const pageStateExpression = `(() => {
   const storage = name => { try { const s = window[name]; return Object.fromEntries(Object.keys(s).map(k => [k, s.getItem(k)])); } catch (_) { return {}; } };
+  const routes = Array.isArray(window.__akcaSPARoutes) ? window.__akcaSPARoutes.slice() : [];
+  const addRoute = raw => {
+    if (!raw || routes.length >= 150) return;
+    try {
+      const s = String(raw).trim();
+      if (!s || /^javascript:/i.test(s)) return;
+      const resolved = new URL(s, location.href).href;
+      if (!routes.includes(resolved)) routes.push(resolved);
+    } catch (_) {}
+  };
+  try {
+    if (window.__NEXT_DATA__ && typeof window.__NEXT_DATA__.page === "string") {
+      const nextPage = window.__NEXT_DATA__.page;
+      if (!nextPage.startsWith("/_") && !nextPage.includes("[")) addRoute(nextPage);
+    }
+    if (location.hash && /^#\//.test(location.hash)) addRoute(location.hash);
+    document.querySelectorAll("[data-href],[data-route]").forEach(el => {
+      if (routes.length >= 150) return;
+      addRoute(el.getAttribute("data-href") || el.getAttribute("data-route"));
+    });
+  } catch (_) {}
   return ({
 	url: location.href,
   dom: document.documentElement ? document.documentElement.outerHTML : "",
   localStorage: storage("localStorage"),
   sessionStorage: storage("sessionStorage"),
-  domSinkEvents: Array.isArray(window.__akcaDOMSinkEvents) ? window.__akcaDOMSinkEvents : []
+  domSinkEvents: Array.isArray(window.__akcaDOMSinkEvents) ? window.__akcaDOMSinkEvents : [],
+  spaRoutes: routes
 }); })()`

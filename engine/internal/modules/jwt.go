@@ -439,7 +439,11 @@ func capturedExpiredJWT(cfg config.ScanConfig) string {
 		if !validJWTShape(token) {
 			continue
 		}
-		claims := decodeJWTPart(strings.Split(token, ".")[1])
+		parts := strings.Split(token, ".")
+		if len(parts) < 2 {
+			continue
+		}
+		claims := decodeJWTPart(parts[1])
 		if claims == nil {
 			continue
 		}

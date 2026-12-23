@@ -2,6 +2,8 @@ package params
 
 import (
 	"net/http"
+	"net/url"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -9,7 +11,27 @@ import (
 // PrioritizedWordlist returns parameter names with endpoint-relevant names first.
 func PrioritizedWordlist(endpointURL string) []string {
 	base := Wordlist()
-	lower := strings.ToLower(endpointURL)
+	pathStr := strings.ToLower(endpointURL)
+	if u, err := url.Parse(endpointURL); err == nil {
+		pathStr = strings.ToLower(u.Path)
+	}
+	segSet := make(map[string]bool)
+	for _, seg := range strings.FieldsFunc(pathStr, func(r rune) bool {
+		return r == '/' || r == '-' || r == '_' || r == '.'
+	}) {
+		if seg != "" {
+			segSet[seg] = true
+		}
+	}
+	hasAnySeg := func(names ...string) bool {
+		for _, n := range names {
+			if segSet[n] {
+				return true
+			}
+		}
+		return false
+	}
+
 	var front, rest []string
 	seen := map[string]struct{}{}
 	addFront := func(names ...string) {
@@ -21,24 +43,31 @@ func PrioritizedWordlist(endpointURL string) []string {
 			front = append(front, n)
 		}
 	}
-	switch {
-	case strings.Contains(lower, "checkout"), strings.Contains(lower, "cart"), strings.Contains(lower, "payment"):
-		addFront("amount", "price", "total", "quantity", "coupon", "discount", "currency", "order_id")
-	case strings.Contains(lower, "login"), strings.Contains(lower, "auth"), strings.Contains(lower, "oauth"):
+	if hasAnySeg("checkout", "cart", "payment", "pay", "billing", "order", "orders") {
+		addFront("amount", "price", "total", "quantity", "coupon", "discount", "currency", "order_id", "refund", "voucher")
+	}
+	if hasAnySeg("login", "signin", "auth", "oauth", "token", "sso") {
 		addFront("username", "password", "email", "token", "redirect_uri", "client_id", "state", "code", "admin", "role")
-	case strings.Contains(lower, "admin"), strings.Contains(lower, "manage"), strings.Contains(lower, "dashboard"):
+	}
+	if hasAnySeg("admin", "manage", "dashboard", "internal", "staff") {
 		addFront("admin", "is_admin", "role", "roles", "sudo", "impersonate", "bypass", "debug", "dev_mode", "user_id")
-	case strings.Contains(lower, "proxy"), strings.Contains(lower, "fetch"), strings.Contains(lower, "view"), strings.Contains(lower, "render"):
+	}
+	if hasAnySeg("proxy", "fetch", "view", "render", "preview", "import", "webhook") {
 		addFront("url", "dest", "destination", "target", "proxy", "feed", "remote", "load_url", "redirect", "site")
-	case strings.Contains(lower, "cloud"), strings.Contains(lower, "s3"), strings.Contains(lower, "bucket"), strings.Contains(lower, "storage"):
+	}
+	if hasAnySeg("cloud", "s3", "bucket", "storage") {
 		addFront("bucket", "s3_bucket", "s3_key", "region", "account_id", "role_arn")
-	case strings.Contains(lower, "upload"), strings.Contains(lower, "file"):
+	}
+	if hasAnySeg("upload", "file", "files", "download", "export", "attachment") {
 		addFront("file", "filename", "filepath", "path", "upload", "name", "type", "template_path")
-	case strings.Contains(lower, "search"), strings.Contains(lower, "query"):
-		addFront("q", "query", "search", "term", "keyword", "filter", "sort")
-	case strings.Contains(lower, "graphql"):
+	}
+	if hasAnySeg("search", "query", "find", "filter") {
+		addFront("q", "query", "search", "term", "keyword", "filter", "sort", "order_by")
+	}
+	if hasAnySeg("graphql", "gql") {
 		addFront("query", "variables", "operationName")
-	case strings.Contains(lower, "api"), strings.Contains(lower, "rest"):
+	}
+	if hasAnySeg("api", "rest", "rpc", "trpc", "v1", "v2", "v3") {
 		addFront("id", "user_id", "token", "limit", "offset", "page")
 	}
 	addFront("id", "q", "debug", "admin", "file", "url", "redirect", "token", "search", "page")
@@ -69,8 +98,16 @@ func DifferentialWordlist(endpointURL string, maxItems int) []string {
 // of already proven names with the built-in list, then applies the cap to the
 // final list. Applying the cap last is important: the former implementation
 // prepended every learned name after truncation and silently bypassed it.
+var numericArrayIndexHintRe = regexp.MustCompile(`\.[0-9]+(?:\.|$)`)
+
 func DifferentialCandidates(endpointURL string, hints []DiscoveredParameter, learned []string, known map[string]struct{}, maxItems int) []string {
-	orderedHints := append([]DiscoveredParameter(nil), hints...)
+	orderedHints := make([]DiscoveredParameter, 0, len(hints))
+	for _, h := range hints {
+		if numericArrayIndexHintRe.MatchString(h.Name) {
+			continue
+		}
+		orderedHints = append(orderedHints, h)
+	}
 	sort.SliceStable(orderedHints, func(i, j int) bool { return orderedHints[i].Priority > orderedHints[j].Priority })
 	seen := make(map[string]struct{}, len(known)+len(orderedHints)+len(learned))
 	for name := range known {
@@ -108,8 +145,14 @@ func DifferentialCandidates(endpointURL string, hints []DiscoveredParameter, lea
 		}
 	}
 	hintLimit := len(orderedHints)
-	if maxItems > 0 && hintLimit > maxItems/2 {
-		hintLimit = maxItems / 2
+	if maxItems > 0 {
+		maxHintQuota := maxItems / 4
+		if maxHintQuota < 1 {
+			maxHintQuota = 1
+		}
+		if hintLimit > maxHintQuota {
+			hintLimit = maxHintQuota
+		}
 	}
 	for _, hint := range orderedHints[:hintLimit] {
 		if !add(hint.Name) {

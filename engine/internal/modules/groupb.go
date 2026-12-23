@@ -157,7 +157,7 @@ func (r *Runner) runSSRF(ctx context.Context, target ScanTarget) []ModuleFinding
 	baseline, ok, reason := r.stableNativeBaselineForModule(ctx, "ssrf", target)
 	if !ok {
 		single, err := r.probeForModule(ctx, "ssrf", target, nativeTargetValue(target))
-		if err != nil || single.Response.StatusCode < 200 || single.Response.StatusCode >= 500 || single.Response.WAFBlocked || single.Response.BodyTruncated {
+		if err != nil || single.Response.StatusCode < 200 || isInfrastructureError(single.Response.StatusCode) || single.Response.StatusCode == 501 || single.Response.WAFBlocked || single.Response.BodyTruncated {
 			r.emitSkip("ssrf", target, reason)
 			return nil
 		}
@@ -171,11 +171,16 @@ func (r *Runner) runSSRF(ctx context.Context, target ScanTarget) []ModuleFinding
 		r.emitSkip("ssrf", target, "baseline response body truncated")
 		return nil
 	}
-	if baseline.Response.StatusCode < 200 || baseline.Response.StatusCode >= 500 {
+	if baseline.Response.StatusCode < 200 || isInfrastructureError(baseline.Response.StatusCode) || baseline.Response.StatusCode == 501 {
 		r.emitSkip("ssrf", target, fmt.Sprintf("baseline returned HTTP %d", baseline.Response.StatusCode))
 		return nil
 	}
-	var out []ModuleFinding
+	var (
+		out         []ModuleFinding
+		controlDone bool
+		controlOK   bool
+		controlRR   httpclient.RequestResponse
+	)
 	for _, p := range r.modulePayloads(target, "ssrf", "") {
 		if ctx.Err() != nil {
 			return out
@@ -186,6 +191,20 @@ func (r *Runner) runSSRF(ctx context.Context, target ScanTarget) []ModuleFinding
 		rr, err := r.probeForModule(ctx, "ssrf", target, p.Value)
 		if err != nil || rr.Response.WAFBlocked || rr.Response.BodyTruncated || !ssrfSignalConfirmed(p, baseline.Response, rr.Response, p.ExpectedSignal) {
 			continue
+		}
+		if canonicalSSRFSignal(p, p.ExpectedSignal) == "internal_ip" &&
+			!ssrfInternalServiceMarker(strings.ToLower(rr.Response.Body), strings.ToLower(baseline.Response.Body)) {
+			if !controlDone {
+				controlDone = true
+				crr, cerr := r.probeForModule(ctx, "ssrf", target, "http://akca-ssrf-control.invalid/")
+				if cerr == nil && !crr.Response.WAFBlocked && !crr.Response.BodyTruncated && crr.Response.StatusCode >= 200 && crr.Response.StatusCode < 300 {
+					controlRR = crr
+					controlOK = true
+				}
+			}
+			if controlOK && bodyDiffRatio(normalizeVolatileFields(controlRR.Response.Body), normalizeVolatileFields(rr.Response.Body)) < 0.15 {
+				continue
+			}
 		}
 		f := r.verifyAndBuild(ctx, "ssrf", target, p, baseline, rr, p.ExpectedSignal, false, false, "", "")
 		if f != nil && r.recordFinding(ctx, &out, f, "ssrf", p.ExpectedSignal) {
@@ -246,26 +265,7 @@ func ssrfSignal(body, baseline, signal string) bool {
 }
 
 func normalizedSSRFSignal(p payloadgen.Payload) string {
-	if signal := canonicalSSRFSignal(p, p.ExpectedSignal); signal != "" {
-		return signal
-	}
-	value := strings.ToLower(p.Value)
-	switch {
-	case strings.Contains(value, "metadata.google"):
-		return "gcp_metadata"
-	case strings.Contains(value, "metadata/instance") || strings.Contains(value, "identity/oauth2"):
-		return "azure_metadata"
-	case strings.Contains(value, "100.100.100.200"):
-		return "alibaba_metadata"
-	case strings.Contains(value, "metadata/v1.json") || strings.Contains(value, "metadata/v1/"):
-		return "do_metadata"
-	case strings.Contains(value, "192.0.0.192"):
-		return "oracle_metadata"
-	case strings.Contains(value, "kubernetes") || strings.Contains(value, "serviceaccount"):
-		return "k8s_metadata"
-	default:
-		return "aws_metadata"
-	}
+	return canonicalSSRFSignal(p, p.ExpectedSignal)
 }
 
 // ssrfHighConfidenceMetadata returns true when the response body contains
@@ -280,9 +280,7 @@ func ssrfHighConfidenceMetadata(p payloadgen.Payload, baseline, probe httpclient
 	base := strings.ToLower(baseline.Body)
 	switch canonicalSSRFSignal(p, signal) {
 	case "aws_metadata":
-		return newMarkerCount(body, base, []string{
-			"ami-id", "instance-id", "instance-type", "local-hostname", "accesskeyid", "secretaccesskey",
-		}) >= 1
+		return awsMetadataDetected(body, base)
 	case "gcp_metadata":
 		if strings.EqualFold(headerCI(probe.Headers, "Metadata-Flavor"), "Google") {
 			return newMarkerCount(body, base, []string{"project/project-id", "instance/id", "service-accounts/", "hostname"}) >= 1
@@ -363,6 +361,13 @@ func (r *Runner) stableNativeBaselineForModule(ctx context.Context, module strin
 	if bestRatio > 0.85 {
 		return httpclient.RequestResponse{}, false, fmt.Sprintf("unstable baseline: best reproduced body diff ratio %.4f exceeds threshold 0.85", bestRatio)
 	}
+	if len(modal) >= 2 {
+		bodies := make([]string, 0, len(modal))
+		for _, sample := range modal {
+			bodies = append(bodies, sample.Response.Body)
+		}
+		r.learnEndpointVolatility(target, bodies)
+	}
 	return best, true, ""
 }
 
@@ -400,6 +405,24 @@ func nativeTargetValue(target ScanTarget) string {
 	location := strings.ToLower(strings.TrimSpace(target.Location))
 	if location == "" {
 		location = strings.ToLower(strings.TrimSpace(target.Profile.ParameterLocation))
+	}
+	if location == "header" && target.Parameter != "" {
+		for k, v := range target.RequestTemplate.Headers {
+			if strings.EqualFold(strings.TrimSpace(k), strings.TrimSpace(target.Parameter)) && strings.TrimSpace(v) != "" {
+				return v
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(target.Parameter)) {
+		case "user-agent":
+			return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+		case "referer":
+			if strings.TrimSpace(target.EndpointURL) != "" {
+				return target.EndpointURL
+			}
+			return "https://example.com/"
+		case "x-forwarded-for", "x-real-ip", "client-ip", "true-client-ip", "cf-connecting-ip", "x-client-ip":
+			return "203.0.113.10"
+		}
 	}
 	if location == "path" && target.Parameter != "" {
 		if u, err := url.Parse(target.EndpointURL); err == nil {

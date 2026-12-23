@@ -150,3 +150,42 @@ func TestSourceMapDetection(t *testing.T) {
 		t.Fatalf("unexpected source maps: %v", maps)
 	}
 }
+
+func TestASTLiteRejectsMIMEAndNonDependencyJSNoise(t *testing.T) {
+	js := `
+const mimes = ["application/json", "text/html", "image/png"];
+const dates = ["2026/04/17", "America/New_York", "<div></div", "foo/bar"];
+const real = ["/api/v1/users", "https://app.test/graphql", "./chunk.js"];
+`
+	ast := ExtractASTLite(js)
+	got := make(map[string]bool, len(ast))
+	for _, ep := range ast {
+		got[ep.URL] = true
+	}
+	for _, noise := range []string{"application/json", "text/html", "image/png", "2026/04/17", "America/New_York", "<div></div", "foo/bar"} {
+		if got[noise] {
+			t.Fatalf("ExtractASTLite must reject noise literal %q; got=%v", noise, got)
+		}
+	}
+	for _, want := range []string{"/api/v1/users", "https://app.test/graphql", "./chunk.js"} {
+		if !got[want] {
+			t.Fatalf("ExtractASTLite must accept endpoint %q; got=%v", want, got)
+		}
+	}
+
+	if javascriptDependency(ExtractedEndpoint{URL: "/node_modules/pkg/index.js", Source: "ast_literal"}) {
+		t.Fatal("node_modules asset must not be scheduled as recursive JS dependency")
+	}
+	if javascriptDependency(ExtractedEndpoint{URL: "/locales/en.js", Source: "ast_literal"}) {
+		t.Fatal("locale asset must not be scheduled as recursive JS dependency")
+	}
+	if javascriptDependency(ExtractedEndpoint{URL: "foo.js", Source: "ast_literal"}) {
+		t.Fatal("bare filename ast literal must not be treated as a JS dependency")
+	}
+	if !javascriptDependency(ExtractedEndpoint{URL: "/assets/app.js", Source: "ast_literal"}) {
+		t.Fatal("expected root-relative /assets/app.js to be treated as a JS dependency")
+	}
+	if !javascriptDependency(ExtractedEndpoint{URL: "./lazy.js", Source: "dynamic_import"}) {
+		t.Fatal("expected explicit dynamic_import source to be treated as a JS dependency")
+	}
+}

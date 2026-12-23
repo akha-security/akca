@@ -5,6 +5,7 @@ import (
 
 	"github.com/akha-security/akca/engine/internal/fuzzing"
 	"github.com/akha-security/akca/engine/internal/httpclient"
+	"github.com/akha-security/akca/engine/internal/shadowapi"
 )
 
 func (e *Engine) runFuzzingPhase(ctx context.Context, targets []string) (phaseErr error) {
@@ -52,7 +53,7 @@ func (e *Engine) runFuzzingPhase(ctx context.Context, targets []string) (phaseEr
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return fe.RunWithHints(ctx, fuzzBases, hintsByHost)
+	return fe.RunWithHintsAndPaths(ctx, fuzzBases, hintsByHost, e.adaptiveShadowPaths(fuzzBases))
 }
 
 func uniqueFuzzBases(targets []string) []string {
@@ -99,6 +100,43 @@ func (e *Engine) fuzzTechHints(targets []string) map[string][]string {
 		}
 		if len(hints) > 0 {
 			out[host] = hints
+		}
+	}
+	return out
+}
+
+func (e *Engine) adaptiveShadowPaths(fuzzBases []string) map[string][]string {
+	if e.db == nil || len(fuzzBases) == 0 {
+		return nil
+	}
+	endpoints, err := e.db.ListDiscoveryEndpoints(e.session.ID, 150)
+	if err != nil || len(endpoints) == 0 {
+		return nil
+	}
+	urlsByHost := map[string][]string{}
+	bodiesByHost := map[string][]string{}
+	for _, ep := range endpoints {
+		host := fuzzing.HostFromURL(ep.URL)
+		if host == "" {
+			continue
+		}
+		urlsByHost[host] = append(urlsByHost[host], ep.URL)
+		if body := ep.RequestTemplate.ResponseBody; body != "" {
+			bodiesByHost[host] = append(bodiesByHost[host], body)
+		}
+	}
+	out := make(map[string][]string, len(fuzzBases))
+	for _, base := range fuzzBases {
+		host := fuzzing.HostFromURL(base)
+		if host == "" {
+			continue
+		}
+		if _, done := out[host]; done {
+			continue
+		}
+		wl := shadowapi.MineTargetVocabulary(bodiesByHost[host], urlsByHost[host], 30)
+		if len(wl.CandidatePaths) > 0 {
+			out[host] = wl.CandidatePaths
 		}
 	}
 	return out

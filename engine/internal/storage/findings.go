@@ -160,6 +160,12 @@ func isScriptURL(rawURL string) bool {
 	}
 }
 
+// GetFindingLearningTarget returns the endpoint URL and vuln_class for a persisted finding ID.
+func (db *DB) GetFindingLearningTarget(findingID int64) (endpointURL, vulnClass string, err error) {
+	err = db.conn.QueryRow(`SELECT COALESCE(endpoint_url,''), COALESCE(vuln_class,'') FROM findings WHERE id = ?`, findingID).Scan(&endpointURL, &vulnClass)
+	return endpointURL, vulnClass, err
+}
+
 // SaveFinding persists a finding and returns its row id. When evidenceJSON is
 // non-empty it is stored on the finding row so the UI can render HTTP proof even
 // if the separate evidence table lookup fails.

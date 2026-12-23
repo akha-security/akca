@@ -148,6 +148,11 @@ func (c observedHTTP) IsLiveNetworkClient() bool {
 }
 
 func (c observedHTTP) Do(ctx context.Context, m, u string, b []byte, h map[string]string) (httpclient.RequestResponse, error) {
+	if c.HTTPDoer == nil {
+		err := errors.New("http client is nil")
+		noteExchange(ctx, err)
+		return httpclient.RequestResponse{}, err
+	}
 	if err := reserveClientBudget(ctx, c.HTTPDoer); err != nil {
 		noteExchange(ctx, err)
 		return httpclient.RequestResponse{}, err
@@ -210,6 +215,9 @@ func (c observedProfile) DoWithAuthProfile(ctx context.Context, m, u string, b [
 // Preserve optional identity interfaces. Advertising unsupported capabilities
 // would change module preconditions and invalidate authorization controls.
 func observeHTTP(client HTTPDoer) HTTPDoer {
+	if client == nil {
+		return nil
+	}
 	b := observedHTTP{client}
 	a, hasA := client.(sessionlessHTTPDoer)
 	p, hasP := client.(profiledHTTPDoer)

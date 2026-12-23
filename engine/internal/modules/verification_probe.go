@@ -10,6 +10,7 @@ import (
 	"github.com/akha-security/akca/engine/internal/config"
 	"github.com/akha-security/akca/engine/internal/httpclient"
 	"github.com/akha-security/akca/engine/internal/learning"
+	"github.com/akha-security/akca/engine/internal/params"
 	"github.com/akha-security/akca/engine/internal/payloadgen"
 	"github.com/akha-security/akca/engine/internal/verification"
 )
@@ -271,6 +272,9 @@ func usableNegativeControlForModule(module string, baseline, probe, control http
 			return false
 		}
 		return baseline.StatusCode/100 == control.StatusCode/100
+	case "ssrf":
+		cls := control.StatusCode / 100
+		return cls == 2 || cls == 3 || control.StatusCode == 400 || control.StatusCode == 404 || control.StatusCode == 422 || control.StatusCode == 500
 	case "open_redirect":
 		if control.StatusCode >= 500 && fpMatched && fp.Classification == "generic_error" {
 			return false
@@ -308,6 +312,9 @@ func negativeControlPayload(module string, target ScanTarget, original payloadge
 	control.IsNegativeControl = true
 	if module == "xxe" {
 		control.Value = "<?xml version=\"1.0\"?><root>" + marker + "</root>"
+	}
+	if module == "ssrf" {
+		control.Value = "http://" + marker + ".invalid/"
 	}
 	if module == "ssti" {
 		control.Value = malformedSSTIPayload(original.Value)
@@ -364,10 +371,16 @@ func (r *Runner) buildCandidate(ctx context.Context, module string, target ScanT
 		DirectTypedSignal:  true,
 		ProofPolicyVersion: verification.CurrentProofPolicyVersion,
 		RequestedProofType: verification.DefaultProofType(module),
+		VolatileMask:       r.endpointVolatileMask(target),
+		SessionDrifted:     r.responseShowsSessionDrift(module, target.EndpointURL, probe.Response),
+		InferredParamType:  string(params.InferParameterType(target.Parameter, nativeTargetValue(target), probe.Response.Body).Kind),
 	}
 	if r.db != nil {
 		profile := learning.NewStore(r.db).Load(hostFromModuleURL(target.EndpointURL), target.EndpointURL)
 		candidate.LearningFP = profile.FalsePositiveRate(module)
+	}
+	if liveFP := r.liveFPRate(target.EndpointURL, module); liveFP > candidate.LearningFP {
+		candidate.LearningFP = liveFP
 	}
 	baselineObservation := r.observation(module, target, verification.RoleNativeBaseline, 1, baseline)
 	if baselineObservation.Valid() {
@@ -377,7 +390,10 @@ func (r *Runner) buildCandidate(ctx context.Context, module string, target ScanT
 	if probeObservation.Valid() {
 		candidate.Observations = append(candidate.Observations, probeObservation)
 	}
-	return r.enrichVerification(ctx, module, target, p, baseline, probe, signal, candidate)
+	candidate = r.enrichVerification(ctx, module, target, p, baseline, probe, signal, candidate)
+	r.maybePopulateHoneypot(ctx, module, target, p.Value, probe.Response, &candidate)
+	r.maybeAttachOriginSoft404(ctx, module, target, probe.Response, &candidate)
+	return candidate
 }
 
 func (r *Runner) observation(module string, target ScanTarget, role verification.ObservationRole,

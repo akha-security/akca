@@ -69,6 +69,19 @@ type ConsoleWriter struct {
 	oastSeen           map[string]struct{}
 	moduleRequests     map[string]int
 	inputCoverage      map[string]string
+	recentEvents       []string
+}
+
+func (cw *ConsoleWriter) recordRecentEventLocked(msg string) {
+	msg = strings.TrimSpace(safeTerminalText(msg))
+	if msg == "" {
+		return
+	}
+	if len(cw.recentEvents) >= 25 {
+		cw.recentEvents = append(cw.recentEvents[1:], msg)
+		return
+	}
+	cw.recentEvents = append(cw.recentEvents, msg)
 }
 
 func NewConsoleWriter() *ConsoleWriter {
@@ -701,6 +714,7 @@ func (cw *ConsoleWriter) handleEvent(e events.Event) error {
 	case "scan_error":
 		cw.mu.Lock()
 		cw.phaseInterrupted = true
+		cw.recordRecentEventLocked("ERROR: " + e.Message)
 		cw.mu.Unlock()
 		if !cw.interactive {
 			fmt.Fprintf(cw.outputWriter(), "SCAN ERROR message=%s\n", safeTerminalText(e.Message))
@@ -728,6 +742,9 @@ func (cw *ConsoleWriter) handleEvent(e events.Event) error {
 		if p, ok := e.Payload["phase"].(string); ok {
 			phase = p
 		}
+		cw.mu.Lock()
+		cw.recordRecentEventLocked("Phase started: " + phaseEventLabel(phase, e.Payload))
+		cw.mu.Unlock()
 		if _, ok := e.Payload["skipped"]; ok {
 			return nil
 		}
@@ -887,6 +904,9 @@ func (cw *ConsoleWriter) handleEvent(e events.Event) error {
 		title, _ := e.Payload["title"].(string)
 		severity, _ := e.Payload["severity"].(string)
 		endpoint, _ := e.Payload["endpoint_url"].(string)
+		cw.mu.Lock()
+		cw.recordRecentEventLocked(fmt.Sprintf("[%s] %s (%s)", strings.ToUpper(severity), title, endpoint))
+		cw.mu.Unlock()
 		vulnClass, _ := e.Payload["vuln_class"].(string)
 		signalVal, _ := e.Payload["signal"].(string)
 		method, _ := e.Payload["method"].(string)
@@ -1169,6 +1189,7 @@ func (cw *ConsoleWriter) handleEvent(e events.Event) error {
 	case "waf_detected":
 		cw.mu.Lock()
 		cw.phaseInterrupted = true
+		cw.recordRecentEventLocked("WAF detected: " + e.Message)
 		cw.mu.Unlock()
 		vendor := safeTerminalText(e.Message)
 		if vendor == "" {

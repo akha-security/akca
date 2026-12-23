@@ -70,6 +70,10 @@ ORDER BY p.priority DESC, p.id ASC`
 	return out, rows.Err()
 }
 
+func SelectParameterTargetsBalanced(all []ParameterTarget, limit int) []ParameterTarget {
+	return selectParameterTargetsBalanced(all, limit)
+}
+
 func selectParameterTargetsBalanced(all []ParameterTarget, limit int) []ParameterTarget {
 	if limit <= 0 || len(all) == 0 {
 		return nil
@@ -223,6 +227,16 @@ func (db *DB) SaveLearningProfile(domain, endpointURL string, profile interface{
 	if err != nil {
 		return err
 	}
+	res, err := db.execWrite(`
+UPDATE learning_profiles SET profile_json = ?, updated_at = datetime('now')
+WHERE id = (SELECT id FROM learning_profiles WHERE domain = ? AND COALESCE(endpoint_url, '') = ? ORDER BY id DESC LIMIT 1)`,
+		string(b), domain, endpointURL)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return nil
+	}
 	_, err = db.execWrite(`
 INSERT INTO learning_profiles (domain, endpoint_url, profile_json)
 VALUES (?, ?, ?)`, domain, endpointURL, string(b))
@@ -237,6 +251,7 @@ type LearningProfileData struct {
 	Blocked       []string                  `json:"blocked"`
 	Noisy         []string                  `json:"noisy"`
 	FalsePositive []string                  `json:"false_positive"`
+	UpdatedAt     string                    `json:"updated_at,omitempty"`
 }
 
 func (db *DB) GetTechFingerprint(scanID, host string) (TechFingerprintData, error) {

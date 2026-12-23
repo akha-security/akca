@@ -1,6 +1,8 @@
 package anomaly
 
 import (
+	"encoding/json"
+	"fmt"
 	"hash/crc32"
 	"regexp"
 	"sort"
@@ -54,8 +56,13 @@ func ExtractAttributes(statusCode int, body string, headers map[string]string) A
 	attrs.Set(INITIAL_BODY_CONTENT, crc32.ChecksumIEEE(bodyBytes[:initLen]))
 
 	// 4. Headers
+	var diagHeaders []string
 	for k, v := range headers {
 		lowerK := strings.ToLower(k)
+		if strings.HasPrefix(lowerK, "x-") || lowerK == "www-authenticate" ||
+			strings.HasPrefix(lowerK, "access-control-") || lowerK == "cache-control" || lowerK == "via" {
+			diagHeaders = append(diagHeaders, lowerK)
+		}
 		switch lowerK {
 		case "content-type":
 			split := strings.Split(v, ";")
@@ -75,6 +82,10 @@ func ExtractAttributes(statusCode int, body string, headers map[string]string) A
 			cName := strings.Split(parts[0], "=")[0]
 			attrs.Set(SET_COOKIE_NAMES, checksumCRC32(strings.TrimSpace(cName)))
 		}
+	}
+	if len(diagHeaders) > 0 {
+		sort.Strings(diagHeaders)
+		attrs.Set(OUTBOUND_EDGE_TAG_NAMES, checksumCRC32(strings.Join(diagHeaders, "|")))
 	}
 
 	// 5. HTML Elements
@@ -130,5 +141,69 @@ func ExtractAttributes(statusCode int, body string, headers map[string]string) A
 		attrs.Set(COMMENTS, checksumCRC32(strings.Join(comments, "|")))
 	}
 
+	// 6. JSON structural schema signature (key paths + key:valueType pairs)
+	if trimmed := strings.TrimSpace(body); strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		var doc interface{}
+		if json.Unmarshal([]byte(trimmed), &doc) == nil {
+			var keys []string
+			var schema []string
+			collectJSONStructure(doc, "", 0, &keys, &schema)
+			if len(keys) > 0 {
+				sort.Strings(keys)
+				attrs.Set(TAG_NAMES, checksumCRC32(strings.Join(keys, "|")))
+			}
+			if len(schema) > 0 {
+				sort.Strings(schema)
+				attrs.Set(HEADER_TAGS, checksumCRC32(strings.Join(schema, "|")))
+			}
+		}
+	}
+
 	return attrs
+}
+
+func collectJSONStructure(v interface{}, prefix string, depth int, keys, schema *[]string) {
+	if depth > 1 || v == nil || len(*keys) >= 30 {
+		return
+	}
+	switch val := v.(type) {
+	case map[string]interface{}:
+		for k, child := range val {
+			if len(*keys) >= 30 {
+				return
+			}
+			path := k
+			if prefix != "" {
+				path = prefix + "." + k
+			}
+			*keys = append(*keys, path)
+			*schema = append(*schema, path+":"+jsonValueType(child))
+			if depth == 0 {
+				collectJSONStructure(child, path, depth+1, keys, schema)
+			}
+		}
+	case []interface{}:
+		if len(val) > 0 {
+			collectJSONStructure(val[0], prefix, depth, keys, schema)
+		}
+	}
+}
+
+func jsonValueType(v interface{}) string {
+	switch v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "bool"
+	case float64:
+		return "number"
+	case string:
+		return "string"
+	case []interface{}:
+		return "array"
+	case map[string]interface{}:
+		return "object"
+	default:
+		return fmt.Sprintf("%T", v)
+	}
 }

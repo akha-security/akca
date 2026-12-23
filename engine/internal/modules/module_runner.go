@@ -83,6 +83,15 @@ func (r *Runner) RunModuleFromDB(ctx context.Context, module string, limit int) 
 	if err != nil {
 		return nil, err
 	}
+	if module == "sqli" {
+		targets = r.sqliHeaderTargets(targets)
+	}
+	if module == "tenant_isolation" || module == "idor" || module == "bfla" {
+		r.PrepareAuthMatrix(ctx, targets)
+		if module == "idor" || module == "tenant_isolation" {
+			targets = r.AuthMatrixTargets(targets)
+		}
+	}
 	return r.RunModule(ctx, module, targets)
 }
 
@@ -108,6 +117,15 @@ func (r *Runner) RunModule(ctx context.Context, module string, targets []ScanTar
 		// This origin-level assessment needs only one root/index response per
 		// explicitly configured target, never one assessment per discovered URL.
 		targets = r.php2ShellFullScanTargets(targets)
+	}
+	if len(targets) > 6 {
+		var collapsed int
+		targets, collapsed = ClusterRouteTargets(module, targets, 3)
+		if collapsed > 0 && r.emit != nil {
+			_ = r.emit("route_cluster_deduped",
+				fmt.Sprintf("Clustered %d redundant route targets for %s (%d representatives kept)", collapsed, module, len(targets)),
+				map[string]interface{}{"scan_id": r.scanID, "module": module, "collapsed": collapsed, "kept": len(targets)})
+		}
 	}
 	allocation := r.allocateModuleBudget(module, targets)
 	defer r.finishModuleBudget(module, allocation)

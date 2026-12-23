@@ -84,6 +84,23 @@ func normalizeFormat(fmtStr string) (report.Format, error) {
 	}
 }
 
+func normalizeTemplate(raw string) (report.TemplateKind, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "internal":
+		return report.TemplateInternal, nil
+	case "hackerone", "h1":
+		return report.TemplateHackerOne, nil
+	case "bugcrowd", "bc":
+		return report.TemplateBugcrowd, nil
+	case "executive", "exec":
+		return report.TemplateExecutive, nil
+	case "appendix":
+		return report.TemplateAppendix, nil
+	default:
+		return "", fmt.Errorf("unsupported template: %q (use internal, hackerone, bugcrowd, executive, or appendix)", raw)
+	}
+}
+
 func writeReport(path string, data []byte) error {
 	path = strings.TrimSpace(path)
 	if path == "-" {
@@ -175,6 +192,7 @@ func runReportCommand(args []string) int {
 	fs.SetOutput(io.Discard)
 	var scanID string
 	var outputFormat string
+	var outputTemplate string
 	var outputFilePath string
 	var redactReport bool
 	var noRedactReport bool
@@ -183,6 +201,8 @@ func runReportCommand(args []string) int {
 	fs.StringVar(&scanID, "scan-id", "", "")
 	fs.StringVar(&outputFormat, "format", "html", "")
 	fs.StringVar(&outputFormat, "f", "html", "")
+	fs.StringVar(&outputTemplate, "template", "internal", "")
+	fs.StringVar(&outputTemplate, "t", "internal", "")
 	fs.StringVar(&outputFilePath, "output", "", "")
 	fs.StringVar(&outputFilePath, "o", "", "")
 	fs.StringVar(&integrationKind, "integration", "", "")
@@ -195,7 +215,7 @@ func runReportCommand(args []string) int {
 		return 2
 	}
 	if help {
-		fmt.Fprintln(os.Stderr, "Usage: akca report [--scan-id <id>] [-o <output>] [-f <format>] [--integration jira|github_issues|defectdojo|slack|teams|waf]")
+		fmt.Fprintln(os.Stderr, "Usage: akca report [--scan-id <id>] [-o <output>] [-f <format>] [-t internal|hackerone|bugcrowd|executive|appendix] [--integration jira|github_issues|defectdojo|slack|teams|waf]")
 		fmt.Fprintln(os.Stderr, "Exports full unmasked local evidence by default, or a redacted integration payload with --integration.")
 		return 0
 	}
@@ -252,13 +272,18 @@ func runReportCommand(args []string) int {
 		printCLIError(err)
 		return 2
 	}
+	repTemplate, err := normalizeTemplate(outputTemplate)
+	if err != nil {
+		printCLIError(err)
+		return 2
+	}
 	redact := false
 	_ = redactReport
 	_ = noRedactReport
 
 	reportOpts := report.Options{
 		ScanID:   scanID,
-		Template: report.TemplateInternal,
+		Template: repTemplate,
 		Format:   repFmt,
 		Redact:   redact,
 	}

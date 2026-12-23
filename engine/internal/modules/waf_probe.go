@@ -22,18 +22,64 @@ func (r *Runner) wafHeadersForModule(module, endpointURL string) map[string]stri
 	if host == "" {
 		return nil
 	}
-	waf, err := r.db.GetWAFProfile(r.scanID, host)
-	if err != nil || waf.Vendor == "" {
+	waf, ok := r.cachedWAFProfile(host)
+	if !ok || waf.Vendor == "" {
 		return nil
 	}
-	raw, err := r.db.LoadWAFLearningProfile(host)
-	learn := wafintel.NewLearningProfile(host)
-	if err == nil {
-		_ = json.Unmarshal([]byte(raw), &learn)
-	}
+	learn := r.cachedWAFLearning(host)
 	strategy := wafintel.SelectStrategy(waf.Vendor, learn)
 	_, headers := wafintel.ApplyStrategy("", strategy)
 	return headers
+}
+
+func (r *Runner) cachedWAFProfile(host string) (models.WAFProfile, bool) {
+	if r.db == nil || host == "" {
+		return models.WAFProfile{}, false
+	}
+	r.wafCacheMu.Lock()
+	if r.wafProfileCache == nil {
+		r.wafProfileCache = make(map[string]models.WAFProfile)
+	}
+	if cached, ok := r.wafProfileCache[host]; ok {
+		r.wafCacheMu.Unlock()
+		return cached, cached.Vendor != "" || cached.Host != ""
+	}
+	r.wafCacheMu.Unlock()
+
+	waf, err := r.db.GetWAFProfile(r.scanID, host)
+	if err != nil {
+		waf = models.WAFProfile{}
+	}
+	r.wafCacheMu.Lock()
+	r.wafProfileCache[host] = waf
+	r.wafCacheMu.Unlock()
+	return waf, err == nil
+}
+
+func (r *Runner) cachedWAFLearning(host string) wafintel.LearningProfile {
+	learn := wafintel.NewLearningProfile(host)
+	if r.db == nil || host == "" {
+		return learn
+	}
+	r.wafCacheMu.Lock()
+	if r.wafLearnCache == nil {
+		r.wafLearnCache = make(map[string]wafintel.LearningProfile)
+	}
+	if cached, ok := r.wafLearnCache[host]; ok {
+		r.wafCacheMu.Unlock()
+		return cached
+	}
+	r.wafCacheMu.Unlock()
+
+	if raw, err := r.db.LoadWAFLearningProfile(host); err == nil {
+		if json.Unmarshal([]byte(raw), &learn) != nil {
+			learn = wafintel.NewLearningProfile(host)
+		}
+	}
+	r.wafCacheMu.Lock()
+	r.wafLearnCache[host] = learn
+	r.wafCacheMu.Unlock()
+	return learn
 }
 
 func (r *Runner) wafHeaders(endpointURL string) map[string]string {
@@ -81,19 +127,9 @@ func (r *Runner) generatedModulePayloads(target ScanTarget, vulnClass, oastURL s
 }
 
 func (r *Runner) wafHintsForTarget(target ScanTarget) payloadgen.WAFHints {
-	var profile models.WAFProfile
-	learn := wafintel.NewLearningProfile(wafintel.HostFromTarget(target.EndpointURL))
-	if r.db != nil {
-		host := wafintel.HostFromTarget(target.EndpointURL)
-		if waf, err := r.db.GetWAFProfile(r.scanID, host); err == nil {
-			profile = waf
-		}
-		if raw, err := r.db.LoadWAFLearningProfile(host); err == nil {
-			if json.Unmarshal([]byte(raw), &learn) != nil {
-				learn = wafintel.NewLearningProfile(host)
-			}
-		}
-	}
+	host := wafintel.HostFromTarget(target.EndpointURL)
+	profile, _ := r.cachedWAFProfile(host)
+	learn := r.cachedWAFLearning(host)
 	return payloadgen.WAFHintsForProfile(r.cfg, profile, learn)
 }
 

@@ -14,21 +14,22 @@ import (
 // HeadlessRenderer uses an installed Chromium-compatible browser. Dumping the
 // post-execution DOM lets XSS verification observe mutations made by JavaScript.
 type HeadlessRenderer struct {
-	blockedMu        sync.Mutex
-	blockedResources []string
-	crawlMu          sync.Mutex
-	persistent       bool
-	interactive      bool
-	session          *browserSession
-	resourceGuard    func(context.Context, string, string) error
-	requestGuard     func(context.Context, string, string) error
-	credentialGuard  func(string) bool
-	binary           string
-	sem              chan struct{}
-	proxyURL         string
-	insecureTLS      bool
-	headers          map[string]string
-	cookies          map[string]string
+	blockedMu          sync.Mutex
+	blockedResources   []string
+	crawlMu            sync.Mutex
+	persistent         bool
+	interactive        bool
+	skipMediaResources bool
+	session            *browserSession
+	resourceGuard      func(context.Context, string, string) error
+	requestGuard       func(context.Context, string, string) error
+	credentialGuard    func(string) bool
+	binary             string
+	sem                chan struct{}
+	proxyURL           string
+	insecureTLS        bool
+	headers            map[string]string
+	cookies            map[string]string
 }
 
 func NewHeadlessRenderer() *HeadlessRenderer {

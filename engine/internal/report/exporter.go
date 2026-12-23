@@ -102,6 +102,7 @@ func (e *Exporter) ExportSARIFContext(ctx context.Context, w io.Writer, opts Opt
 	run.Tool.Driver = sarifDriver{Name: ProductName, InformationURI: "https://github.com/"}
 	ruleSeen := map[string]struct{}{}
 	filter := e.builder.Filter(opts)
+	e.builder.preloadRootCauseLookup(opts.ScanID)
 	err := e.builder.db.IterateFindingsFiltered(filter, func(rec storage.FindingRecord) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -192,6 +193,11 @@ func (e *Exporter) ExportHTMLContext(ctx context.Context, w io.Writer, opts Opti
 	if err := renderHTMLSection(w, "metrics", "Scan metrics", metricsHTML(meta.Metrics)); err != nil {
 		return err
 	}
+	if meta.ScanDiff != nil {
+		if err := renderHTMLSection(w, "scan-diff", "Scan-over-Scan Comparison", scanDiffHTML(meta.ScanDiff)); err != nil {
+			return err
+		}
+	}
 	if len(meta.Coverage) > 0 && opts.Template != TemplateExecutive {
 		if err := renderHTMLSection(w, "coverage", "Coverage diagnostics", coverageDiagnosticsHTML(meta.Coverage)); err != nil {
 			return err
@@ -208,9 +214,15 @@ func (e *Exporter) ExportHTMLContext(ctx context.Context, w io.Writer, opts Opti
 			return err
 		}
 	}
-	if len(meta.RootCauseGroups) > 0 && opts.Template != TemplateExecutive {
+	if hasAttackChains(meta.RootCauseGroups) && opts.Template != TemplateExecutive {
+		e.emit(opts, "attack_chains", 84, 0)
+		if err := renderHTMLSection(w, "attack-chains", "Attack Chains", attackChainsHTML(meta.RootCauseGroups)); err != nil {
+			return err
+		}
+	}
+	if nonChains := nonChainRootCauseGroups(meta.RootCauseGroups); len(nonChains) > 0 && opts.Template != TemplateExecutive {
 		e.emit(opts, "root_cause", 85, 0)
-		if err := renderHTMLSection(w, "root_cause", "Root Cause Grouping", rootCauseHTML(meta.RootCauseGroups)); err != nil {
+		if err := renderHTMLSection(w, "root_cause", "Root Cause Grouping", rootCauseHTML(nonChains)); err != nil {
 			return err
 		}
 	}
@@ -265,7 +277,10 @@ func (e *Exporter) streamFindingsHTML(ctx context.Context, w io.Writer, opts Opt
 	if limit > 0 && total > limit {
 		statusText = fmt.Sprintf("Showing first %d of %d findings", limit, total)
 	}
-	if _, err := io.WriteString(w, `<section id="findings" class="report-section"><h2>Findings</h2>`+findingFilterControlsHTML(statusText)+`<div class="findings-list">`); err != nil {
+	if err := e.streamFindingsSummaryTableHTML(ctx, w, opts, filter, limit); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, `<section id="findings" class="report-section"><span class="section-kicker">03 // TECHNICAL FINDINGS</span><h2>Findings</h2>`+findingFilterControlsHTML(statusText)+`<div class="findings-list">`); err != nil {
 		return err
 	}
 	written := 0
@@ -301,6 +316,61 @@ func (e *Exporter) streamFindingsHTML(ctx context.Context, w io.Writer, opts Opt
 	return err
 }
 
+func (e *Exporter) streamFindingsSummaryTableHTML(ctx context.Context, w io.Writer, opts Options, filter storage.FindingsFilter, limit int) error {
+	if _, err := io.WriteString(w, `<section id="summary-table" class="report-section"><span class="section-kicker">02 // FINDINGS MATRIX</span><h2>Executive Findings Summary</h2><div class="summary-table-card"><div class="table-scroll"><table class="summary-table"><thead><tr><th>#</th><th>Severity</th><th>Finding</th><th>Endpoint &amp; Parameter</th><th>Confidence</th><th>CWE</th></tr></thead><tbody>`); err != nil {
+		return err
+	}
+	written := 0
+	err := e.builder.db.IterateFindingsFiltered(filter, func(rec storage.FindingRecord) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if limit > 0 && written >= limit {
+			return errFindingLimitReached
+		}
+		entry, ok := e.builder.ReportFinding(rec, opts)
+		if !ok {
+			return nil
+		}
+		sevKey := strings.ToLower(strings.TrimSpace(entry.Severity))
+		if sevKey == "" {
+			sevKey = "info"
+		}
+		endpoint, _ := endpointPresentation(entry.EndpointURL)
+		paramHTML := ""
+		if entry.Parameter != "" {
+			paramHTML = `<span class="summary-param">` + template.HTMLEscapeString(entry.Parameter) + `</span>`
+		}
+		cweText := "—"
+		if len(entry.CWE) > 0 {
+			cweText = strings.Join(entry.CWE, ", ")
+		}
+		row := fmt.Sprintf(
+			`<tr><td class="summary-id">#%d</td><td><span class="badge badge-%s">%s</span></td><td><a class="summary-link" href="#finding-%d">%s</a></td><td><span class="summary-endpoint">%s</span>%s</td><td><span class="badge %s">%s</span></td><td class="summary-id">%s</td></tr>`,
+			entry.ID,
+			template.HTMLEscapeString(sevKey),
+			template.HTMLEscapeString(entry.Severity),
+			entry.ID,
+			template.HTMLEscapeString(entry.Title),
+			template.HTMLEscapeString(endpoint),
+			paramHTML,
+			template.HTMLEscapeString(confidenceBadgeClass(entry.Confidence)),
+			template.HTMLEscapeString(entry.Confidence),
+			template.HTMLEscapeString(cweText),
+		)
+		if _, err := io.WriteString(w, row); err != nil {
+			return err
+		}
+		written++
+		return nil
+	})
+	if err != nil && !errors.Is(err, errFindingLimitReached) {
+		return err
+	}
+	_, err = io.WriteString(w, `</tbody></table></div></div></section>`)
+	return err
+}
+
 func findingFilterControlsHTML(statusText string) string {
 	return `<div class="filter-controls">
 		<input type="search" id="vulnSearch" aria-label="Search findings" placeholder="Search title, endpoint or parameter" oninput="applyFilters()">
@@ -312,6 +382,7 @@ func findingFilterControlsHTML(statusText string) string {
 			<button class="filter-btn" data-sev="medium" onclick="setSeverityFilter('medium', this)">Medium</button>
 			<button class="filter-btn" data-sev="low" onclick="setSeverityFilter('low', this)">Low</button>
 			<button class="filter-btn" data-sev="info" onclick="setSeverityFilter('info', this)">Info</button>
+			<button class="filter-btn" onclick="resetFilters()">Reset</button>
 			<button class="filter-btn" onclick="toggleAllDetails(true)">Expand details</button>
 			<button class="filter-btn" onclick="toggleAllDetails(false)">Collapse details</button>
 		</div>
@@ -386,6 +457,7 @@ func (e *Exporter) ExportJSONContext(ctx context.Context, w io.Writer, opts Opti
 		PathDiscoveries   []PathDiscoveryEntry       `json:"path_discoveries,omitempty"`
 		Coverage          []CoverageEntry            `json:"coverage,omitempty"`
 		ModuleAssessments []storage.ModuleAssessment `json:"module_assessments,omitempty"`
+		ScanDiff          *storage.ScanRegression    `json:"scan_diff,omitempty"`
 		ManualLeads       []ManualLeadEntry          `json:"manual_leads,omitempty"`
 		Warnings          []string                   `json:"warnings,omitempty"`
 		AppendixNotes     string                     `json:"appendix_notes,omitempty"`
@@ -401,6 +473,7 @@ func (e *Exporter) ExportJSONContext(ctx context.Context, w io.Writer, opts Opti
 		PathDiscoveries:   meta.PathDiscoveries,
 		Coverage:          meta.Coverage,
 		ModuleAssessments: meta.ModuleAssessments,
+		ScanDiff:          meta.ScanDiff,
 		ManualLeads:       meta.ManualLeads,
 		Warnings:          meta.Warnings,
 	}
@@ -413,6 +486,7 @@ func (e *Exporter) ExportJSONContext(ctx context.Context, w io.Writer, opts Opti
 	}
 
 	filter := e.builder.Filter(opts)
+	e.builder.preloadRootCauseLookup(opts.ScanID)
 	total, _ := e.builder.db.CountFindingsFiltered(filter)
 	limit := reportFindingLimit(opts)
 	displayTotal := total
@@ -474,6 +548,7 @@ func (e *Exporter) ExportCSVContext(ctx context.Context, w io.Writer, opts Optio
 	e.emit(opts, "header", 5, 0)
 
 	filter := e.builder.Filter(opts)
+	e.builder.preloadRootCauseLookup(opts.ScanID)
 	total, _ := e.builder.db.CountFindingsFiltered(filter)
 	limit := reportFindingLimit(opts)
 	displayTotal := total
@@ -562,6 +637,16 @@ func (e *Exporter) ExportMarkdownContext(ctx context.Context, w io.Writer, opts 
 			return err
 		}
 	}
+	if meta.ScanDiff != nil {
+		if _, err := io.WriteString(w, scanDiffMarkdown(meta.ScanDiff)); err != nil {
+			return err
+		}
+	}
+	if hasAttackChains(meta.RootCauseGroups) {
+		if _, err := io.WriteString(w, attackChainsMarkdown(meta.RootCauseGroups)); err != nil {
+			return err
+		}
+	}
 	if len(meta.Coverage) > 0 {
 		if _, err := io.WriteString(w, "\n## Coverage Diagnostics\n\n"); err != nil {
 			return err
@@ -632,6 +717,7 @@ func (e *Exporter) ExportMarkdownContext(ctx context.Context, w io.Writer, opts 
 		}
 	}
 	filter := e.builder.Filter(opts)
+	e.builder.preloadRootCauseLookup(opts.ScanID)
 	total, _ := e.builder.db.CountFindingsFiltered(filter)
 	limit := reportFindingLimit(opts)
 	displayTotal := total
@@ -653,7 +739,7 @@ func (e *Exporter) ExportMarkdownContext(ctx context.Context, w io.Writer, opts 
 		if !ok {
 			return nil
 		}
-		if _, err := io.WriteString(w, findingMarkdown(entry)); err != nil {
+		if _, err := io.WriteString(w, findingMarkdownForTemplate(entry, opts.Template)); err != nil {
 			return err
 		}
 		written++
