@@ -24,10 +24,14 @@ func FingerprintBaseline(key BaselineKey, snap ResponseSnapshot, host string) Ba
 }
 
 func CompareParameterBaseline(base, probe ResponseSnapshot) bool {
+	return CompareParameterBaselineWithMask(base, probe, nil)
+}
+
+func CompareParameterBaselineWithMask(base, probe ResponseSnapshot, mask *VolatileMask) bool {
 	if base.StatusCode != probe.StatusCode {
 		return false
 	}
-	if hashBody(NormalizeVolatileFields(base.Body)) != hashBody(NormalizeVolatileFields(probe.Body)) {
+	if hashBody(ApplyVolatileMask(base.Body, mask)) != hashBody(ApplyVolatileMask(probe.Body, mask)) {
 		return false
 	}
 	// Check security-relevant headers so that CRLF, CORS and redirect

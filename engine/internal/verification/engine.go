@@ -2,6 +2,7 @@ package verification
 
 import (
 	"math"
+	"net/url"
 	"time"
 
 	"github.com/akha-security/akca/engine/internal/storage"
@@ -35,6 +36,38 @@ func (e *Engine) Verify(candidate Candidate) Result {
 			reasons = append(reasons, ReasonHoneypotParameter)
 			result.Suppressed = true
 			result.Confidence = Suppressed
+			result.DowngradeReasons = reasons
+			return e.finalize(candidate, result)
+		}
+	}
+
+	if candidate.SessionDrifted && !isOASTConfirmed {
+		reasons = append(reasons, ReasonSessionDrift)
+		result.Suppressed = true
+		result.Confidence = Suppressed
+		result.DowngradeReasons = reasons
+		return e.finalize(candidate, result)
+	}
+
+	if !isOASTConfirmed && !candidate.DOMExecuted && !candidate.ExpectedEquivalent &&
+		len(candidate.TimingSamples) == 0 && candidate.BooleanPairProof == nil &&
+		candidate.ArithmeticProof == nil && candidate.RequestedProofType != ProofRuntimeTrace &&
+		isValidationNoiseEligibleModule(candidateModule(candidate)) {
+		if IsTypeValidationError(candidate.Probe.StatusCode, candidate.Probe.ContentType, candidate.Probe.Body, candidate.Parameter) {
+			reasons = append(reasons, ReasonValidationError)
+			result.Suppressed = true
+			result.Confidence = Suppressed
+			result.DowngradeReasons = reasons
+			return e.finalize(candidate, result)
+		}
+	}
+
+	if candidate.OriginSoft404 != nil && !candidate.ExpectedEquivalent && !isOASTConfirmed && len(candidate.TimingSamples) == 0 {
+		if MatchesSoft404Template(candidate.OriginSoft404, candidate.Probe, pathFromURL(candidate.EndpointURL)) {
+			reasons = append(reasons, ReasonSoft404)
+			result.Suppressed = true
+			result.Confidence = Suppressed
+			result.DowngradeReasons = reasons
 			return e.finalize(candidate, result)
 		}
 	}
@@ -60,8 +93,8 @@ func (e *Engine) Verify(candidate Candidate) Result {
 		reasons = append(reasons, ReasonSoft404)
 	}
 
-	result.BaselineMatch = CompareParameterBaseline(candidate.Baseline, candidate.Probe)
-	result.SemanticDelta = CompareSemantic(candidate.Baseline, candidate.Probe)
+	result.BaselineMatch = CompareParameterBaselineWithMask(candidate.Baseline, candidate.Probe, candidate.VolatileMask)
+	result.SemanticDelta = CompareSemanticWithContext(candidate.Baseline, candidate.Probe, candidate.Payload, candidate.VolatileMask)
 	result.SemanticDiff = result.SemanticDelta.SecurityRelevant
 	if candidate.RequestedProofType == ProofHeaderEvidence && SignificantHeaderDiff(candidate.Baseline, candidate.Probe) {
 		result.SemanticDelta.ChangedHeaders = true
@@ -84,9 +117,9 @@ func (e *Engine) Verify(candidate Candidate) Result {
 	stabilityMatches := candidate.TypedReplayHits
 	if len(stabilityMatches) == 0 && len(candidate.StabilityRuns) > 0 {
 		if candidate.ExpectedEquivalent {
-			stabilityMatches = equivalenceFromRuns(candidate.Baseline, candidate.StabilityRuns)
+			stabilityMatches = equivalenceFromRuns(candidate.Baseline, candidate.StabilityRuns, candidate.VolatileMask)
 		} else {
-			stabilityMatches = StabilityFromRuns(candidate.Baseline, candidate.StabilityRuns)
+			stabilityMatches = StabilityFromRunsWithMask(candidate.Baseline, candidate.StabilityRuns, candidate.VolatileMask)
 		}
 	}
 	if len(candidate.TypedReplayHits) > 0 {
@@ -116,6 +149,7 @@ func (e *Engine) Verify(candidate Candidate) Result {
 			reasons = append(reasons, ReasonUnstableResponse)
 			result.Suppressed = true
 			result.Confidence = Suppressed
+			result.DowngradeReasons = reasons
 			return e.finalize(candidate, result)
 		}
 		if stabilityLevel == NeedsManualReview {
@@ -228,12 +262,34 @@ func boolRatio(items []bool) float64 {
 	return float64(n) / float64(len(items))
 }
 
-func equivalenceFromRuns(base ResponseSnapshot, runs []ResponseSnapshot) []bool {
+func equivalenceFromRuns(base ResponseSnapshot, runs []ResponseSnapshot, mask *VolatileMask) []bool {
 	out := make([]bool, 0, len(runs))
 	for _, run := range runs {
-		out = append(out, CompareParameterBaseline(base, run) && !SemanticDiffers(base, run))
+		out = append(out, CompareParameterBaselineWithMask(base, run, mask) && !CompareSemanticWithContext(base, run, "", mask).SecurityRelevant)
 	}
 	return out
+}
+
+func isValidationNoiseEligibleModule(module string) bool {
+	switch module {
+	case "sqli", "xss", "ssti", "nosql", "command_injection", "lfi",
+		"ldap", "xpath", "ldap_xpath_injection", "server_side_js_injection",
+		"prototype_pollution", "mass_assignment", "hpp":
+		return true
+	default:
+		return false
+	}
+}
+
+func pathFromURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Path
 }
 
 func (e *Engine) finalize(candidate Candidate, result Result) Result {
@@ -339,7 +395,8 @@ func ScoreConfidence(c Candidate, r Result) (ConfidenceLevel, float64) {
 	for _, reason := range r.DowngradeReasons {
 		switch reason {
 		case ReasonWAFBlockPage, ReasonGenericErrorPage, ReasonHoneypotParameter,
-			ReasonInsufficientProof, ReasonTypedReplayFailed, ReasonNegativeControlHit:
+			ReasonInsufficientProof, ReasonTypedReplayFailed, ReasonNegativeControlHit,
+			ReasonSessionDrift, ReasonValidationError:
 			return Suppressed, 0
 		case ReasonSafeTextContainer, ReasonDOMPresenceOnly, ReasonBaselineMatch:
 			score -= 0.2

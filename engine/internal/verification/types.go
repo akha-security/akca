@@ -64,6 +64,8 @@ const (
 	ReasonNegativeControlHit DowngradeReason = "negative_control_triggered"
 	ReasonOASTMismatch       DowngradeReason = "oast_correlation_mismatch"
 	ReasonTimingSamples      DowngradeReason = "insufficient_timing_samples"
+	ReasonSessionDrift       DowngradeReason = "session_drift"
+	ReasonValidationError    DowngradeReason = "input_type_validation_error"
 )
 
 type ResponseSnapshot struct {
@@ -150,6 +152,10 @@ type Candidate struct {
 	ProofPolicyVersion    string                        `json:"proof_policy_version,omitempty"`
 	RequestedProofType    ProofType                     `json:"requested_proof_type,omitempty"`
 	LearningFP            float64                       `json:"learning_false_positive_rate,omitempty"`
+	VolatileMask          *VolatileMask                 `json:"volatile_mask,omitempty"`
+	OriginSoft404         *Soft404Template              `json:"origin_soft404,omitempty"`
+	SessionDrifted        bool                          `json:"session_drifted,omitempty"`
+	InferredParamType     string                        `json:"inferred_param_type,omitempty"`
 }
 
 type Result struct {

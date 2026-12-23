@@ -2,11 +2,15 @@ package verification
 
 import (
 	"encoding/json"
+	stdhtml "html"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 )
+
+var domTagRE = regexp.MustCompile(`<(/?)([a-zA-Z][a-zA-Z0-9]*)`)
 
 type DOMStructure struct {
 	TagCount   int `json:"tag_count"`
@@ -27,8 +31,7 @@ type SemanticDelta struct {
 }
 
 func AnalyzeDOMStructure(html string) DOMStructure {
-	re := regexp.MustCompile(`<(/?)([a-zA-Z][a-zA-Z0-9]*)`)
-	matches := re.FindAllStringSubmatch(html, -1)
+	matches := domTagRE.FindAllStringSubmatch(html, -1)
 	depth := 0
 	maxDepth := 0
 	scripts := 0
@@ -67,26 +70,43 @@ func ExtractJSONKeyPaths(body string) []string {
 	if err := json.Unmarshal([]byte(body), &raw); err != nil {
 		return nil
 	}
+	seen := make(map[string]struct{})
 	var paths []string
-	collectJSONPaths("", raw, &paths)
+	collectJSONPaths("", raw, 0, seen, &paths)
 	return paths
 }
 
-func collectJSONPaths(prefix string, v interface{}, out *[]string) {
+func collectJSONPaths(prefix string, v interface{}, depth int, seen map[string]struct{}, out *[]string) {
+	if depth >= maxJSONWalkDepth || len(*out) >= maxJSONPaths {
+		return
+	}
 	switch t := v.(type) {
 	case map[string]interface{}:
 		for k, val := range t {
+			if len(*out) >= maxJSONPaths {
+				return
+			}
 			path := k
 			if prefix != "" {
 				path = prefix + "." + k
 			}
-			*out = append(*out, path)
-			collectJSONPaths(path, val, out)
+			if _, exists := seen[path]; !exists {
+				seen[path] = struct{}{}
+				*out = append(*out, path)
+			}
+			collectJSONPaths(path, val, depth+1, seen, out)
 		}
 	case []interface{}:
-		for i, val := range t {
-			path := prefix + "[" + strconv.Itoa(i) + "]"
-			collectJSONPaths(path, val, out)
+		path := prefix + "[*]"
+		if _, exists := seen[path]; !exists {
+			seen[path] = struct{}{}
+			*out = append(*out, path)
+		}
+		for _, val := range t {
+			if len(*out) >= maxJSONPaths {
+				return
+			}
+			collectJSONPaths(path, val, depth+1, seen, out)
 		}
 	}
 }
@@ -132,8 +152,12 @@ func SemanticDiffers(base, probe ResponseSnapshot) bool {
 }
 
 func CompareSemantic(base, probe ResponseSnapshot) SemanticDelta {
-	baseBody := NormalizeVolatileFields(base.Body)
-	probeBody := NormalizeVolatileFields(probe.Body)
+	return CompareSemanticWithContext(base, probe, "", nil)
+}
+
+func CompareSemanticWithContext(base, probe ResponseSnapshot, payload string, mask *VolatileMask) SemanticDelta {
+	baseBody := ApplyVolatileMask(base.Body, mask)
+	probeBody := ApplyVolatileMask(probe.Body, mask)
 	delta := SemanticDelta{
 		ChangedStatus: base.StatusCode != probe.StatusCode,
 		Similarity:    textSimilarity(baseBody, probeBody),
@@ -152,13 +176,25 @@ func CompareSemantic(base, probe ResponseSnapshot) SemanticDelta {
 	} else if isHTML && !isBinary {
 		delta.ChangedDOM = !CompareDOMStructure(AnalyzeDOMStructure(baseBody), AnalyzeDOMStructure(probeBody))
 	}
-	delta.AddedErrorSignals = addedErrorSignals(baseBody, probeBody)
+	delta.AddedErrorSignals = addedErrorSignals(baseBody, stripEchoedPayload(probeBody, payload))
 	delta.SecurityRelevant = delta.ChangedStatus || delta.ChangedSchema || delta.ChangedDOM ||
 		len(delta.AddedSensitiveData) > 0 || len(delta.AddedErrorSignals) > 0
 	if delta.DynamicOnly {
 		delta.SecurityRelevant = false
 	}
 	return delta
+}
+
+func stripEchoedPayload(body, payload string) string {
+	if len(payload) < 4 || body == "" {
+		return body
+	}
+	for _, variant := range []string{payload, stdhtml.EscapeString(payload), url.QueryEscape(payload)} {
+		if len(variant) >= 4 && strings.Contains(body, variant) {
+			body = strings.ReplaceAll(body, variant, "")
+		}
+	}
+	return body
 }
 
 func SignificantHeaderDiff(base, probe ResponseSnapshot) bool {
@@ -209,8 +245,8 @@ func addedSensitiveJSONPaths(baseBody, probeBody string) []string {
 	}
 	baseValues := make(map[string]string)
 	probeValues := make(map[string]string)
-	collectSensitiveValues("", base, baseValues)
-	collectSensitiveValues("", probe, probeValues)
+	collectSensitiveValues("", base, 0, baseValues)
+	collectSensitiveValues("", probe, 0, probeValues)
 	var out []string
 	for path, value := range probeValues {
 		if value != "" && baseValues[path] != value {
@@ -223,10 +259,16 @@ func addedSensitiveJSONPaths(baseBody, probeBody string) []string {
 
 var sensitiveJSONKeyRE = regexp.MustCompile(`(?i)(password|secret|token|api[_-]?key|ssn|credit|card|email|phone|address|role|permission)`)
 
-func collectSensitiveValues(prefix string, value interface{}, out map[string]string) {
+func collectSensitiveValues(prefix string, value interface{}, depth int, out map[string]string) {
+	if depth >= maxJSONWalkDepth || len(out) >= maxJSONPaths {
+		return
+	}
 	switch typed := value.(type) {
 	case map[string]interface{}:
 		for key, child := range typed {
+			if len(out) >= maxJSONPaths {
+				return
+			}
 			path := key
 			if prefix != "" {
 				path = prefix + "." + key
@@ -235,11 +277,14 @@ func collectSensitiveValues(prefix string, value interface{}, out map[string]str
 				raw, _ := json.Marshal(child)
 				out[path] = string(raw)
 			}
-			collectSensitiveValues(path, child, out)
+			collectSensitiveValues(path, child, depth+1, out)
 		}
 	case []interface{}:
 		for index, child := range typed {
-			collectSensitiveValues(prefix+"["+strconv.Itoa(index)+"]", child, out)
+			if len(out) >= maxJSONPaths {
+				return
+			}
+			collectSensitiveValues(prefix+"["+strconv.Itoa(index)+"]", child, depth+1, out)
 		}
 	}
 }

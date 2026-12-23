@@ -24,5 +24,6 @@ func DetectHoneypot(canaries []string, bodies []string) bool {
 }
 
 func normalizeReflection(body, canary string) string {
-	return strings.TrimSpace(strings.ReplaceAll(body, canary, "<ECHO>"))
+	replaced := strings.ReplaceAll(body, canary, "<ECHO>")
+	return strings.Join(strings.Fields(NormalizeVolatileFields(replaced)), " ")
 }

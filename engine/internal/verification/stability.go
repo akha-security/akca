@@ -34,6 +34,10 @@ func EvaluateStability(matches []bool) (ratio float64, level ConfidenceLevel, su
 }
 
 func StabilityFromRuns(base ResponseSnapshot, runs []ResponseSnapshot) []bool {
+	return StabilityFromRunsWithMask(base, runs, nil)
+}
+
+func StabilityFromRunsWithMask(base ResponseSnapshot, runs []ResponseSnapshot, mask *VolatileMask) []bool {
 	out := make([]bool, 0, len(runs))
 	if len(runs) == 0 {
 		return out
@@ -47,18 +51,22 @@ func StabilityFromRuns(base ResponseSnapshot, runs []ResponseSnapshot) []bool {
 		// A repeat must both differ from the baseline and agree with the first
 		// probe response. Merely returning a different/random page each time is
 		// not stable vulnerability evidence.
-		positive := SemanticDiffers(base, r) && responsesConsistent(reference, r)
+		positive := CompareSemanticWithContext(base, r, "", mask).SecurityRelevant && responsesConsistentWithMask(reference, r, mask)
 		out = append(out, positive)
 	}
 	return out
 }
 
 func responsesConsistent(a, b ResponseSnapshot) bool {
+	return responsesConsistentWithMask(a, b, nil)
+}
+
+func responsesConsistentWithMask(a, b ResponseSnapshot, mask *VolatileMask) bool {
 	if a.StatusCode != b.StatusCode {
 		return false
 	}
-	an := NormalizeVolatileFields(a.Body)
-	bn := NormalizeVolatileFields(b.Body)
+	an := ApplyVolatileMask(a.Body, mask)
+	bn := ApplyVolatileMask(b.Body, mask)
 	if an == bn {
 		return true
 	}
