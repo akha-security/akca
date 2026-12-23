@@ -11,25 +11,40 @@ and the project follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Add local loopback live web dashboard (`--ui <addr>`, `internal/scanapi/dashboard.go`, `cmd/akca/dashboard_hook.go`) exposing sanitized read-only scan progress, findings, and status.
-- Add intercepting HTTP proxy CLI subcommand (`akca proxy`, `cmd/akca/proxy_cmd.go`, `internal/proxy/intercept.go`) for capturing scoped traffic into AKCA scan storage.
-- Add CLI multi-role authorization flags (`--role-b-cookie`, `--role-b-header`, `--admin-cookie`, `--admin-header` in `cmd/akca/auth_roles.go`) wired into `auth_matrix`, `idor`, and `tenant_isolation`.
-- Add single-flag self-hosted OAST configuration (`--oast-domain`, `--oast-http-addr`, `--oast-dns-addr` in `cmd/akca/oast_cli.go`).
-- Add stateful SPA crawling and UI state graph (`internal/stategraph/graph.go`, `internal/crawler/smart_action.go`, `internal/crawler/browser_snapshot.go`) along with deeper JS bundle/chunk, GraphQL, and source-map analysis (`internal/jsanalyzer/{chunks,graphql,sourcemap,heuristic}.go`).
-- Add adaptive shadow API wordlist synthesis (`internal/shadowapi/adaptive.go`), response-driven parameter harvesting and semantic type inference (`internal/params/{harvest,type_infer}.go`), and validation-error-guided API request repair (`internal/apinative/repair.go`).
-- Add automated JSON business-logic mutation probes (`internal/businesslogic/auto_json.go`, `internal/modules/business_logic_proof.go`) for financial, quantity, mass-assignment, and type-confusion checks without requiring custom YAML rules.
-- Add HTTP header SQL injection probing (`User-Agent`, `Referer`, `X-Forwarded-For`, `X-Real-IP` in `internal/modules/sqli_headers.go`), centralized injection confirmation helpers (`internal/modules/injection_confirm.go`), and GraphQL attack surface improvements (`internal/modules/graphql_ws.go`).
-- Add adaptive AIMD rate limiting (`internal/ratelimit/aimd.go`), silent session-drift detection (`internal/sessionhealer/drift.go`, `internal/modules/session_drift.go`), per-host health guard cooldowns (`internal/modules/health_guard.go`), structural route clustering (`internal/modules/route_cluster.go`), anomaly-based endpoint prioritization (`internal/modules/anomaly_rank.go`), and cross-scan regression memory (`internal/storage/regression_memory.go`).
-- Add attack-chain correlation views and scan-over-scan regression diff rendering in HTML and Markdown reports (`internal/report/{attack_chains,scan_diff,professional}.go`, `internal/correlation/engine.go`).
+- **Operator workflows, live dashboard & CLI:**
+  - Local loopback live web dashboard (`--ui <addr>`, e.g. `127.0.0.1:8787`) displaying sanitized, read-only scan progress, active phase, request/endpoint counts, and severity breakdown (`internal/scanapi/dashboard.go`, `cmd/akca/dashboard_hook.go`).
+  - Scope-enforced intercepting HTTP proxy subcommand (`akca proxy --target <url> [--listen 127.0.0.1:8081] [--scan-id <id>]`) recording live traffic into the local SQLite scan database (`cmd/akca/proxy_cmd.go`, `internal/proxy/intercept.go`).
+  - Multi-role authorization CLI flags (`--role-b-cookie`, `--role-b-header`, `--admin-cookie`, `--admin-header`) wired into `auth_matrix`, `idor`, and `tenant_isolation` (`cmd/akca/auth_roles.go`, `internal/modules/auth_matrix.go`).
+  - Single-flag self-hosted OAST listener configuration (`--oast-domain`, `--oast-http-addr`, `--oast-dns-addr` in `cmd/akca/oast_cli.go`).
+  - Report templates (`-t, --template`: `internal`, `hackerone`/`h1`, `bugcrowd`/`bc`, `executive`, `appendix` in `cmd/akca/commands.go`).
+- **Stateful SPA crawling, JS intelligence & adaptive API/parameter discovery:**
+  - Multi-wave non-form SPA UI interaction (`smart_action.go` for tabs, menus, accordions, Shadow DOM, and SPA routers), browser snapshots, and DOM/URL state graph (`internal/stategraph/graph.go`, `internal/crawler/{browser,browser_snapshot,smart_action,ast}.go`), plus soft-404 and crawl-explosion regression guards (`internal/crawler/{soft404,traps}.go`).
+  - Deeper JavaScript intelligence: webpack/Vite chunk discovery (`internal/jsanalyzer/chunks.go`), GraphQL operation/endpoint extraction (`internal/jsanalyzer/graphql.go`), enhanced source-map parsing, and deduplication.
+  - Adaptive shadow API wordlist synthesis (`internal/shadowapi/adaptive.go`), response-driven parameter value harvesting (`internal/params/harvest.go`), semantic parameter type inference (`uuid`, `integer`, `float`, `boolean`, `email`, `date_iso`, `url`, `enum`, `base64`, `json` in `internal/params/type_infer.go`), and validation-error-guided automatic API request repair (`internal/apinative/repair.go`).
+- **Detection, business logic & verification intelligence:**
+  - Zero-config automated JSON business-logic mutation probes (financial/price, quantity, mass-assignment, type-confusion) from captured `POST`/`PUT`/`PATCH` JSON bodies without custom YAML rules (`internal/businesslogic/auto_json.go`, `internal/modules/business_logic_proof.go`).
+  - Multi-role authorization matrix engine (`internal/modules/auth_matrix.go`) integrated with `idor` and `tenant_isolation`.
+  - HTTP header SQL injection probing (`User-Agent`, `Referer`, `X-Forwarded-For`, `X-Real-IP` in `internal/modules/sqli_headers.go`), centralized injection confirmation helpers (`internal/modules/injection_confirm.go`), and GraphQL/WebSocket improvements (`internal/modules/graphql_ws.go`).
+  - False-positive intelligence: per-endpoint volatile-response masking (`internal/verification/volatile.go`), honeypot/soft-404 template detection (`internal/modules/fp_intel.go`, `internal/verification/{honeypot,fingerprints,semantic,stability}.go`), and HTTP `400`/`422` type-validation noise filtering (`internal/verification/validation_noise.go`) that preserves real DB, template, and runtime fault markers.
+- **Resilience, adaptive traffic control & prioritization:**
+  - Per-host AIMD adaptive rate limiting (`internal/ratelimit/aimd.go`, `internal/httpclient/concurrency.go`).
+  - Silent session-drift detection catching mid-scan HTTP `200` guest/login fallbacks (`internal/sessionhealer/drift.go`, `internal/modules/session_drift.go`).
+  - Per-host health guard cooldowns (`internal/modules/health_guard.go`), structural route template clustering (`internal/modules/route_cluster.go`), deterministic anomaly-based endpoint prioritization (`internal/modules/anomaly_rank.go`, `internal/anomaly/extractors.go`), and cross-scan regression memory (`internal/storage/regression_memory.go`).
+- **Correlation & professional reporting:**
+  - Root-cause finding clustering and attack-chain correlation views (`internal/correlation/engine.go`, `internal/report/attack_chains.go`).
+  - Scan-over-scan regression diff sections (`New`, `Resolved`, `Changed`, `Persisting`) in HTML and Markdown reports (`internal/report/scan_diff.go`).
+  - Refreshed professional report styling/templates and compact embedded logo (`internal/report/{professional.css,professional.go,templates.go,logo.png}`).
 
 ### Changed
 
-- Tighten false-positive suppression with volatile-response masking, honeypot/soft-404 intelligence (`internal/modules/fp_intel.go`), and type-validation error filtering (`internal/verification/validation_noise.go`) that preserves real database, template, and runtime fault markers.
-- Improve reflection context analysis, CDP browser handling, WAF calibration, and professional report styling/templates (`internal/report/professional.css`, `internal/report/templates.go`).
+- Tighten false-positive suppression with volatile-response masking, honeypot/soft-404 intelligence, and type-validation error filtering that preserves real database, template, and runtime fault markers.
+- Improve reflection context analysis, CDP browser handling, WAF calibration/evasion regression coverage, and professional report styling/templates.
+- Add Trendshift daily Go badge and `v0.3.7` release badge to `README.md`.
 
 ### Fixed
 
 - Harden panic guards across reflection context and active modules (`context_panic_test.go`, `panic_guards_test.go`) and expand unit/regression coverage across new packages.
+- Include all `internal/verification` intelligence files in the `v0.3.7` tag and split Phase 1 parameter-discovery suspect/tail worker waves (`internal/params/discoverer.go`) on `main` to avoid tight-budget confirmation starvation under concurrency.
 
 ## [v0.3.6] - 2026-12-16
 
