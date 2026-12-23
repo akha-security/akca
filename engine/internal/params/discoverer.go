@@ -485,15 +485,16 @@ func (d *Discoverer) DiscoverEndpoint(ctx context.Context, endpointID int64, end
 	for _, s := range nativeSuspects {
 		suspectSet[s] = struct{}{}
 	}
-	orderedTasks := make([]candidateTask, 0, len(wordlist))
+	suspectTasks := make([]candidateTask, 0, len(suspectSet))
 	enqueued := make(map[string]struct{}, len(wordlist))
 	for _, c := range wordlist {
 		if _, isSuspect := suspectSet[c]; !isSuspect {
 			continue
 		}
-		orderedTasks = append(orderedTasks, candidateTask{candidate: c})
+		suspectTasks = append(suspectTasks, candidateTask{candidate: c})
 		enqueued[c] = struct{}{}
 	}
+	tailTasks := make([]candidateTask, 0, len(wordlist))
 	for _, c := range wordlist {
 		if _, done := enqueued[c]; done {
 			continue
@@ -504,65 +505,198 @@ func (d *Discoverer) DiscoverEndpoint(ctx context.Context, endpointID int64, end
 		if !inQuery && !inPost && !inNative {
 			continue
 		}
-		orderedTasks = append(orderedTasks, candidateTask{candidate: c})
+		tailTasks = append(tailTasks, candidateTask{candidate: c})
 	}
-	tasks := make(chan candidateTask, len(orderedTasks))
-	for _, t := range orderedTasks {
-		tasks <- t
-	}
-	close(tasks)
 
-	var wg sync.WaitGroup
-	for w := 0; w < workerCount; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for t := range tasks {
-				stop := func(t candidateTask) (stop bool) {
-					defer func() {
-						if rec := recover(); rec != nil {
-							_ = d.emit("param_discovery_worker_recovered",
-								fmt.Sprintf("recovered panic probing %s (%s): %v", requestURL, t.candidate, rec),
-								map[string]interface{}{"scan_id": d.scanID, "url": requestURL, "candidate": t.candidate})
+	// Run binary-search-narrowed suspects to completion (including confirmation
+	// replays) before allowing workers to spend remaining budget on tail probes.
+	runPhase1Wave := func(batch []candidateTask) {
+		if len(batch) == 0 {
+			return
+		}
+		tasks := make(chan candidateTask, len(batch))
+		for _, t := range batch {
+			tasks <- t
+		}
+		close(tasks)
+
+		waveWorkers := workerCount
+		if waveWorkers > len(batch) {
+			waveWorkers = len(batch)
+		}
+		var wg sync.WaitGroup
+		for w := 0; w < waveWorkers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for t := range tasks {
+					stop := func(t candidateTask) (stop bool) {
+						defer func() {
+							if rec := recover(); rec != nil {
+								_ = d.emit("param_discovery_worker_recovered",
+									fmt.Sprintf("recovered panic probing %s (%s): %v", requestURL, t.candidate, rec),
+									map[string]interface{}{"scan_id": d.scanID, "url": requestURL, "candidate": t.candidate})
+							}
+						}()
+						select {
+						case <-ctx.Done():
+							return true
+						default:
 						}
-					}()
-					select {
-					case <-ctx.Done():
-						return true
-					default:
-					}
 
-					hitMu.Lock()
-					if driftAborted || (d.maxProbes > 0 && probes >= d.maxProbes) || (d.maxHits > 0 && len(confirmedHits) >= d.maxHits) {
+						hitMu.Lock()
+						if driftAborted || (d.maxProbes > 0 && probes >= d.maxProbes) || (d.maxHits > 0 && len(confirmedHits) >= d.maxHits) {
+							hitMu.Unlock()
+							return true
+						}
 						hitMu.Unlock()
-						return true
-					}
-					hitMu.Unlock()
 
-					cand := t.candidate
-					if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions || method == http.MethodDelete {
-						// GET query probe matched against GET baseline
-						if _, shouldProbe := querySet[cand]; shouldProbe {
-							probeURL, body := buildCustomQueryProbe(requestURL, cand, "akca_probe")
-							if !d.scope.IsInScope(probeURL) {
+						cand := t.candidate
+						if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions || method == http.MethodDelete {
+							// GET query probe matched against GET baseline
+							if _, shouldProbe := querySet[cand]; shouldProbe {
+								probeURL, body := buildCustomQueryProbe(requestURL, cand, "akca_probe")
+								if !d.scope.IsInScope(probeURL) {
+									return false
+								}
+								rr, perr := d.do(ctx, http.MethodGet, probeURL, body, requestHeaders)
+								if perr != nil {
+									hitMu.Lock()
+									probes++
+									hitMu.Unlock()
+									if shouldAbortDiscoveryError(perr) {
+										return true
+									}
+								} else {
+									baseFP, baseOK := baselines["GET"]
+									if !baseOK {
+										baseFP = FingerprintWithVolatile(getBaselineRR.Response.StatusCode, getBaselineRR.Response.Body, getBaselineRR.Response.Duration.Milliseconds(), getBaselineRR.Response.Headers, baseMasks.extraHeaders)
+									}
+									baseBody := baselineBodies["GET"]
+									if baseBody == "" {
+										baseBody = getBaselineRR.Response.Body
+									}
+									isHit := false
+									if !isTransientOrWAFBlock(rr, baseFP.StatusCode) {
+										fp := FingerprintWithVolatile(rr.Response.StatusCode, rr.Response.Body, rr.Response.Duration.Milliseconds(), rr.Response.Headers, baseMasks.extraHeaders)
+										isHit = isParameterHitWithControl(baseFP, fp, randCtrlFP, baseBody, rr.Response.Body, randCtrlBody,
+											cand, randParam, "akca_probe", isDynamic, noiseThreshold)
+									}
+									confirmationProbe := false
+									if isHit {
+										isHit = false
+										if confirmURL, confirmBody := buildCustomQueryProbe(requestURL, cand, "akca_probe"); d.scope.IsInScope(confirmURL) {
+											if confirmRR, confirmErr := d.do(ctx, http.MethodGet, confirmURL, confirmBody, withNoCacheHeaders(requestHeaders)); confirmErr == nil {
+												confirmationProbe = true
+												if !isTransientOrWAFBlock(confirmRR, baseFP.StatusCode) {
+													confirmFP := FingerprintWithVolatile(confirmRR.Response.StatusCode, confirmRR.Response.Body, confirmRR.Response.Duration.Milliseconds(), confirmRR.Response.Headers, baseMasks.extraHeaders)
+													isHit = isParameterHitWithControl(baseFP, confirmFP, randCtrlFP, baseBody, confirmRR.Response.Body, randCtrlBody,
+														cand, randParam, "akca_probe", isDynamic, noiseThreshold)
+												}
+											}
+										}
+									}
+									shouldCheckDrift := false
+									hitMu.Lock()
+									probes++
+									if confirmationProbe {
+										probes++
+									}
+									if isHit {
+										recordHit(cand, "query")
+										if len(confirmedHits) == 3 && !driftChecked {
+											driftChecked = true
+											shouldCheckDrift = true
+										}
+									}
+									hitMu.Unlock()
+									if shouldCheckDrift {
+										if ctrlURL, ctrlBody := buildCustomQueryProbe(requestURL, randParam+"_drift", "akca_probe"); d.scope.IsInScope(ctrlURL) {
+											if dRR, dErr := d.do(ctx, http.MethodGet, ctrlURL, ctrlBody, requestHeaders); dErr == nil {
+												dFP := FingerprintWithVolatile(dRR.Response.StatusCode, dRR.Response.Body, dRR.Response.Duration.Milliseconds(), dRR.Response.Headers, baseMasks.extraHeaders)
+												if randCtrlFP.StatusCode != 0 && dFP.StatusCode != randCtrlFP.StatusCode {
+													hitMu.Lock()
+													driftAborted = true
+													confirmedHits = map[string]map[string]struct{}{}
+													hitMu.Unlock()
+													return true
+												}
+											}
+										}
+									}
+								}
+							}
+							// Arjun-style POST JSON discovery on GET endpoints that accept POST
+							if _, shouldProbe := postSet[cand]; postSupported && shouldProbe && d.scope.IsInScope(requestURL) {
+								probeJSON := []byte(fmt.Sprintf(`{"%s":"akca_probe"}`, cand))
+								pRR, perr := d.do(ctx, http.MethodPost, requestURL, probeJSON, jsonHeaders)
+								if perr != nil {
+									hitMu.Lock()
+									probes++
+									hitMu.Unlock()
+									if shouldAbortDiscoveryError(perr) {
+										return true
+									}
+								} else {
+									isPostHit := false
+									if !isTransientOrWAFBlock(pRR, postBaselineFP.StatusCode) {
+										fp := FingerprintWithVolatile(pRR.Response.StatusCode, pRR.Response.Body, pRR.Response.Duration.Milliseconds(), pRR.Response.Headers, postMasks.extraHeaders)
+										isPostHit = isParameterHitWithControl(postBaselineFP, fp, randCtrlFP_POST, postBaselineBody, pRR.Response.Body, randCtrlBody_POST,
+											cand, randParam, "akca_probe", postIsDynamic, postNoiseThreshold)
+									}
+									confirmationProbe := false
+									if isPostHit {
+										isPostHit = false
+										confirmJSON := []byte(fmt.Sprintf(`{"%s":"akca_probe"}`, cand))
+										if confirmRR, confirmErr := d.do(ctx, http.MethodPost, requestURL, confirmJSON, withNoCacheHeaders(jsonHeaders)); confirmErr == nil {
+											confirmationProbe = true
+											if !isTransientOrWAFBlock(confirmRR, postBaselineFP.StatusCode) {
+												confirmFP := FingerprintWithVolatile(confirmRR.Response.StatusCode, confirmRR.Response.Body, confirmRR.Response.Duration.Milliseconds(), confirmRR.Response.Headers, postMasks.extraHeaders)
+												isPostHit = isParameterHitWithControl(postBaselineFP, confirmFP, randCtrlFP_POST, postBaselineBody, confirmRR.Response.Body, randCtrlBody_POST,
+													cand, randParam, "akca_probe", postIsDynamic, postNoiseThreshold)
+											}
+										}
+									}
+
+									hitMu.Lock()
+									probes++
+									if confirmationProbe {
+										probes++
+									}
+									if isPostHit {
+										recordHit(cand, "post_json")
+										jsonPotentialHits[cand] = struct{}{}
+									}
+									hitMu.Unlock()
+								}
+							}
+						}
+
+						// Mutate the captured native body while preserving the original method,
+						// headers and sibling fields.
+						if method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch {
+							if _, shouldProbe := nativeSet[cand]; !shouldProbe {
 								return false
 							}
-							rr, perr := d.do(ctx, http.MethodGet, probeURL, body, requestHeaders)
-							if perr != nil {
-								hitMu.Lock()
-								probes++
-								hitMu.Unlock()
-								if shouldAbortDiscoveryError(perr) {
-									return true
+							if body, location, ok := mutateNativeBody(template, cand, "akca_probe"); ok && d.scope.IsInScope(requestURL) {
+								headers := bodyProbeHeaders(requestHeaders, location)
+								rr, perr := d.do(ctx, method, requestURL, body, headers)
+								if perr != nil {
+									hitMu.Lock()
+									probes++
+									hitMu.Unlock()
+									if shouldAbortDiscoveryError(perr) {
+										return true
+									}
+									return false
 								}
-							} else {
-								baseFP, baseOK := baselines["GET"]
+								baseFP, baseOK := baselines[method+"_native"]
 								if !baseOK {
-									baseFP = FingerprintWithVolatile(getBaselineRR.Response.StatusCode, getBaselineRR.Response.Body, getBaselineRR.Response.Duration.Milliseconds(), getBaselineRR.Response.Headers, baseMasks.extraHeaders)
+									baseFP = FingerprintWithVolatile(baselineRR.Response.StatusCode, baselineRR.Response.Body, baselineRR.Response.Duration.Milliseconds(), baselineRR.Response.Headers, baseMasks.extraHeaders)
 								}
-								baseBody := baselineBodies["GET"]
+								baseBody := baselineBodies[method+"_native"]
 								if baseBody == "" {
-									baseBody = getBaselineRR.Response.Body
+									baseBody = baselineRR.Response.Body
 								}
 								isHit := false
 								if !isTransientOrWAFBlock(rr, baseFP.StatusCode) {
@@ -573,8 +707,8 @@ func (d *Discoverer) DiscoverEndpoint(ctx context.Context, endpointID int64, end
 								confirmationProbe := false
 								if isHit {
 									isHit = false
-									if confirmURL, confirmBody := buildCustomQueryProbe(requestURL, cand, "akca_probe"); d.scope.IsInScope(confirmURL) {
-										if confirmRR, confirmErr := d.do(ctx, http.MethodGet, confirmURL, confirmBody, withNoCacheHeaders(requestHeaders)); confirmErr == nil {
+									if confirmBody, confirmLocation, confirmOK := mutateNativeBody(template, cand, "akca_probe"); confirmOK && confirmLocation == location {
+										if confirmRR, confirmErr := d.do(ctx, method, requestURL, confirmBody, withNoCacheHeaders(bodyProbeHeaders(requestHeaders, confirmLocation))); confirmErr == nil {
 											confirmationProbe = true
 											if !isTransientOrWAFBlock(confirmRR, baseFP.StatusCode) {
 												confirmFP := FingerprintWithVolatile(confirmRR.Response.StatusCode, confirmRR.Response.Body, confirmRR.Response.Duration.Milliseconds(), confirmRR.Response.Headers, baseMasks.extraHeaders)
@@ -584,152 +718,33 @@ func (d *Discoverer) DiscoverEndpoint(ctx context.Context, endpointID int64, end
 										}
 									}
 								}
-								shouldCheckDrift := false
+
 								hitMu.Lock()
 								probes++
 								if confirmationProbe {
 									probes++
 								}
 								if isHit {
-									recordHit(cand, "query")
-									if len(confirmedHits) == 3 && !driftChecked {
-										driftChecked = true
-										shouldCheckDrift = true
+									recordHit(cand, string(location))
+									if location == LocationJSON {
+										jsonPotentialHits[cand] = struct{}{}
 									}
-								}
-								hitMu.Unlock()
-								if shouldCheckDrift {
-									if ctrlURL, ctrlBody := buildCustomQueryProbe(requestURL, randParam+"_drift", "akca_probe"); d.scope.IsInScope(ctrlURL) {
-										if dRR, dErr := d.do(ctx, http.MethodGet, ctrlURL, ctrlBody, requestHeaders); dErr == nil {
-											dFP := FingerprintWithVolatile(dRR.Response.StatusCode, dRR.Response.Body, dRR.Response.Duration.Milliseconds(), dRR.Response.Headers, baseMasks.extraHeaders)
-											if randCtrlFP.StatusCode != 0 && dFP.StatusCode != randCtrlFP.StatusCode {
-												hitMu.Lock()
-												driftAborted = true
-												confirmedHits = map[string]map[string]struct{}{}
-												hitMu.Unlock()
-												return true
-											}
-										}
-									}
-								}
-							}
-						}
-						// Arjun-style POST JSON discovery on GET endpoints that accept POST
-						if _, shouldProbe := postSet[cand]; postSupported && shouldProbe && d.scope.IsInScope(requestURL) {
-							probeJSON := []byte(fmt.Sprintf(`{"%s":"akca_probe"}`, cand))
-							pRR, perr := d.do(ctx, http.MethodPost, requestURL, probeJSON, jsonHeaders)
-							if perr != nil {
-								hitMu.Lock()
-								probes++
-								hitMu.Unlock()
-								if shouldAbortDiscoveryError(perr) {
-									return true
-								}
-							} else {
-								isPostHit := false
-								if !isTransientOrWAFBlock(pRR, postBaselineFP.StatusCode) {
-									fp := FingerprintWithVolatile(pRR.Response.StatusCode, pRR.Response.Body, pRR.Response.Duration.Milliseconds(), pRR.Response.Headers, postMasks.extraHeaders)
-									isPostHit = isParameterHitWithControl(postBaselineFP, fp, randCtrlFP_POST, postBaselineBody, pRR.Response.Body, randCtrlBody_POST,
-										cand, randParam, "akca_probe", postIsDynamic, postNoiseThreshold)
-								}
-								confirmationProbe := false
-								if isPostHit {
-									isPostHit = false
-									confirmJSON := []byte(fmt.Sprintf(`{"%s":"akca_probe"}`, cand))
-									if confirmRR, confirmErr := d.do(ctx, http.MethodPost, requestURL, confirmJSON, withNoCacheHeaders(jsonHeaders)); confirmErr == nil {
-										confirmationProbe = true
-										if !isTransientOrWAFBlock(confirmRR, postBaselineFP.StatusCode) {
-											confirmFP := FingerprintWithVolatile(confirmRR.Response.StatusCode, confirmRR.Response.Body, confirmRR.Response.Duration.Milliseconds(), confirmRR.Response.Headers, postMasks.extraHeaders)
-											isPostHit = isParameterHitWithControl(postBaselineFP, confirmFP, randCtrlFP_POST, postBaselineBody, confirmRR.Response.Body, randCtrlBody_POST,
-												cand, randParam, "akca_probe", postIsDynamic, postNoiseThreshold)
-										}
-									}
-								}
-
-								hitMu.Lock()
-								probes++
-								if confirmationProbe {
-									probes++
-								}
-								if isPostHit {
-									recordHit(cand, "post_json")
-									jsonPotentialHits[cand] = struct{}{}
 								}
 								hitMu.Unlock()
 							}
 						}
+						return false
+					}(t)
+					if stop {
+						return
 					}
-
-					// Mutate the captured native body while preserving the original method,
-					// headers and sibling fields.
-					if method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch {
-						if _, shouldProbe := nativeSet[cand]; !shouldProbe {
-							return false
-						}
-						if body, location, ok := mutateNativeBody(template, cand, "akca_probe"); ok && d.scope.IsInScope(requestURL) {
-							headers := bodyProbeHeaders(requestHeaders, location)
-							rr, perr := d.do(ctx, method, requestURL, body, headers)
-							if perr != nil {
-								hitMu.Lock()
-								probes++
-								hitMu.Unlock()
-								if shouldAbortDiscoveryError(perr) {
-									return true
-								}
-								return false
-							}
-							baseFP, baseOK := baselines[method+"_native"]
-							if !baseOK {
-								baseFP = FingerprintWithVolatile(baselineRR.Response.StatusCode, baselineRR.Response.Body, baselineRR.Response.Duration.Milliseconds(), baselineRR.Response.Headers, baseMasks.extraHeaders)
-							}
-							baseBody := baselineBodies[method+"_native"]
-							if baseBody == "" {
-								baseBody = baselineRR.Response.Body
-							}
-							isHit := false
-							if !isTransientOrWAFBlock(rr, baseFP.StatusCode) {
-								fp := FingerprintWithVolatile(rr.Response.StatusCode, rr.Response.Body, rr.Response.Duration.Milliseconds(), rr.Response.Headers, baseMasks.extraHeaders)
-								isHit = isParameterHitWithControl(baseFP, fp, randCtrlFP, baseBody, rr.Response.Body, randCtrlBody,
-									cand, randParam, "akca_probe", isDynamic, noiseThreshold)
-							}
-							confirmationProbe := false
-							if isHit {
-								isHit = false
-								if confirmBody, confirmLocation, confirmOK := mutateNativeBody(template, cand, "akca_probe"); confirmOK && confirmLocation == location {
-									if confirmRR, confirmErr := d.do(ctx, method, requestURL, confirmBody, withNoCacheHeaders(bodyProbeHeaders(requestHeaders, confirmLocation))); confirmErr == nil {
-										confirmationProbe = true
-										if !isTransientOrWAFBlock(confirmRR, baseFP.StatusCode) {
-											confirmFP := FingerprintWithVolatile(confirmRR.Response.StatusCode, confirmRR.Response.Body, confirmRR.Response.Duration.Milliseconds(), confirmRR.Response.Headers, baseMasks.extraHeaders)
-											isHit = isParameterHitWithControl(baseFP, confirmFP, randCtrlFP, baseBody, confirmRR.Response.Body, randCtrlBody,
-												cand, randParam, "akca_probe", isDynamic, noiseThreshold)
-										}
-									}
-								}
-							}
-
-							hitMu.Lock()
-							probes++
-							if confirmationProbe {
-								probes++
-							}
-							if isHit {
-								recordHit(cand, string(location))
-								if location == LocationJSON {
-									jsonPotentialHits[cand] = struct{}{}
-								}
-							}
-							hitMu.Unlock()
-						}
-					}
-					return false
-				}(t)
-				if stop {
-					return
 				}
-			}
-		}()
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
+	runPhase1Wave(suspectTasks)
+	runPhase1Wave(tailTasks)
 
 	// Phase 2: Native typed boolean/numeric probing on typed candidates & JSON hits.
 	if !driftAborted && (d.maxProbes <= 0 || probes < d.maxProbes) && (d.maxHits <= 0 || len(confirmedHits) < d.maxHits) {
