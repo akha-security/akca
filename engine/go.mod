@@ -3,7 +3,7 @@ module github.com/akha-security/akca/engine
 go 1.26.0
 
 require (
-	github.com/charmbracelet/lipgloss v1.1.0
+	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.3
 	github.com/projectdiscovery/wappalyzergo v0.2.86
